@@ -67,6 +67,7 @@
   document.body.appendChild(live);
 
   var copiedTimer = 0;
+  var copyFailedMessage = "Could not copy. Copy the URL from the address bar";
 
   function showCopied(anchor) {
     document.querySelectorAll(".heading-anchor[data-copied]").forEach(function (el) {
@@ -85,19 +86,35 @@
     }, 1800);
   }
 
+  function copyFailed() {
+    document.querySelectorAll(".heading-anchor[data-copied]").forEach(function (el) {
+      el.removeAttribute("data-copied");
+    });
+    live.textContent = copyFailedMessage;
+    window.clearTimeout(copiedTimer);
+    copiedTimer = window.setTimeout(function () {
+      if (live.textContent === copyFailedMessage) {
+        live.textContent = "";
+      }
+    }, 1800);
+  }
+
   content.addEventListener("click", function (event) {
     var anchor = event.target.closest(".heading-anchor");
     if (!anchor) {
       return;
     }
 
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(anchor.href).then(function () {
-        showCopied(anchor);
-      }).catch(function () {
-        /* Native hash navigation still updates the address bar. */
-      });
+    if (!navigator.clipboard || !navigator.clipboard.writeText) {
+      copyFailed();
+      return;
     }
+
+    navigator.clipboard.writeText(anchor.href).then(function () {
+      showCopied(anchor);
+    }).catch(function () {
+      copyFailed();
+    });
   });
 
   if (assignedFallback && location.hash.length > 1) {

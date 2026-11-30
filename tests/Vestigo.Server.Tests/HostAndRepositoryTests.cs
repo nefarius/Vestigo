@@ -408,6 +408,18 @@ public class RepositoryBoundaryTests
     {
         HashSet<string> slugs = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, int> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(
+                     markdown,
+                     @"<h[1-6]\b[^>]*\bid\s*=\s*[""']([^""']+)[""']",
+                     System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+        {
+            string id = match.Groups[1].Value.Trim();
+            if (id.Length > 0)
+            {
+                slugs.Add(id);
+            }
+        }
+
         foreach (string line in markdown.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
         {
             if (!line.StartsWith('#'))
@@ -447,6 +459,16 @@ public class RepositoryBoundaryTests
         Assert.Contains("example-1-1", slugs);
         Assert.Contains("other", slugs);
         Assert.DoesNotContain("example-2", slugs);
+    }
+
+    [Fact]
+    public void HeadingSlugs_IncludesHtmlHeadingIds()
+    {
+        HashSet<string> slugs = HeadingSlugs(
+            "## Local settings\n\n<h2 id=\"devices-and-drivers\">Devices and drivers</h2>\n");
+
+        Assert.Contains("local-settings", slugs);
+        Assert.Contains("devices-and-drivers", slugs);
     }
 
     [Fact]
