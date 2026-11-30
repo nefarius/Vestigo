@@ -39,6 +39,12 @@ jobs:
           source: ./site
           destination: ./_site
 
+      - name: Restore write access to Pages output
+        run: sudo chown -R "$USER:$USER" _site
+
+      - name: Generate and validate llms.txt artifacts
+        run: python3 site/_scripts/build_llms_artifacts.py --source ./site --destination ./_site --repo-root .
+
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5
 
