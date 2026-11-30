@@ -4,6 +4,8 @@ url: https://nefarius.github.io
 baseurl: /Vestigo
 theme: minima
 permalink: pretty
+exclude:
+  - _scripts
 plugins:
   - jekyll-relative-links
 relative_links:

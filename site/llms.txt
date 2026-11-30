@@ -1,0 +1,51 @@
+# Vestigo
+
+> Windows MCP server for driver and application development. It runs as a Windows service and hosts a stateless Streamable HTTP endpoint at `/mcp`.
+
+Base URL: https://nefarius.github.io/Vestigo/
+
+Key facts:
+
+- Windows only. Installed MSI needs the x64 .NET Runtime 10.0 and the x64 ASP.NET Core Runtime 10.0 (the ASP.NET Core 10.0 Hosting Bundle includes both).
+- A fresh MSI install binds every interface and writes a generated bearer token. `dotnet run` uses loopback with no tokens until you add some.
+- `/mcp` is the MCP endpoint. `/health` is anonymous. `/config` is localhost-only local administration and must never be proxied.
+- Powerful modules stay off until enabled. Individual actions have separate gates even after a module is on. Traffic is plain HTTP.
+- This file covers the project site. Follow Booklet links for agent-oriented workflows, then Documentation for tool contracts and security.
+
+## Booklet
+
+Short GitHub Pages booklet for developers and QA operators pointing an MCP client at a lab PC. These are clean Markdown mirrors of the HTML pages.
+
+- [Intro](index.md): What Vestigo is, who it is for, how an agent talks to it, and Quick start
+- [Features](features/index.md): Catalogue of MCP surface areas, defaults, opt-in modules, and gates
+- [Developers](developers/index.md): Driver and application workflows: install, capture, inspect, attach
+- [QA](qa/index.md): Test-rig workflows: install, screenshot, drive the UI, servicing, collect evidence
+- [Security](security/index.md): Tokens, roots, modules that stay off, separate gates, and plugin trust
+
+## Documentation
+
+Primary reference from the public repository. These are the source Markdown files.
+
+- [MCP tools](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/tools.md): Tool contracts for `/mcp`
+- [Configuration](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/configuration.md): Host JSON, MSI, and `/config` settings
+- [Security](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/security.md): Tokens, roots, gates, `/config` trust boundary, and plugin trust
+- [Limitations](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/limitations.md): Bounds, refusals, elevation, and session context
+- [Windows service](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/windows-service.md): MSI, listen modes, firewall, and silent install
+- [Architecture](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/architecture.md): Host, modules, and MCP pipeline
+- [External plugins](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/plugins.md): Manifests, trust, API 1.1 providers, and deployment
+- [Windows servicing diagnostics](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/windows-servicing.md): Opt-in read-only Windows Update and CBS/DISM tools
+- [Symbols](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/symbols.md): WPP PDB and TMF resolution
+- [Troubleshooting](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/troubleshooting.md): Stable error codes and recovery
+- [Server endpoints](https://raw.githubusercontent.com/nefarius/Vestigo/master/server/README.md): `/`, `/mcp`, `/health`, `/config`, `/files`, and plugin routes
+
+## Optional
+
+Skip these unless you need generated catalogs, build/release detail, or the full booklet in one file.
+
+- [Full booklet](llms-full.txt): Concatenated Markdown of the five booklet pages
+- [MCP tool catalog](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/generated/mcp-tools.md): Generated parameter catalog (large)
+- [Configuration defaults](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/generated/configuration.md): Generated configuration catalog
+- [Building](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/building.md): Local build, WiX, and tests
+- [Release](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/release.md): CI, signing, and the update feed
+- [Repository README](https://raw.githubusercontent.com/nefarius/Vestigo/master/README.md): Product overview and repository layout
+- [Plugin authoring](https://raw.githubusercontent.com/nefarius/Vestigo/master/examples/AGENTS.md): Portable instructions for external plugins
