@@ -32,7 +32,11 @@ internal sealed class LocalProxy : IAsyncDisposable
         string origin = $"http://127.0.0.1:{port}/";
         WebApplicationBuilder builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
         builder.Logging.ClearProviders();
-        builder.WebHost.UseKestrel(kestrel => kestrel.Listen(IPAddress.Loopback, port));
+        builder.WebHost.UseKestrel(kestrel =>
+        {
+            kestrel.Limits.MaxRequestBodySize = 4L * 1024 * 1024 * 1024;
+            kestrel.Listen(IPAddress.Loopback, port);
+        });
         builder.Services.Configure<FormOptions>(form =>
         {
             form.MultipartBodyLengthLimit = long.MaxValue;
@@ -72,6 +76,13 @@ internal sealed class LocalProxy : IAsyncDisposable
             Path = path,
             Query = context.Request.QueryString.HasValue ? context.Request.QueryString.Value : ""
         };
+        if (UrlRewriter.IsForbiddenProxyPath(target.Uri.AbsolutePath))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            context.Response.Headers.CacheControl = "no-store";
+            await context.Response.WriteAsync("Forbidden").ConfigureAwait(false);
+            return;
+        }
 
         using HttpRequestMessage request = new(new HttpMethod(context.Request.Method), target.Uri)
         {

@@ -88,7 +88,13 @@ internal static class TlsPinning
 
         if (ca is not null)
         {
-            bool trusted = MatchesCustomCa(ca, certificate, chain);
+            if (errors.HasFlag(SslPolicyErrors.RemoteCertificateNameMismatch))
+            {
+                probe.Error = "The server certificate name does not match the host.";
+                return false;
+            }
+
+            bool trusted = MatchesCustomCa(ca, certificate);
             probe.Error = trusted ? null : "The server certificate is not signed by the configured CA.";
             return trusted;
         }
@@ -98,31 +104,30 @@ internal static class TlsPinning
         return system;
     }
 
-    private static bool MatchesCustomCa(X509Certificate2 ca, X509Certificate certificate, X509Chain? chain)
+    private static bool MatchesCustomCa(X509Certificate2 ca, X509Certificate certificate)
     {
         X509Certificate2 server = certificate as X509Certificate2 ??
                                   X509CertificateLoader.LoadCertificate(certificate.GetRawCertData());
         try
         {
-            if (string.Equals(ca.Thumbprint, server.Thumbprint, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            if (chain is null)
+            using X509Chain custom = new();
+            custom.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+            custom.ChainPolicy.CustomTrustStore.Add(ca);
+            custom.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            if (!custom.Build(server))
             {
                 return false;
             }
 
-            foreach (X509ChainElement element in chain.ChainElements)
+            foreach (X509ChainStatus status in custom.ChainStatus)
             {
-                if (string.Equals(element.Certificate.Thumbprint, ca.Thumbprint, StringComparison.OrdinalIgnoreCase))
+                if (status.Status.HasFlag(X509ChainStatusFlags.NotTimeValid))
                 {
-                    return true;
+                    return false;
                 }
             }
 
-            return false;
+            return true;
         }
         finally
         {

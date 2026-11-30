@@ -109,7 +109,7 @@ public static class TlsCertificateProvider
             throw new InvalidOperationException("Vestigo:Tls:StoreThumbprint did not match a certificate with a private key.");
         }
 
-        return ForKestrel(chosen);
+        return chosen;
     }
 
     private static X509Certificate2 LoadPem(string certificatePath, string? keyPath)
@@ -179,12 +179,21 @@ public static class TlsCertificateProvider
         IReadOnlyList<string> sans = SubjectAlternativeNames.Collect(options);
         if (File.Exists(pfxPath))
         {
+            X509Certificate2? existing = null;
             try
             {
-                X509Certificate2 existing = X509CertificateLoader.LoadPkcs12FromFile(
+                existing = X509CertificateLoader.LoadPkcs12FromFile(
                     pfxPath,
                     password: null,
                     KestrelStorageFlags);
+            }
+            catch (Exception ex) when (ex is CryptographicException or IOException or UnauthorizedAccessException)
+            {
+                // A corrupt auto-generated file is replaced; the SPKI pin will change.
+            }
+
+            if (existing is not null)
+            {
                 if (IsReusable(existing, sans))
                 {
                     WriteFingerprint(fingerprintPath, existing, sans);
@@ -195,10 +204,6 @@ public static class TlsCertificateProvider
                 existing.Dispose();
                 Persist(pfxPath, fingerprintPath, renewed, sans);
                 return renewed;
-            }
-            catch (Exception ex) when (ex is CryptographicException or IOException or UnauthorizedAccessException)
-            {
-                // A corrupt auto-generated file is replaced; the SPKI pin will change.
             }
         }
 

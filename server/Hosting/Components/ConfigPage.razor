@@ -23,8 +23,8 @@
             <MudText Typo="Typo.body2">Mode @Tls.Mode. Certificate @Tls.Subject expires @Tls.NotAfterUtc?.ToString("u").</MudText>
             <MudText Typo="Typo.body2" Class="mb-2">SPKI SHA-256 pin <code>@Tls.SpkiPin</code></MudText>
             <MudTextField T="string" Value="@Tls.SpkiPin" Label="SPKI SHA-256 pin" ReadOnly="true" Variant="Variant.Outlined" Class="my-3" />
-            <MudTextField T="string" Value="@ConnectSnippet" Label="vestigo-connect mcp.json snippet" Lines="14" ReadOnly="true" Variant="Variant.Outlined"
-                          HelperText="The snippet reads VESTIGO_TOKEN from the environment and does not contain the API token." />
+            <MudTextField T="string" Value="@ConnectSnippet" Label="vestigo-connect mcp.json snippet" Lines="12" ReadOnly="true" Variant="Variant.Outlined"
+                          HelperText="The child process inherits VESTIGO_TOKEN from the environment. This snippet does not assign a token." />
         </MudPaper>
     }
     @if (_message is not null)
@@ -92,10 +92,7 @@
                       "args": [
                         "--url", "https://HOST:{{port}}/mcp",
                         "--pin", "{{pin}}"
-                      ],
-                      "env": {
-                        "VESTIGO_TOKEN": "<set in the environment>"
-                      }
+                      ]
                     }
                   }
                 }

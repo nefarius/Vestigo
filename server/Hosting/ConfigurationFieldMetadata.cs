@@ -65,7 +65,7 @@ internal static class ConfigurationFieldMetadata
         "Tls:PrivateKeyPath" => "Absolute path of a PEM private key when CertificatePath is a PEM certificate without an embedded key.",
         "Tls:CertificatePassword" => "PFX password. Mutually exclusive with CertificatePasswordFile. Never logged. Changing TLS requires a restart.",
         "Tls:CertificatePasswordFile" => "Absolute path of a file whose contents are the PFX password. Mutually exclusive with CertificatePassword.",
-        "Tls:StoreLocation" => "Windows store location used with StoreThumbprint. LocalMachine is the default. CurrentUser is the installing account.",
+        "Tls:StoreLocation" => "Windows store location used with StoreThumbprint. LocalMachine is the default. CurrentUser is the account running Vestigo (the service account when installed as a service).",
         "Tls:StoreThumbprint" => "Windows certificate-store SHA-1 thumbprint (My store). Mutually exclusive with CertificatePath. Windows only.",
         "Tls:AdditionalSubjectAlternativeNames" => "Extra DNS names or IP addresses included on an AutoSelfSigned certificate. One entry per line. Wildcards are rejected.",
         "Devices:NefconPath" => @"Leave empty to use tools\nefconc.exe next to Vestigo.exe.",

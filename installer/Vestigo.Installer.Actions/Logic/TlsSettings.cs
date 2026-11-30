@@ -249,12 +249,31 @@ namespace Vestigo.Installer.Actions.Logic
         {
             if (string.IsNullOrWhiteSpace(mode))
             {
-                if (existing != null || isUpgrade)
+                if (HasCertificateInputs(
+                        certificatePath,
+                        privateKeyPath,
+                        certificatePassword,
+                        certificatePasswordFile,
+                        storeThumbprint,
+                        sansText,
+                        storeLocation))
+                {
+                    mode = InferMode(
+                        certificatePath,
+                        privateKeyPath,
+                        certificatePassword,
+                        certificatePasswordFile,
+                        storeThumbprint,
+                        sansText);
+                }
+                else if (existing != null || isUpgrade)
                 {
                     return ResolvedTlsSettings.KeepExisting;
                 }
-
-                return Off();
+                else
+                {
+                    return Off();
+                }
             }
 
             string chosen = Normalize(mode, "VESTIGO_TLS_MODE", ModeOff, ModeOff, ModeAuto, ModeCertificate, ModeKeep);
@@ -346,7 +365,7 @@ namespace Vestigo.Installer.Actions.Logic
                 ModeCertificate,
                 BlankToNull(certificatePath),
                 BlankToNull(privateKeyPath),
-                BlankToNull(certificatePassword),
+                PasswordOrNull(certificatePassword),
                 BlankToNull(certificatePasswordFile),
                 BlankToNull(storeThumbprint),
                 location,
@@ -516,7 +535,7 @@ namespace Vestigo.Installer.Actions.Logic
         }
 
         private static bool IsDnsEdge(char character) =>
-            char.IsLetterOrDigit(character) || character == '_';
+            character == '_' || (character <= 127 && char.IsLetterOrDigit(character));
 
         private static bool IsHex(char character) =>
             (character >= '0' && character <= '9') ||
@@ -632,9 +651,59 @@ namespace Vestigo.Installer.Actions.Logic
             throw new ArgumentException(propertyName + " must be one of: " + string.Join(", ", allowed) + ".");
         }
 
+        public static bool HasCertificateInputs(
+            string? certificatePath,
+            string? privateKeyPath,
+            string? certificatePassword,
+            string? certificatePasswordFile,
+            string? storeThumbprint,
+            string? sansText,
+            string? storeLocation = null)
+        {
+            return !string.IsNullOrWhiteSpace(certificatePath) ||
+                   !string.IsNullOrWhiteSpace(privateKeyPath) ||
+                   !string.IsNullOrEmpty(certificatePassword) ||
+                   !string.IsNullOrWhiteSpace(certificatePasswordFile) ||
+                   !string.IsNullOrWhiteSpace(storeThumbprint) ||
+                   !string.IsNullOrWhiteSpace(sansText) ||
+                   !string.IsNullOrWhiteSpace(storeLocation);
+        }
+
+        private static string InferMode(
+            string? certificatePath,
+            string? privateKeyPath,
+            string? certificatePassword,
+            string? certificatePasswordFile,
+            string? storeThumbprint,
+            string? sansText)
+        {
+            bool hasFileOrStore = !string.IsNullOrWhiteSpace(certificatePath) ||
+                                  !string.IsNullOrWhiteSpace(privateKeyPath) ||
+                                  !string.IsNullOrEmpty(certificatePassword) ||
+                                  !string.IsNullOrWhiteSpace(certificatePasswordFile) ||
+                                  !string.IsNullOrWhiteSpace(storeThumbprint);
+            bool hasSans = !string.IsNullOrWhiteSpace(sansText);
+            if (hasSans && !hasFileOrStore)
+            {
+                return ModeAuto;
+            }
+
+            if (hasFileOrStore && !hasSans)
+            {
+                return ModeCertificate;
+            }
+
+            throw new ArgumentException("VESTIGO_TLS_MODE is required when certificate material is supplied without a mode.");
+        }
+
         private static string? BlankToNull(string? value)
         {
             return string.IsNullOrWhiteSpace(value) ? null : value!.Trim();
+        }
+
+        public static string? PasswordOrNull(string? value)
+        {
+            return string.IsNullOrEmpty(value) ? null : value;
         }
     }
 }

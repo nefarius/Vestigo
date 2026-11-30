@@ -38,6 +38,40 @@ public class ConnectOptionsTests
     [Fact]
     public void ParseRejectsMissingUrl() =>
         Assert.Throws<ConnectUsageException>(() => ConnectOptions.Parse([], new Dictionary<string, string?>()));
+
+    [Fact]
+    public void ParseRejectsHttpWithPinTokenOrCa()
+    {
+        ConnectUsageException pin = Assert.Throws<ConnectUsageException>(() =>
+            ConnectOptions.Parse(
+                ["--url", "http://127.0.0.1:5098/mcp", "--pin", "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="],
+                new Dictionary<string, string?>()));
+        Assert.Contains("https://", pin.Message, StringComparison.Ordinal);
+
+        ConnectUsageException token = Assert.Throws<ConnectUsageException>(() =>
+            ConnectOptions.Parse(
+                ["--url", "http://127.0.0.1:5098/mcp", "--token", "secret-token"],
+                new Dictionary<string, string?>()));
+        Assert.Contains("bearer", token.Message, StringComparison.OrdinalIgnoreCase);
+
+        string ca = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "vestigo-ca.pem"));
+        ConnectUsageException cert = Assert.Throws<ConnectUsageException>(() =>
+            ConnectOptions.Parse(
+                ["--url", "http://127.0.0.1:5098/mcp", "--ca-cert", ca],
+                new Dictionary<string, string?>()));
+        Assert.Contains("ca-cert", cert.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ParseAllowsCredentialFreeHttp()
+    {
+        ConnectOptions options = ConnectOptions.Parse(
+            ["--url", "http://127.0.0.1:5098/mcp"],
+            new Dictionary<string, string?>());
+        Assert.Equal("http", options.Url.Scheme);
+        Assert.Empty(options.Pins);
+        Assert.Null(options.Token);
+    }
 }
 
 public class TlsPinningTests
@@ -67,6 +101,28 @@ public class TlsPinningTests
         Assert.True(TlsPinning.Validate(options, probe, null, certificate, null, SslPolicyErrors.RemoteCertificateNameMismatch));
     }
 
+    [Fact]
+    public void CustomCaRejectsNameMismatchAndExpiredLeaves()
+    {
+        using ECDsa caKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        CertificateRequest caRequest = new("CN=connect-test-ca", caKey, HashAlgorithmName.SHA256);
+        caRequest.CertificateExtensions.Add(
+            new X509BasicConstraintsExtension(certificateAuthority: true, hasPathLengthConstraint: false, pathLengthConstraint: 0, critical: true));
+        using X509Certificate2 ca = caRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-2), DateTimeOffset.UtcNow.AddDays(30));
+        ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
+        PinProbe probe = new();
+
+        using X509Certificate2 mismatch = Issue(ca, caKey, "CN=other.example.test", DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(20));
+        Assert.False(TlsPinning.Validate(options, probe, ca, mismatch, null, SslPolicyErrors.RemoteCertificateNameMismatch));
+        Assert.Contains("name", probe.Error, StringComparison.OrdinalIgnoreCase);
+
+        using X509Certificate2 valid = Issue(ca, caKey, "CN=lab", DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(20));
+        Assert.True(TlsPinning.Validate(options, probe, ca, valid, null, SslPolicyErrors.RemoteCertificateChainErrors));
+
+        using X509Certificate2 expired = Issue(ca, caKey, "CN=lab", DateTimeOffset.UtcNow.AddDays(-40), DateTimeOffset.UtcNow.AddDays(-10));
+        Assert.False(TlsPinning.Validate(options, probe, ca, expired, null, SslPolicyErrors.RemoteCertificateChainErrors));
+    }
+
     private static ConnectOptions Options(params string[] pins) =>
         new()
         {
@@ -80,6 +136,26 @@ public class TlsPinningTests
         CertificateRequest request = new("CN=connect-test", ecdsa, HashAlgorithmName.SHA256);
         using X509Certificate2 created = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
         return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), password: null);
+    }
+
+    private static X509Certificate2 Issue(
+        X509Certificate2 issuer,
+        ECDsa issuerKey,
+        string subject,
+        DateTimeOffset notBefore,
+        DateTimeOffset notAfter)
+    {
+        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        CertificateRequest request = new(subject, key, HashAlgorithmName.SHA256);
+        byte[] serial = RandomNumberGenerator.GetBytes(8);
+        serial[0] &= 0x7F;
+        using X509Certificate2 issued = request.Create(
+            issuer.SubjectName,
+            X509SignatureGenerator.CreateForECDsa(issuerKey),
+            notBefore,
+            notAfter,
+            serial);
+        return X509CertificateLoader.LoadCertificate(issued.Export(X509ContentType.Cert));
     }
 }
 
@@ -110,6 +186,18 @@ public class UrlRewriterTests
     [InlineData("/", true)]
     public void ProxyAllowList(string path, bool forbidden) =>
         Assert.Equal(forbidden, UrlRewriter.IsForbiddenProxyPath(path));
+
+    [Fact]
+    public void CanonicalTargetPathIsReCheckedAgainstAllowList()
+    {
+        UriBuilder forbidden = new("http://lab:5098/mcp") { Path = "/files/../config" };
+        Assert.Equal("/config", forbidden.Uri.AbsolutePath);
+        Assert.True(UrlRewriter.IsForbiddenProxyPath(forbidden.Uri.AbsolutePath));
+
+        UriBuilder allowed = new("http://lab:5098/mcp") { Path = "/files/a" };
+        Assert.Equal("/files/a", allowed.Uri.AbsolutePath);
+        Assert.False(UrlRewriter.IsForbiddenProxyPath(allowed.Uri.AbsolutePath));
+    }
 }
 
 public class McpStdioBridgeTests
@@ -150,6 +238,80 @@ public class McpStdioBridgeTests
         Assert.Contains("\"ok\":true", text, StringComparison.Ordinal);
         Assert.Contains("http://127.0.0.1:9/files/a", text, StringComparison.Ordinal);
         Assert.Equal("tok", handler.LastAuthorization);
+    }
+
+    [Fact]
+    public async Task CompactsJsonAndEmitsSeparateSseEvents()
+    {
+        StubHandler handler = new(async (request, cancellation) =>
+        {
+            string body = await request.Content!.ReadAsStringAsync(cancellation);
+            if (body.Contains("sse", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"a\":1}}\n\n" +
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"b\":2}}\n\n")
+                    {
+                        Headers = { ContentType = new MediaTypeHeaderValue("text/event-stream") }
+                    }
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 1,\n  \"result\": { \"ok\": true }\n}\n",
+                    Encoding.UTF8,
+                    "application/json")
+            };
+        });
+        using HttpClient client = new(handler);
+        ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
+        McpStdioBridge bridge = new(client, options.Url, options, new PinProbe(), rewriteOrigin: null);
+        using StringReader input = new("""
+            {"jsonrpc":"2.0","id":1,"method":"ping"}
+            {"jsonrpc":"2.0","id":2,"method":"sse"}
+
+            """);
+        using StringWriter output = new();
+        await bridge.RunAsync(input, output, CancellationToken.None);
+        string[] lines = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(3, lines.Length);
+        Assert.DoesNotContain('\n', lines[0]);
+        Assert.Contains("\"ok\":true", lines[0], StringComparison.Ordinal);
+        Assert.Contains("\"a\":1", lines[1], StringComparison.Ordinal);
+        Assert.Contains("\"b\":2", lines[2], StringComparison.Ordinal);
+        Assert.DoesNotContain("}{", output.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task HttpErrorForwardsJsonRpcAndOtherwiseWritesStatus()
+    {
+        StubHandler json = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)
+        {
+            Content = new StringContent("""{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nope"}}""", Encoding.UTF8, "application/json")
+        }));
+        using HttpClient jsonClient = new(json);
+        ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
+        using StringWriter jsonOut = new();
+        await new McpStdioBridge(jsonClient, options.Url, options, new PinProbe(), null)
+            .RunAsync(new StringReader("""{"jsonrpc":"2.0","id":1,"method":"ping"}""" + "\n"), jsonOut, CancellationToken.None);
+        Assert.Contains("\"nope\"", jsonOut.ToString(), StringComparison.Ordinal);
+
+        StubHandler html = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)
+        {
+            ReasonPhrase = "Bad Gateway",
+            Content = new StringContent("<html>fail</html>", Encoding.UTF8, "text/html")
+        }));
+        using HttpClient htmlClient = new(html);
+        using StringWriter htmlOut = new();
+        await new McpStdioBridge(htmlClient, options.Url, options, new PinProbe(), null)
+            .RunAsync(new StringReader("""{"jsonrpc":"2.0","id":7,"method":"ping"}""" + "\n"), htmlOut, CancellationToken.None);
+        Assert.Contains("Upstream HTTP 502", htmlOut.ToString(), StringComparison.Ordinal);
+        Assert.Contains("\"id\":7", htmlOut.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("<html>", htmlOut.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]

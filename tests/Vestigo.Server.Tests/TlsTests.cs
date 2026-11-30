@@ -143,6 +143,31 @@ public sealed class TlsCertificateProviderTests : IDisposable
     }
 
     [Fact]
+    public void FingerprintWriteFailureDoesNotReplaceTheKey()
+    {
+        VestigoOptions options = new() { Tls = { Mode = TlsMode.AutoSelfSigned } };
+        options.Validate();
+        TlsCertificateLoad first = TlsCertificateProvider.Load(options);
+        string pin = first.Info.SpkiPin!;
+        first.Certificate!.Dispose();
+        string fingerprint = Path.Combine(VestigoPaths.TlsDirectory, TlsCertificateProvider.FingerprintFileName);
+        File.Delete(fingerprint);
+        Directory.CreateDirectory(fingerprint);
+        try
+        {
+            Assert.ThrowsAny<Exception>(() => TlsCertificateProvider.Load(options));
+        }
+        finally
+        {
+            Directory.Delete(fingerprint, recursive: true);
+        }
+
+        TlsCertificateLoad again = TlsCertificateProvider.Load(options);
+        Assert.Equal(pin, again.Info.SpkiPin);
+        again.Certificate!.Dispose();
+    }
+
+    [Fact]
     public void AutoSelfSignedRenewalKeepsThePrivateKey()
     {
         VestigoOptions options = new() { Tls = { Mode = TlsMode.AutoSelfSigned } };

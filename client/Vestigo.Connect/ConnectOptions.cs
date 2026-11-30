@@ -131,6 +131,15 @@ internal sealed class ConnectOptions
             throw new ConnectUsageException("--ca-cert must be an absolute path.");
         }
 
+        bool hasTrustOrBearer = pins.Count > 0 ||
+                                !string.IsNullOrWhiteSpace(ca) ||
+                                !string.IsNullOrWhiteSpace(token);
+        if (parsed.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) && hasTrustOrBearer)
+        {
+            throw new ConnectUsageException(
+                "HTTP URLs cannot be used with --pin, --ca-cert, or a bearer token. Use https://.");
+        }
+
         return new ConnectOptions
         {
             Url = parsed,
@@ -147,7 +156,7 @@ internal sealed class ConnectOptions
         """
         vestigo-connect — stdio MCP bridge to a Vestigo HTTPS listener.
 
-          --url <https://host:5098/mcp>   VESTIGO_URL
+          --url <https://host:5098/mcp>   VESTIGO_URL (HTTP only without pin, CA, or token)
           --pin sha256:<base64>           VESTIGO_TLS_PIN (repeatable)
           --ca-cert <path>                VESTIGO_CA_CERT
           --token <secret>                VESTIGO_TOKEN

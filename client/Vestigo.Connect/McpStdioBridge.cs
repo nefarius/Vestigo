@@ -72,24 +72,7 @@ internal sealed class McpStdioBridge(
                     HttpCompletionOption.ResponseHeadersRead,
                     cancellation).ConfigureAwait(false);
 
-                if (response.StatusCode == HttpStatusCode.Accepted)
-                {
-                    continue;
-                }
-
-                string payload = await ReadPayload(response, cancellation).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(payload))
-                {
-                    continue;
-                }
-
-                if (rewriteOrigin is not null)
-                {
-                    payload = UrlRewriter.RewriteJson(payload, options.Url, rewriteOrigin);
-                }
-
-                await output.WriteLineAsync(payload).ConfigureAwait(false);
-                await output.FlushAsync().ConfigureAwait(false);
+                await ForwardResponse(response, output, id, cancellation).ConfigureAwait(false);
             }
             catch (HttpRequestException ex)
             {
@@ -103,31 +86,155 @@ internal sealed class McpStdioBridge(
         }
     }
 
-    private static async Task<string> ReadPayload(HttpResponseMessage response, CancellationToken cancellation)
+    private async Task ForwardResponse(
+        HttpResponseMessage response,
+        TextWriter output,
+        JsonNode? id,
+        CancellationToken cancellation)
     {
-        string media = response.Content.Headers.ContentType?.MediaType ?? "";
-        string body = await response.Content.ReadAsStringAsync(cancellation).ConfigureAwait(false);
-        if (!media.Contains("event-stream", StringComparison.OrdinalIgnoreCase))
+        if (response.StatusCode == HttpStatusCode.Accepted)
         {
-            return body.TrimEnd('\r', '\n');
+            return;
         }
 
-        StringBuilder builder = new();
-        using StringReader reader = new(body);
-        while (await reader.ReadLineAsync(cancellation).ConfigureAwait(false) is { } line)
+        string media = response.Content.Headers.ContentType?.MediaType ?? "";
+        bool sse = media.Contains("event-stream", StringComparison.OrdinalIgnoreCase);
+        if (!response.IsSuccessStatusCode)
         {
-            if (line.StartsWith("data:", StringComparison.Ordinal))
+            string body = await response.Content.ReadAsStringAsync(cancellation).ConfigureAwait(false);
+            if (TryCompactJsonRpc(body, out string compacted))
             {
-                if (builder.Length > 0)
+                await WriteLine(output, compacted).ConfigureAwait(false);
+                return;
+            }
+
+            string status = $"{(int)response.StatusCode} {response.ReasonPhrase}".Trim();
+            if (status.Length > 200)
+            {
+                status = status[..200];
+            }
+
+            await WriteError(output, id, "Upstream HTTP " + status, -32000).ConfigureAwait(false);
+            return;
+        }
+
+        await using Stream stream = await response.Content.ReadAsStreamAsync(cancellation).ConfigureAwait(false);
+        if (sse)
+        {
+            await ReadSse(stream, output, cancellation).ConfigureAwait(false);
+            return;
+        }
+
+        using StreamReader reader = new(stream);
+        string json = await reader.ReadToEndAsync(cancellation).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return;
+        }
+
+        if (!TryCompactJsonRpc(json, out string message))
+        {
+            await WriteError(output, id, "Upstream returned non-JSON", -32000).ConfigureAwait(false);
+            return;
+        }
+
+        await WriteLine(output, message).ConfigureAwait(false);
+    }
+
+    private async Task ReadSse(Stream stream, TextWriter output, CancellationToken cancellation)
+    {
+        using StreamReader reader = new(stream);
+        StringBuilder data = new();
+        while (true)
+        {
+            string? line;
+            try
+            {
+                line = await reader.ReadLineAsync(cancellation).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+
+            if (line is null)
+            {
+                if (data.Length > 0)
                 {
-                    builder.Append('\n');
+                    await EmitSseEvent(output, data.ToString()).ConfigureAwait(false);
                 }
 
-                builder.Append(line["data:".Length..].TrimStart());
+                break;
+            }
+
+            if (line.Length == 0)
+            {
+                if (data.Length > 0)
+                {
+                    await EmitSseEvent(output, data.ToString()).ConfigureAwait(false);
+                    data.Clear();
+                }
+
+                continue;
+            }
+
+            if (line.StartsWith("data:", StringComparison.Ordinal))
+            {
+                if (data.Length > 0)
+                {
+                    data.Append('\n');
+                }
+
+                data.Append(line["data:".Length..].TrimStart());
             }
         }
+    }
 
-        return builder.ToString();
+    private async Task EmitSseEvent(TextWriter output, string payload)
+    {
+        if (string.IsNullOrWhiteSpace(payload))
+        {
+            return;
+        }
+
+        if (!TryCompactJsonRpc(payload, out string message))
+        {
+            return;
+        }
+
+        await WriteLine(output, message).ConfigureAwait(false);
+    }
+
+    private async Task WriteLine(TextWriter output, string payload)
+    {
+        if (rewriteOrigin is not null)
+        {
+            payload = UrlRewriter.RewriteJson(payload, options.Url, rewriteOrigin);
+        }
+
+        await output.WriteLineAsync(payload).ConfigureAwait(false);
+        await output.FlushAsync().ConfigureAwait(false);
+    }
+
+    private static bool TryCompactJsonRpc(string payload, out string compacted)
+    {
+        try
+        {
+            JsonNode? node = JsonNode.Parse(payload);
+            if (node is null)
+            {
+                compacted = payload;
+                return false;
+            }
+
+            compacted = node.ToJsonString();
+            return true;
+        }
+        catch (JsonException)
+        {
+            compacted = payload;
+            return false;
+        }
     }
 
     private static async Task WriteError(TextWriter output, JsonNode? id, string message, int code)

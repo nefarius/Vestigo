@@ -74,6 +74,59 @@ public class TlsInstallerTests
         string written = ListenSettings.Merge(null, ListenSettings.Resolve("any", "none", "5098", null, null), tls: auto);
         Assert.Contains("AutoSelfSigned", written, StringComparison.Ordinal);
         Assert.Contains("lab.example.test", written, StringComparison.Ordinal);
+
+        Assert.Throws<ArgumentException>(() =>
+            TlsSettings.Resolve("auto", null, null, null, null, null, null, "lab.éxample.test", null));
+    }
+
+    [Fact]
+    public void CertificatePasswordKeepsExactTextAndMaterialOmitsKeep()
+    {
+        ResolvedTlsSettings tls = TlsSettings.Resolve(
+            "certificate",
+            @"C:\certs\server.pfx",
+            null,
+            " secret ",
+            null,
+            null,
+            null,
+            null,
+            null);
+        Assert.Equal(" secret ", tls.CertificatePassword);
+
+        const string existing = """
+            { "Vestigo": { "Tls": { "Mode": "AutoSelfSigned" } } }
+            """;
+        ResolvedTlsSettings fromPath = TlsSettings.Resolve(
+            null,
+            @"C:\certs\server.pfx",
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            TlsSettings.ReadExisting(existing),
+            isUpgrade: true);
+        Assert.False(fromPath.Keep);
+        Assert.Equal(TlsSettings.ModeCertificate, fromPath.Mode);
+    }
+
+    [Fact]
+    public void ReloadDoesNotMarkPrefillTlsModeExplicit()
+    {
+        const string existing = """
+            { "Vestigo": { "Tls": { "Mode": "AutoSelfSigned" } } }
+            """;
+        DictionaryInstallerProperties properties = new();
+        SettingsHandoff.Load(properties, existing, settingsProtected: false, isUpgrade: true, isInstalled: true, log: null);
+        Assert.Equal("0", properties.Get(SettingsHandoff.TlsModeExplicitProperty));
+        Assert.Equal(TlsSettings.ModeAuto, properties.Get(SettingsHandoff.TlsModeProperty));
+
+        SettingsHandoff.Load(properties, existing, settingsProtected: false, isUpgrade: true, isInstalled: true, log: null);
+        Assert.Equal("0", properties.Get(SettingsHandoff.TlsModeExplicitProperty));
+        Dictionary<string, string> data = SettingsHandoff.Prepare(properties, isUpgrade: true, isInstalled: true, string.Empty);
+        Assert.Equal("1", data[SettingsHandoff.DataTlsKeep]);
     }
 
     [Fact]
@@ -89,7 +142,7 @@ public class TlsInstallerTests
         ResolvedTlsSettings tls = SettingsHandoff.ResolveTlsWrite(data, TlsSettings.ReadExisting("""{ "Vestigo": { "Tls": { "Mode": "AutoSelfSigned" } } }"""));
         Assert.True(tls.Keep);
         Assert.DoesNotContain(log, line => line.Contains("hidden-tls-password", StringComparison.Ordinal));
-        Assert.DoesNotContain(SettingsHandoff.Describe(properties), "hidden-tls-password");
+        Assert.DoesNotContain("hidden-tls-password", SettingsHandoff.Describe(properties));
     }
 
     [Fact]
@@ -102,6 +155,11 @@ public class TlsInstallerTests
         Assert.Contains("Plain HTTP (default)", listen, StringComparison.Ordinal);
         Assert.Contains("Keep existing TLS settings (recommended)", listen, StringComparison.Ordinal);
         Assert.Contains("VESTIGO_TLS_CERT_PASSWORD", listen, StringComparison.Ordinal);
+        Assert.Contains("VESTIGO_TLS_KEY_PATH", listen, StringComparison.Ordinal);
+        Assert.Contains("VESTIGO_TLS_CERT_PASSWORD_FILE", listen, StringComparison.Ordinal);
+        Assert.Contains("VESTIGO_TLS_STORE_THUMBPRINT", listen, StringComparison.Ordinal);
+        Assert.Contains("VESTIGO_TLS_STORE_LOCATION", listen, StringComparison.Ordinal);
+        Assert.Contains("VESTIGO_TLS_SANS", listen, StringComparison.Ordinal);
         Assert.Contains("Hidden", listen, StringComparison.Ordinal);
         Assert.Contains("Path.Combine(product, \"tls\")", actions, StringComparison.Ordinal);
         Assert.Contains("tls=" , actions, StringComparison.Ordinal);

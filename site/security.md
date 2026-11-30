@@ -104,7 +104,7 @@ cancellation stops waiting and retains that slot until Windows returns.
 
 ## Plain HTTP
 
-Traffic is plain HTTP until `Vestigo:Tls` is enabled. Tokens, tickets, traces, screenshots, and Windows passwords typed on the logon consent page cross the network in the clear unless HTTPS, a pin with `vestigo-connect`, or a TLS-terminating proxy is in front. The consent page warns on plain HTTP from a non-loopback client and still accepts the form. Use a trusted network, HTTPS, or a TLS-terminating proxy when the server is reachable beyond the machine. One-time `/files` tickets expire, bind to one path, and are consumed on first use; treat the URL as a secret until then. A `take_screenshot` share URL is the same kind of secret for a downscaled preview: it lasts 10 minutes, works once, and does not require the API token.
+Traffic is plain HTTP until `Vestigo:Tls` is enabled. Tokens, tickets, traces, screenshots, and Windows passwords typed on the logon consent page cross the network in the clear unless the server uses HTTPS and the client connects with an `https://` URL through `vestigo-connect`, or a TLS-terminating proxy is in front. Certificate pinning only validates TLS; it does not encrypt an `http://` connection or make it safe to send the bearer token. The consent page warns on plain HTTP from a non-loopback client and still accepts the form. Use a trusted network, HTTPS, or a TLS-terminating proxy when the server is reachable beyond the machine. One-time `/files` tickets expire, bind to one path, and are consumed on first use; treat the URL as a secret until then. A `take_screenshot` share URL is the same kind of secret for a downscaled preview: it lasts 10 minutes, works once, and does not require the API token.
 
 ## Trusted plugins
 

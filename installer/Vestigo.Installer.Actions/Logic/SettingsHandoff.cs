@@ -167,6 +167,10 @@ namespace Vestigo.Installer.Actions.Logic
 
                 session.Set(ListenModeExplicitProperty, listenArgument != null ? "1" : "0");
                 session.Set(PortExplicitProperty, portArgument != null ? "1" : "0");
+                string? tlsArgument = BlankToNull(session.Get(TlsModeProperty));
+                session.Set(
+                    TlsModeExplicitProperty,
+                    tlsArgument != null || HasTlsMaterial(session) ? "1" : "0");
                 session.Set(LoadInitializedProperty, "1");
             }
 
@@ -291,7 +295,7 @@ namespace Vestigo.Installer.Actions.Logic
                     tlsExplicit ? BlankToNull(session.Get(TlsModeProperty)) : null,
                     BlankToNull(session.Get(TlsCertPathProperty)),
                     BlankToNull(session.Get(TlsKeyPathProperty)),
-                    BlankToNull(session.Get(TlsCertPasswordProperty)),
+                    TlsSettings.PasswordOrNull(session.Get(TlsCertPasswordProperty)),
                     BlankToNull(session.Get(TlsCertPasswordFileProperty)),
                     BlankToNull(session.Get(TlsStoreThumbprintProperty)),
                     BlankToNull(session.Get(TlsStoreLocationProperty)),
@@ -378,7 +382,7 @@ namespace Vestigo.Installer.Actions.Logic
             data[DataIsInstalled] = isInstalled ? "1" : "0";
             bool tlsKeep = session.Get(ProtectedProperty) == "1"
                 ? string.Equals(session.Get(TlsUiModeProperty), TlsSettings.UiKeep, StringComparison.OrdinalIgnoreCase)
-                : session.Get(TlsModeExplicitProperty) != "1" && (isUpgrade || isInstalled);
+                : session.Get(TlsModeExplicitProperty) != "1" && !HasTlsMaterial(session) && (isUpgrade || isInstalled);
             data[DataTlsKeep] = tlsKeep ? "1" : "0";
             data[DataTlsMode] = tlsKeep ? string.Empty : session.Get(TlsModeProperty);
             data[DataTlsCertPath] = session.Get(TlsCertPathProperty);
@@ -419,7 +423,7 @@ namespace Vestigo.Installer.Actions.Logic
                 BlankToNull(Value(data, DataTlsMode)),
                 BlankToNull(Value(data, DataTlsCertPath)),
                 BlankToNull(Value(data, DataTlsKeyPath)),
-                BlankToNull(Value(data, DataTlsCertPassword)),
+                TlsSettings.PasswordOrNull(Value(data, DataTlsCertPassword)),
                 BlankToNull(Value(data, DataTlsCertPasswordFile)),
                 BlankToNull(Value(data, DataTlsStoreThumbprint)),
                 BlankToNull(Value(data, DataTlsStoreLocation)),
@@ -462,17 +466,24 @@ namespace Vestigo.Installer.Actions.Logic
                    ", protected=" + (session.Get(ProtectedProperty) == "1" ? "1" : "0");
         }
 
+        private static bool HasTlsMaterial(IInstallerProperties session)
+        {
+            return TlsSettings.HasCertificateInputs(
+                session.Get(TlsCertPathProperty),
+                session.Get(TlsKeyPathProperty),
+                session.Get(TlsCertPasswordProperty),
+                session.Get(TlsCertPasswordFileProperty),
+                session.Get(TlsStoreThumbprintProperty),
+                session.Get(TlsSansProperty),
+                session.Get(TlsStoreLocationProperty));
+        }
+
         private static void LoadTls(
             IInstallerProperties session,
             string? settingsJson,
             bool settingsProtected,
             bool preserveMissing)
         {
-            if (session.Get(TlsModeExplicitProperty) != "1" && !IsBlank(session.Get(TlsModeProperty)))
-            {
-                session.Set(TlsModeExplicitProperty, "1");
-            }
-
             if (settingsProtected)
             {
                 if (IsBlank(session.Get(TlsUiModeProperty)))

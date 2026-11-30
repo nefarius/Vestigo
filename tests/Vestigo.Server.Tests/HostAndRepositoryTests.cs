@@ -194,7 +194,7 @@ public class HostTests : IDisposable
         Assert.Contains(tls.SpkiPin!, body, StringComparison.Ordinal);
         Assert.Contains("vestigo-connect", body, StringComparison.Ordinal);
         Assert.Contains("VESTIGO_TOKEN", body, StringComparison.Ordinal);
-        Assert.Contains("<set in the environment>", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("<set in the environment>", body, StringComparison.Ordinal);
         Assert.DoesNotContain("--token", body, StringComparison.Ordinal);
     }
 
