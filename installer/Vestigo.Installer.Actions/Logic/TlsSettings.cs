@@ -325,7 +325,7 @@ namespace Vestigo.Installer.Actions.Logic
                 RequireAbsolute("VESTIGO_TLS_KEY_PATH", privateKeyPath);
             }
 
-            if (!string.IsNullOrWhiteSpace(certificatePassword) && !string.IsNullOrWhiteSpace(certificatePasswordFile))
+            if (!string.IsNullOrEmpty(certificatePassword) && !string.IsNullOrWhiteSpace(certificatePasswordFile))
             {
                 throw new ArgumentException("VESTIGO_TLS_CERT_PASSWORD and VESTIGO_TLS_CERT_PASSWORD_FILE cannot both be set.");
             }
@@ -339,7 +339,7 @@ namespace Vestigo.Installer.Actions.Logic
             if (hasStore)
             {
                 if (!string.IsNullOrWhiteSpace(privateKeyPath) ||
-                    !string.IsNullOrWhiteSpace(certificatePassword) ||
+                    !string.IsNullOrEmpty(certificatePassword) ||
                     !string.IsNullOrWhiteSpace(certificatePasswordFile))
                 {
                     throw new ArgumentException("VESTIGO_TLS_STORE_THUMBPRINT cannot be combined with a certificate file or password.");
@@ -431,7 +431,15 @@ namespace Vestigo.Installer.Actions.Logic
 
             SetOrRemove(tls, "CertificatePath", settings.CertificatePath);
             SetOrRemove(tls, "PrivateKeyPath", settings.PrivateKeyPath);
-            SetOrRemove(tls, "CertificatePassword", settings.CertificatePassword);
+            if (string.IsNullOrEmpty(settings.CertificatePassword))
+            {
+                Remove(tls, "CertificatePassword");
+            }
+            else
+            {
+                tls.SetIgnoreCase("CertificatePassword", settings.CertificatePassword);
+            }
+
             SetOrRemove(tls, "CertificatePasswordFile", settings.CertificatePasswordFile);
             SetOrRemove(tls, "StoreThumbprint", settings.StoreThumbprint);
             SetOrRemove(tls, "StoreLocation", settings.StoreLocation);
@@ -573,7 +581,7 @@ namespace Vestigo.Installer.Actions.Logic
         {
             if (!string.IsNullOrWhiteSpace(certificatePath) ||
                 !string.IsNullOrWhiteSpace(privateKeyPath) ||
-                !string.IsNullOrWhiteSpace(certificatePassword) ||
+                !string.IsNullOrEmpty(certificatePassword) ||
                 !string.IsNullOrWhiteSpace(certificatePasswordFile) ||
                 !string.IsNullOrWhiteSpace(storeThumbprint) ||
                 (sans != null && sans.Count > 0 && mode == ModeOff))

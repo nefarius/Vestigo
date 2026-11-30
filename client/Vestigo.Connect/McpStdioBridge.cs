@@ -13,6 +13,9 @@ internal sealed class McpStdioBridge(
     PinProbe probe,
     Uri? rewriteOrigin)
 {
+    internal const int MaxSseLineChars = 1_048_576;
+    internal const int MaxSseEventChars = 4_194_304;
+
     public async Task RunAsync(TextReader input, TextWriter output, CancellationToken cancellation)
     {
         while (!cancellation.IsCancellationRequested)
@@ -121,7 +124,7 @@ internal sealed class McpStdioBridge(
         await using Stream stream = await response.Content.ReadAsStreamAsync(cancellation).ConfigureAwait(false);
         if (sse)
         {
-            await ReadSse(stream, output, cancellation).ConfigureAwait(false);
+            await ReadSse(stream, output, id, cancellation).ConfigureAwait(false);
             return;
         }
 
@@ -141,24 +144,36 @@ internal sealed class McpStdioBridge(
         await WriteLine(output, message).ConfigureAwait(false);
     }
 
-    private async Task ReadSse(Stream stream, TextWriter output, CancellationToken cancellation)
+    private async Task ReadSse(Stream stream, TextWriter output, JsonNode? id, CancellationToken cancellation)
     {
-        using StreamReader reader = new(stream);
+        byte[] buffer = new byte[8192];
+        char[] chars = new char[8192];
+        Decoder decoder = Encoding.UTF8.GetDecoder();
+        StringBuilder line = new();
         StringBuilder data = new();
         while (true)
         {
-            string? line;
+            int read;
             try
             {
-                line = await reader.ReadLineAsync(cancellation).ConfigureAwait(false);
+                read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellation).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
                 break;
             }
 
-            if (line is null)
+            if (read == 0)
             {
+                if (line.Length > 0)
+                {
+                    if (!TryAppendSseLine(data, line.ToString(), out string? error))
+                    {
+                        await WriteError(output, id, error!, -32000).ConfigureAwait(false);
+                        return;
+                    }
+                }
+
                 if (data.Length > 0)
                 {
                     await EmitSseEvent(output, data.ToString()).ConfigureAwait(false);
@@ -167,27 +182,73 @@ internal sealed class McpStdioBridge(
                 break;
             }
 
-            if (line.Length == 0)
+            int count = decoder.GetChars(buffer, 0, read, chars, 0);
+            for (int i = 0; i < count; i++)
             {
-                if (data.Length > 0)
+                char character = chars[i];
+                if (character == '\n')
                 {
-                    await EmitSseEvent(output, data.ToString()).ConfigureAwait(false);
-                    data.Clear();
+                    string text = line.ToString();
+                    line.Clear();
+                    if (text.Length > 0 && text[^1] == '\r')
+                    {
+                        text = text[..^1];
+                    }
+
+                    if (text.Length == 0)
+                    {
+                        if (data.Length > 0)
+                        {
+                            await EmitSseEvent(output, data.ToString()).ConfigureAwait(false);
+                            data.Clear();
+                        }
+
+                        continue;
+                    }
+
+                    if (!TryAppendSseLine(data, text, out string? error))
+                    {
+                        await WriteError(output, id, error!, -32000).ConfigureAwait(false);
+                        return;
+                    }
+
+                    continue;
                 }
 
-                continue;
-            }
-
-            if (line.StartsWith("data:", StringComparison.Ordinal))
-            {
-                if (data.Length > 0)
+                if (line.Length >= MaxSseLineChars)
                 {
-                    data.Append('\n');
+                    await WriteError(output, id, "SSE line exceeds limit", -32000).ConfigureAwait(false);
+                    return;
                 }
 
-                data.Append(line["data:".Length..].TrimStart());
+                line.Append(character);
             }
         }
+    }
+
+    private static bool TryAppendSseLine(StringBuilder data, string line, out string? error)
+    {
+        error = null;
+        if (!line.StartsWith("data:", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        string payload = line["data:".Length..].TrimStart();
+        int extra = payload.Length + (data.Length > 0 ? 1 : 0);
+        if (data.Length + extra > MaxSseEventChars)
+        {
+            error = "SSE event exceeds limit";
+            return false;
+        }
+
+        if (data.Length > 0)
+        {
+            data.Append('\n');
+        }
+
+        data.Append(payload);
+        return true;
     }
 
     private async Task EmitSseEvent(TextWriter output, string payload)

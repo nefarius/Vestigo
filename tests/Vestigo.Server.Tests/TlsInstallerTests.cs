@@ -93,6 +93,22 @@ public class TlsInstallerTests
             null,
             null);
         Assert.Equal(" secret ", tls.CertificatePassword);
+        string spaced = ListenSettings.Merge(
+            null,
+            ListenSettings.Resolve("any", "token", "5098", "0123456789abcdefghij", null),
+            tls: TlsSettings.Resolve(
+                "certificate",
+                @"C:\certs\server.pfx",
+                null,
+                " ",
+                null,
+                null,
+                null,
+                null,
+                null));
+        Assert.Contains("\"CertificatePassword\": \" \"", spaced, StringComparison.Ordinal);
+        Assert.Throws<ArgumentException>(() =>
+            TlsSettings.Resolve("certificate", @"C:\certs\server.pfx", null, " ", @"C:\certs\pw.txt", null, null, null, null));
 
         const string existing = """
             { "Vestigo": { "Tls": { "Mode": "AutoSelfSigned" } } }
@@ -136,13 +152,14 @@ public class TlsInstallerTests
         List<string> log = [];
         SettingsHandoff.Load(properties, settingsJson: null, settingsProtected: true, isUpgrade: true, isInstalled: false, log.Add);
         Assert.Equal(TlsSettings.UiKeep, properties.Get(SettingsHandoff.TlsUiModeProperty));
-        properties.Set(SettingsHandoff.TlsCertPasswordProperty, "hidden-tls-password");
         Dictionary<string, string> data = SettingsHandoff.Prepare(properties, isUpgrade: true, isInstalled: false, string.Empty);
         Assert.Equal("1", data[SettingsHandoff.DataTlsKeep]);
         ResolvedTlsSettings tls = SettingsHandoff.ResolveTlsWrite(data, TlsSettings.ReadExisting("""{ "Vestigo": { "Tls": { "Mode": "AutoSelfSigned" } } }"""));
         Assert.True(tls.Keep);
+        properties.Set(SettingsHandoff.TlsCertPasswordProperty, "hidden-tls-password");
         Assert.DoesNotContain(log, line => line.Contains("hidden-tls-password", StringComparison.Ordinal));
         Assert.DoesNotContain("hidden-tls-password", SettingsHandoff.Describe(properties));
+        Assert.Equal("0", SettingsHandoff.Prepare(properties, isUpgrade: true, isInstalled: false, string.Empty)[SettingsHandoff.DataTlsKeep]);
     }
 
     [Fact]

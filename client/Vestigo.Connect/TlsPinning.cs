@@ -41,6 +41,7 @@ internal static class TlsPinning
 
         SocketsHttpHandler handler = new()
         {
+            AllowAutoRedirect = false,
             AutomaticDecompression = System.Net.DecompressionMethods.None,
             SslOptions =
             {
@@ -94,7 +95,7 @@ internal static class TlsPinning
                 return false;
             }
 
-            bool trusted = MatchesCustomCa(ca, certificate);
+            bool trusted = MatchesCustomCa(ca, certificate, chain);
             probe.Error = trusted ? null : "The server certificate is not signed by the configured CA.";
             return trusted;
         }
@@ -104,7 +105,7 @@ internal static class TlsPinning
         return system;
     }
 
-    private static bool MatchesCustomCa(X509Certificate2 ca, X509Certificate certificate)
+    private static bool MatchesCustomCa(X509Certificate2 ca, X509Certificate certificate, X509Chain? presented)
     {
         X509Certificate2 server = certificate as X509Certificate2 ??
                                   X509CertificateLoader.LoadCertificate(certificate.GetRawCertData());
@@ -114,6 +115,15 @@ internal static class TlsPinning
             custom.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
             custom.ChainPolicy.CustomTrustStore.Add(ca);
             custom.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            custom.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
+            if (presented is not null)
+            {
+                foreach (X509Certificate2 extra in presented.ChainPolicy.ExtraStore)
+                {
+                    custom.ChainPolicy.ExtraStore.Add(extra);
+                }
+            }
+
             if (!custom.Build(server))
             {
                 return false;

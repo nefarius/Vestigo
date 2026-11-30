@@ -380,9 +380,10 @@ namespace Vestigo.Installer.Actions.Logic
             data[DataModules] = modulesSerialized ?? string.Empty;
             data[DataIsUpgrade] = isUpgrade ? "1" : "0";
             data[DataIsInstalled] = isInstalled ? "1" : "0";
-            bool tlsKeep = session.Get(ProtectedProperty) == "1"
-                ? string.Equals(session.Get(TlsUiModeProperty), TlsSettings.UiKeep, StringComparison.OrdinalIgnoreCase)
-                : session.Get(TlsModeExplicitProperty) != "1" && !HasTlsMaterial(session) && (isUpgrade || isInstalled);
+            bool tlsKeep = !HasTlsMaterial(session) &&
+                           (session.Get(ProtectedProperty) == "1"
+                               ? string.Equals(session.Get(TlsUiModeProperty), TlsSettings.UiKeep, StringComparison.OrdinalIgnoreCase)
+                               : session.Get(TlsModeExplicitProperty) != "1" && (isUpgrade || isInstalled));
             data[DataTlsKeep] = tlsKeep ? "1" : "0";
             data[DataTlsMode] = tlsKeep ? string.Empty : session.Get(TlsModeProperty);
             data[DataTlsCertPath] = session.Get(TlsCertPathProperty);

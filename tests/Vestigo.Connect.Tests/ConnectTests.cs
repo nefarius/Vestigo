@@ -77,6 +77,14 @@ public class ConnectOptionsTests
 public class TlsPinningTests
 {
     [Fact]
+    public void CreateHandlerDisablesAutomaticRedirects()
+    {
+        ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
+        using HttpMessageHandler handler = TlsPinning.CreateHandler(options, new PinProbe());
+        Assert.False(((SocketsHttpHandler)handler).AllowAutoRedirect);
+    }
+
+    [Fact]
     public void PinsMatchAndMismatch()
     {
         using X509Certificate2 certificate = CreateCert();
@@ -121,6 +129,47 @@ public class TlsPinningTests
 
         using X509Certificate2 expired = Issue(ca, caKey, "CN=lab", DateTimeOffset.UtcNow.AddDays(-40), DateTimeOffset.UtcNow.AddDays(-10));
         Assert.False(TlsPinning.Validate(options, probe, ca, expired, null, SslPolicyErrors.RemoteCertificateChainErrors));
+
+        using X509Certificate2 clientOnly = Issue(ca, caKey, "CN=lab", DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(20), ekuOid: "1.3.6.1.5.5.7.3.2");
+        Assert.False(TlsPinning.Validate(options, probe, ca, clientOnly, null, SslPolicyErrors.RemoteCertificateChainErrors));
+    }
+
+    [Fact]
+    public void CustomCaTrustsLeafThroughPresentedIntermediate()
+    {
+        using ECDsa rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        CertificateRequest rootRequest = new("CN=connect-test-root", rootKey, HashAlgorithmName.SHA256);
+        rootRequest.CertificateExtensions.Add(
+            new X509BasicConstraintsExtension(certificateAuthority: true, hasPathLengthConstraint: false, pathLengthConstraint: 0, critical: true));
+        using X509Certificate2 root = rootRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-2), DateTimeOffset.UtcNow.AddDays(30));
+
+        using ECDsa intermediateKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        CertificateRequest intermediateRequest = new("CN=connect-test-int", intermediateKey, HashAlgorithmName.SHA256);
+        intermediateRequest.CertificateExtensions.Add(
+            new X509BasicConstraintsExtension(certificateAuthority: true, hasPathLengthConstraint: false, pathLengthConstraint: 0, critical: true));
+        byte[] serial = RandomNumberGenerator.GetBytes(8);
+        serial[0] &= 0x7F;
+        using X509Certificate2 intermediateIssued = intermediateRequest.Create(
+            root.SubjectName,
+            X509SignatureGenerator.CreateForECDsa(rootKey),
+            DateTimeOffset.UtcNow.AddDays(-1),
+            DateTimeOffset.UtcNow.AddDays(20),
+            serial);
+        using X509Certificate2 intermediate = X509CertificateLoader.LoadCertificate(intermediateIssued.Export(X509ContentType.Cert));
+
+        ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
+        PinProbe probe = new();
+        using X509Certificate2 leaf = Issue(
+            intermediate,
+            intermediateKey,
+            "CN=lab",
+            DateTimeOffset.UtcNow.AddDays(-1),
+            DateTimeOffset.UtcNow.AddDays(20));
+
+        using X509Chain presented = new();
+        presented.ChainPolicy.ExtraStore.Add(intermediate);
+        Assert.True(TlsPinning.Validate(options, probe, root, leaf, presented, SslPolicyErrors.RemoteCertificateChainErrors));
+        Assert.False(TlsPinning.Validate(options, probe, root, leaf, chain: null, SslPolicyErrors.RemoteCertificateChainErrors));
     }
 
     private static ConnectOptions Options(params string[] pins) =>
@@ -143,10 +192,18 @@ public class TlsPinningTests
         ECDsa issuerKey,
         string subject,
         DateTimeOffset notBefore,
-        DateTimeOffset notAfter)
+        DateTimeOffset notAfter,
+        string? ekuOid = "1.3.6.1.5.5.7.3.1")
     {
         using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         CertificateRequest request = new(subject, key, HashAlgorithmName.SHA256);
+        if (ekuOid is not null)
+        {
+            OidCollection usages = new();
+            usages.Add(new Oid(ekuOid));
+            request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(usages, critical: true));
+        }
+
         byte[] serial = RandomNumberGenerator.GetBytes(8);
         serial[0] &= 0x7F;
         using X509Certificate2 issued = request.Create(
@@ -284,6 +341,73 @@ public class McpStdioBridgeTests
         Assert.Contains("\"a\":1", lines[1], StringComparison.Ordinal);
         Assert.Contains("\"b\":2", lines[2], StringComparison.Ordinal);
         Assert.DoesNotContain("}{", output.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SseRejectsOversizedLine()
+    {
+        string huge = "data: " + new string('a', McpStdioBridge.MaxSseLineChars) + "\n\n";
+        StubHandler handler = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(huge)
+            {
+                Headers = { ContentType = new MediaTypeHeaderValue("text/event-stream") }
+            }
+        }));
+        using HttpClient client = new(handler);
+        ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
+        using StringWriter output = new();
+        await new McpStdioBridge(client, options.Url, options, new PinProbe(), null)
+            .RunAsync(new StringReader("""{"jsonrpc":"2.0","id":3,"method":"sse"}""" + "\n"), output, CancellationToken.None);
+        Assert.Contains("SSE line exceeds limit", output.ToString(), StringComparison.Ordinal);
+        Assert.Contains("\"id\":3", output.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SsePreservesMultilineEventsWithinLimits()
+    {
+        StubHandler handler = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\ndata: \"result\":{\"ok\":true}}\n\n")
+            {
+                Headers = { ContentType = new MediaTypeHeaderValue("text/event-stream") }
+            }
+        }));
+        using HttpClient client = new(handler);
+        ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
+        using StringWriter output = new();
+        await new McpStdioBridge(client, options.Url, options, new PinProbe(), null)
+            .RunAsync(new StringReader("""{"jsonrpc":"2.0","id":1,"method":"sse"}""" + "\n"), output, CancellationToken.None);
+        Assert.Contains("\"ok\":true", output.ToString(), StringComparison.Ordinal);
+        Assert.Contains("\"id\":1", output.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SseRejectsOversizedEvent()
+    {
+        StringBuilder sse = new();
+        string chunk = "data: " + new string('a', McpStdioBridge.MaxSseLineChars - 16) + "\n";
+        for (int i = 0; i < 5; i++)
+        {
+            sse.Append(chunk);
+        }
+
+        sse.Append('\n');
+        StubHandler handler = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(sse.ToString())
+            {
+                Headers = { ContentType = new MediaTypeHeaderValue("text/event-stream") }
+            }
+        }));
+        using HttpClient client = new(handler);
+        ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
+        using StringWriter output = new();
+        await new McpStdioBridge(client, options.Url, options, new PinProbe(), null)
+            .RunAsync(new StringReader("""{"jsonrpc":"2.0","id":4,"method":"sse"}""" + "\n"), output, CancellationToken.None);
+        Assert.Contains("SSE event exceeds limit", output.ToString(), StringComparison.Ordinal);
+        Assert.Contains("\"id\":4", output.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
