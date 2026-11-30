@@ -2,7 +2,7 @@
 
 ASP.NET Core 10 host for the Vestigo MCP server: Streamable HTTP at `/mcp`, an anonymous landing page at `/`, anonymous `/health`, an anonymous `/favicon.ico` (the Vestigo logo), and optional `/files` transfer when the Files module is enabled (API token or a one-time `?ticket=` minted by the file tools). The product overview, installer, and security model are in the [repository README](../README.md).
 
-Settings and spools are outside the content root; see [configuration](../docs/configuration.md).
+Settings and spools are outside the content root; see [configuration](../docs/configuration.md). Optional Kestrel HTTPS (`Vestigo:Tls`) is documented there; `vestigo-connect` is the pinned stdio client.
 
 `/config` is the MudBlazor settings page for direct loopback connections. It edits every `Vestigo` setting and can restart the installed Windows service. It bypasses API-token authentication for local users, so never proxy it or its `/_blazor`, `/_framework` and `/_content` routes. MudBlazor CSS and fonts under `/_content/MudBlazor/` (not `.js`) are also used by the one-time `/system/logon/consent/{id}` page and are reachable off loopback; scripts stay loopback-only. See the [local administration security boundary](../docs/security.md#local-configuration).
 

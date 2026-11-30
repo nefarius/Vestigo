@@ -1,4 +1,8 @@
+using System.Net;
 using System.Runtime.InteropServices;
+using System.Security.Authentication;
+
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -76,9 +80,31 @@ if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
 }
 
 ListenEndpoint.RejectConflictingKestrelEndpoints(builder.Configuration);
-ListenBinding listenBinding = ListenEndpoint.Resolve(vestigo.ListenAddress, vestigo.ListenPort, System.Net.Sockets.Socket.OSSupportsIPv6);
-builder.WebHost.UseUrls(listenBinding.Url);
+ListenBinding listenBinding = ListenEndpoint.Resolve(
+    vestigo.ListenAddress,
+    vestigo.ListenPort,
+    System.Net.Sockets.Socket.OSSupportsIPv6,
+    vestigo.Tls.IsEnabled);
+TlsCertificateLoad tls = TlsCertificateProvider.Load(vestigo);
+builder.WebHost.ConfigureKestrel(kestrel =>
+{
+    kestrel.Listen(listenBinding.BindAddress, listenBinding.Port, listen =>
+    {
+        if (tls.Certificate is null)
+        {
+            return;
+        }
+
+        listen.UseHttps(https =>
+        {
+            https.ServerCertificate = tls.Certificate;
+            https.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+            https.ClientCertificateMode = ClientCertificateMode.NoCertificate;
+        });
+    });
+});
 builder.Services.AddSingleton(vestigo);
+builder.Services.AddSingleton(tls.Info);
 builder.Services.AddRazorComponents().AddInteractiveServerComponents();
 builder.Services.AddMudServices();
 builder.Services.AddSingleton<ConfigurationEditor>();
@@ -190,6 +216,22 @@ if (vestigo.GetExposureWarning() is { } exposureWarning)
     app.Logger.LogWarning("{ExposureWarning}", exposureWarning);
 }
 
+if (tls.Info.Enabled)
+{
+    app.Logger.LogInformation(
+        "Vestigo TLS {Mode} is enabled. SPKI pin {SpkiPin}. Certificate {Subject} expires {NotAfterUtc:u}.",
+        tls.Info.Mode,
+        tls.Info.SpkiPin,
+        tls.Info.Subject,
+        tls.Info.NotAfterUtc);
+}
+else if (vestigo.IsBoundBeyondLoopback)
+{
+    app.Logger.LogInformation(
+        "Vestigo is listening on non-loopback address {Endpoint} over plain HTTP. Enable Vestigo:Tls or use a TLS-terminating proxy to encrypt LAN traffic.",
+        vestigo.FormattedListenEndpoint);
+}
+
 if (vestigo.GetVolumeRootWarning() is { } volumeRootWarning)
 {
     app.Logger.LogWarning("{VolumeRootWarning}", volumeRootWarning);
@@ -236,17 +278,27 @@ await app.RunAsync();
 /// <summary>Entry point marker used by the test host.</summary>
 public partial class Program;
 
-internal readonly record struct ListenBinding(string Url, string? Warning);
+internal readonly record struct ListenBinding(string Url, string? Warning)
+{
+    public Uri ListenUri => new(Url, UriKind.Absolute);
+
+    public IPAddress BindAddress => IPAddress.Parse(ListenUri.IdnHost);
+
+    public int Port => ListenUri.IsDefaultPort
+        ? ListenUri.Scheme == Uri.UriSchemeHttps ? 443 : 80
+        : ListenUri.Port;
+}
 
 internal static class ListenEndpoint
 {
-    public static string Url(string address, int port)
+    public static string Url(string address, int port, bool https = false)
     {
         System.Net.IPAddress ip = System.Net.IPAddress.Parse(address);
         string host = ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
             ? $"[{ip}]"
             : ip.ToString();
-        return $"http://{host}:{port}";
+        string scheme = https ? "https" : "http";
+        return $"{scheme}://{host}:{port}";
     }
 
     /// <summary>
@@ -254,17 +306,17 @@ internal static class ListenEndpoint
     ///     <c>0.0.0.0</c> with a warning when the host has IPv6 disabled. Explicit IPv6 addresses such as <c>::1</c>
     ///     keep their configured address without falling back.
     /// </summary>
-    public static ListenBinding Resolve(string address, int port, bool osSupportsIPv6)
+    public static ListenBinding Resolve(string address, int port, bool osSupportsIPv6, bool https = false)
     {
         System.Net.IPAddress ip = System.Net.IPAddress.Parse(address);
         if (ip.Equals(System.Net.IPAddress.IPv6Any) && !osSupportsIPv6)
         {
             return new ListenBinding(
-                $"http://0.0.0.0:{port}",
+                Url("0.0.0.0", port, https),
                 $"Vestigo:ListenAddress is '::', but IPv6 is not available on this host; falling back to 0.0.0.0:{port} (IPv4 only).");
         }
 
-        return new ListenBinding(Url(address, port), null);
+        return new ListenBinding(Url(address, port, https), null);
     }
 
     public static void RejectConflictingKestrelEndpoints(Microsoft.Extensions.Configuration.IConfiguration configuration)

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
@@ -438,6 +439,35 @@ public class ConfigurationEditorTests : IDisposable
         ConfigurationSnapshot reloaded = _editor.Load();
         Assert.Equal("scalar", reloaded.Values["Modules"]!.GetValue<string>());
         Assert.True(reloaded.Values["Modules:Trace"]!["Enabled"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public void TlsSettingsRoundTripThroughTheEditor()
+    {
+        ConfigurationSnapshot snapshot = _editor.Load();
+        Assert.Equal("Off", snapshot.Values["Tls"]!["Mode"]!.GetValue<string>());
+        snapshot.Values["Tls"]!["Mode"] = "AutoSelfSigned";
+        snapshot.Values["Tls"]!["AdditionalSubjectAlternativeNames"] = new JsonArray("lab.example.test", "192.0.2.10");
+        _editor.Save(snapshot);
+        ConfigurationSnapshot loaded = _editor.Load();
+        Assert.Equal("AutoSelfSigned", loaded.Values["Tls"]!["Mode"]!.GetValue<string>());
+        Assert.Equal("lab.example.test", loaded.Values["Tls"]!["AdditionalSubjectAlternativeNames"]![0]!.GetValue<string>());
+        loaded.Values["Tls"]!["Mode"] = "Certificate";
+        loaded.Values["Tls"]!["CertificatePath"] = Path.Combine(_directory, "server.pfx");
+        loaded.Values["Tls"]!["PrivateKeyPath"] = Path.Combine(_directory, "server.key");
+        loaded.Values["Tls"]!["CertificatePassword"] = "not-logged";
+        loaded.Values["Tls"]!["StoreLocation"] = "CurrentUser";
+        loaded.Values["Tls"]!["AdditionalSubjectAlternativeNames"] = new JsonArray();
+        _editor.Save(loaded);
+        using var stream = new MemoryStream(File.ReadAllBytes(VestigoPaths.SettingsFilePath));
+        var configuration = new ConfigurationBuilder().AddJsonStream(stream).Build();
+        VestigoOptions options = new();
+        configuration.GetSection("Vestigo").Bind(options);
+        options.Validate();
+        Assert.Equal(TlsMode.Certificate, options.Tls.Mode);
+        Assert.Equal("not-logged", options.Tls.CertificatePassword);
+        Assert.Equal(Path.Combine(_directory, "server.key"), options.Tls.PrivateKeyPath);
+        Assert.Equal(StoreLocation.CurrentUser, options.Tls.StoreLocation);
     }
 
     [Fact]

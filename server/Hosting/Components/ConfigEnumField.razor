@@ -1,5 +1,5 @@
 <MudSelect T="string" Label="@Label" Value="@_value" ValueChanged="Changed" ToStringFunc="@ConfigurationFieldMetadata.EnumDisplayLabel"
-           Variant="Variant.Outlined" Class="@Class" Error="@(_error is not null)" ErrorText="@_error">
+           Variant="Variant.Outlined" Class="@Class" HelperText="@HelperText" Error="@(_error is not null)" ErrorText="@_error">
     @foreach (string name in _names)
     {
         <MudSelectItem T="string" Value="@name">@ConfigurationFieldMetadata.EnumDisplayLabel(name)</MudSelectItem>
@@ -11,6 +11,7 @@
     [Parameter] public string? Value { get; set; }
     [Parameter, EditorRequired] public Type EnumType { get; set; } = typeof(object);
     [Parameter] public string Class { get; set; } = "my-3";
+    [Parameter] public string? HelperText { get; set; }
     [Parameter] public EventCallback<string> ValueChanged { get; set; }
     [Parameter] public EventCallback<bool> ValidChanged { get; set; }
     private string[] _names = [];

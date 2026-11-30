@@ -14,7 +14,7 @@ dotnet run --project server
 
 Publishing and the MSI need the same SDK. `BuildInstaller` also needs:
 
-- Visual Studio MSBuild with the MSVC v143 toolset. `BuildCredentialProvider` builds `credential-provider/Vestigo.CredentialProvider.vcxproj`, and `PublishInputHelper` publishes the Native AOT `Vestigo.InputHelper.exe` with the MSVC x64 toolset.
+- Visual Studio MSBuild with the MSVC v143 toolset. `BuildCredentialProvider` builds `credential-provider/Vestigo.CredentialProvider.vcxproj`, and `PublishInputHelper` publishes the Native AOT `Vestigo.InputHelper.exe` with the MSVC x64 toolset. `PublishConnect` publishes Native AOT `vestigo-connect` and is not part of the MSI payload.
 - WiX CLI 5.0.2 and the matching extensions below.
 - Network access. The installer build downloads pinned third-party tools and verifies them before packaging.
 
@@ -24,7 +24,10 @@ An installed MSI, as opposed to `dotnet run`, needs the x64 .NET Runtime 10.0 an
 
 ```powershell
 .\build.ps1 PublishLocal
+.\build.ps1 PublishConnect
 ```
+
+`PublishConnect` writes Native AOT `vestigo-connect` under `publish-connect/<rid>` (`win-x64` on Windows). It is not staged into the MSI payload.
 
 ## Installer
 

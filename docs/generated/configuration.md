@@ -151,6 +151,14 @@ Generated from `VestigoOptions` property defaults. Do not edit by hand.
 | `System:AllowReboot` | `false` |
 | `System:AllowUacChanges` | `false` |
 | `System:LogonConsentLifetime` | `00:05:00` |
+| `Tls:AdditionalSubjectAlternativeNames` | `empty` |
+| `Tls:CertificatePassword` | `null` |
+| `Tls:CertificatePasswordFile` | `null` |
+| `Tls:CertificatePath` | `null` |
+| `Tls:Mode` | `Off` |
+| `Tls:PrivateKeyPath` | `null` |
+| `Tls:StoreLocation` | `LocalMachine` |
+| `Tls:StoreThumbprint` | `null` |
 | `Updates:AllowSelfUpdate` | `false` |
 | `VolumeRootAccess` | `Read, Write, Execute` |
 | `VolumeRoots` | `None` |

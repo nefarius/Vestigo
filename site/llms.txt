@@ -9,7 +9,7 @@ Key facts:
 - Windows only. Installed MSI needs the x64 .NET Runtime 10.0 and the x64 ASP.NET Core Runtime 10.0 (the ASP.NET Core 10.0 Hosting Bundle includes both).
 - A fresh MSI install binds every interface and writes a generated bearer token. `dotnet run` uses loopback with no tokens until you add some.
 - `/mcp` is the MCP endpoint. `/health` is anonymous. `/config` is localhost-only local administration and must never be proxied.
-- Powerful modules stay off until enabled. Individual actions have separate gates even after a module is on. Traffic is plain HTTP.
+- Powerful modules stay off until enabled. Individual actions have separate gates even after a module is on. HTTPS is optional (`Vestigo:Tls`); `vestigo-connect` pins the SPKI digest.
 - This file covers the project site. Follow Booklet links for agent-oriented workflows, then Documentation for tool contracts and security.
 
 ## Booklet

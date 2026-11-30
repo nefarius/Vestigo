@@ -8,7 +8,7 @@ Property defaults are generated in [generated/configuration.md](generated/config
 
 ## Local configuration page
 
-Open `http://localhost:5098/config` on the machine running Vestigo, using its configured port. A loopback IP such as `127.0.0.1` or `[::1]` also works when that address is bound. A listener bound only to a non-loopback IP must be changed to loopback or a wildcard in the JSON file before the page is reachable.
+Open `http://localhost:5098/config` (or `https://localhost:5098/config` when `Tls:Mode` is not `Off`) on the machine running Vestigo, using its configured port. When HTTPS is on, the page shows the active SPKI SHA-256 pin and a `vestigo-connect` snippet that reads `VESTIGO_TOKEN` from the environment. A loopback IP such as `127.0.0.1` or `[::1]` also works when that address is bound. A listener bound only to a non-loopback IP must be changed to loopback or a wildcard in the JSON file before the page is reachable.
 
 The MudBlazor page groups every writable `Vestigo` option, including disabled modules and their gates. It provides switches, labelled enum lists, flag selectors, text fields, and one-entry-per-line string lists. Enum lists show spaced labels such as `Fixed Volumes`; the saved value keeps the original name, such as `FixedVolumes`. Flag selectors save comma-separated names and an empty selection is `None`. Named roots are rows with a name, an absolute path, and access flags, not a raw JSON array. Plugin package hashes are rows with a plugin ID and a SHA-256 digest. Properties whose names end in `Bytes` use an exact quantity with a `B`, `KiB`, `MiB`, or `GiB` unit and are stored as a whole number of bytes. KiB, MiB, and GiB are powers of 1024. Durations use an exact quantity of milliseconds, seconds, minutes, hours, or days and are stored as invariant `TimeSpan` text (`hh:mm:ss`, or `d.hh:mm:ss` when the value is at least one day). A quantity that is malformed, fractional at the stored resolution, or too large stays on the form and blocks Save. Optional tool paths (`Devices:NefconPath`, `DebugOutput:ExecutablePath`, and `Logs:RipgrepPath`) stay empty when Vestigo should use the bundled executable next to `Vestigo.exe`; each field says which file that is. **Dark mode** in the page header is stored in that browser (`vestigo-config-theme`). With no saved choice, the page follows the system theme until the switch is used. Secret fields are masked; API-token lists are visible to local users. A value with no dedicated editor, including an unknown plugin object, stays in a JSON field and must remain valid JSON of the same type. Plugin-specific values already in the machine file are retained and editable. The page does not configure Windows service identity, firewall rules, or other MSI installation choices outside `Vestigo` settings.
 
@@ -21,7 +21,15 @@ This is local administration without an API token, including when `/mcp` require
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `ListenAddress` | `127.0.0.1` | IP address to bind: loopback (`127.0.0.1`, `::1`), IPv4-only wildcard (`0.0.0.0`), dual-stack IPv4 and IPv6 wildcard (`::`, the MSI default on a fresh install; falls back to `0.0.0.0` with a startup warning when IPv6 is disabled on the host), or a specific interface IP. Host names are rejected, as is `Kestrel:Endpoints`. Changing it requires a service restart. Binding beyond loopback without `ApiTokens` logs a startup warning. |
-| `ListenPort` | `5098` | HTTP port. Changing it requires a service restart. |
+| `ListenPort` | `5098` | HTTP or HTTPS port. Changing it requires a service restart. |
+| `Tls:Mode` | `Off` | `Off` keeps plain HTTP (the fresh-install default). `AutoSelfSigned` generates a persisted ECDSA P-256 certificate under `<settings>\tls` with a stable SPKI SHA-256 pin. `Certificate` loads a PFX, PEM, or Windows store certificate. Changing TLS requires a restart. |
+| `Tls:CertificatePath` | empty | Absolute `.pfx`/`.p12` or PEM certificate path. Used only when `Mode` is `Certificate`. |
+| `Tls:PrivateKeyPath` | empty | Absolute PEM private-key path when `CertificatePath` is PEM without an embedded key. |
+| `Tls:CertificatePassword` | empty | PFX password. Mutually exclusive with `CertificatePasswordFile`. Never logged. Masked on `/config`. |
+| `Tls:CertificatePasswordFile` | empty | Absolute path of a file whose contents are the PFX password. |
+| `Tls:StoreThumbprint` | empty | Windows `My` store SHA-1 thumbprint. Mutually exclusive with `CertificatePath`. Windows only. |
+| `Tls:StoreLocation` | `LocalMachine` | Windows store location used with `StoreThumbprint`. |
+| `Tls:AdditionalSubjectAlternativeNames` | empty | Extra DNS names or IP addresses included on an `AutoSelfSigned` certificate. Wildcards are rejected. |
 | `ApiTokens` | empty | Bearer tokens. Empty means anonymous `/mcp`; strongly recommended whenever `ListenAddress` is not loopback. |
 | `AllowedInputRoots` | empty (uses `<settings>\traces`) | Roots for ETL, PDB, TMF, and uploaded zip paths. Empty means the built-in folder `%ProgramData%\Nefarius Software Solutions\Vestigo\traces` (or `traces` under `VESTIGO_SETTINGS_DIR`). Configured values replace that default; they are not merged with it. Do not put a whole volume here: symbol lookup searches each input root recursively for `*.pdb`. |
 | `AllowedOutputRoots` | empty (uses `<settings>\traces`) | Roots for conversion output and archive extraction. Empty uses the same built-in `traces` folder. |
@@ -245,6 +253,29 @@ Authenticated remote access with opt-in modules. Retrieve a generated MSI token 
   }
 }
 ```
+
+## vestigo-connect
+
+`vestigo-connect` is a cross-platform Native AOT stdio-to-HTTPS MCP bridge. GitHub Releases attach `win-x64`, `linux-x64`, and `osx-arm64` archives; the MSI does not install it. Point an MCP agent at the binary instead of `https://host:5098/mcp` when `Tls:Mode` is not `Off`. Copy the SPKI SHA-256 pin from `/config` (or the service startup log). The snippet on that page reads `VESTIGO_TOKEN` from the environment and does not print a secret.
+
+```json
+{
+  "mcpServers": {
+    "vestigo": {
+      "command": "vestigo-connect",
+      "args": [
+        "--url", "https://lab:5098/mcp",
+        "--pin", "sha256:<from /config>"
+      ],
+      "env": {
+        "VESTIGO_TOKEN": "<set in the environment>"
+      }
+    }
+  }
+}
+```
+
+`--url` / `VESTIGO_URL`, `--pin` / `VESTIGO_TLS_PIN` (repeatable, or comma-separated in the environment), `--ca-cert` / `VESTIGO_CA_CERT`, `--token` / `VESTIGO_TOKEN` or `--token-file` / `VESTIGO_TOKEN_FILE`, and `--session-id` / `VESTIGO_SESSION_ID` (`X-Vestigo-Session-Id`) are the connection flags. `--local-proxy` binds `127.0.0.1` (port from `--local-proxy-port`, default ephemeral) and rewrites exact-origin `/files`, `/desktop/shares`, and `/system/logon/consent` URLs in MCP results. `/config` is refused.
 
 ## Windows servicing
 

@@ -1,0 +1,121 @@
+using Vestigo.Installer.Actions.Logic;
+
+namespace Vestigo.Server.Tests;
+
+public class TlsInstallerTests
+{
+    [Fact]
+    public void FreshInstallWritesOffAndUpgradeKeepsExisting()
+    {
+        ResolvedTlsSettings fresh = TlsSettings.Resolve(null, null, null, null, null, null, null, null, null);
+        Assert.False(fresh.Keep);
+        Assert.Equal(TlsSettings.ModeOff, fresh.Mode);
+
+        const string existing = """
+            { "Vestigo": { "Tls": { "Mode": "AutoSelfSigned", "AdditionalSubjectAlternativeNames": ["lab.example.test"] } } }
+            """;
+        ResolvedTlsSettings keep = TlsSettings.Resolve(
+            null, null, null, null, null, null, null, null, TlsSettings.ReadExisting(existing), isUpgrade: true);
+        Assert.True(keep.Keep);
+
+        string merged = ListenSettings.Merge(
+            existing,
+            ListenSettings.Resolve("localhost", "none", "5098", null, null),
+            tls: keep);
+        Assert.Contains("AutoSelfSigned", merged, StringComparison.Ordinal);
+        Assert.Contains("lab.example.test", merged, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CertificateModeWritesPathAndOmitsPasswordFromDescribe()
+    {
+        ResolvedTlsSettings tls = TlsSettings.Resolve(
+            "certificate",
+            @"C:\certs\server.pfx",
+            null,
+            "super-secret-password",
+            null,
+            null,
+            null,
+            null,
+            null);
+        string json = ListenSettings.Merge(
+            null,
+            ListenSettings.Resolve("any", "token", "5098", "0123456789abcdefghij", null),
+            tls: tls);
+        Assert.Contains("Certificate", json, StringComparison.Ordinal);
+        Assert.Contains(@"C:\\certs\\server.pfx", json, StringComparison.Ordinal);
+        Assert.Contains("super-secret-password", json, StringComparison.Ordinal);
+
+        DictionaryInstallerProperties properties = new();
+        properties.Set(SettingsHandoff.TlsModeProperty, "certificate");
+        properties.Set(SettingsHandoff.TlsCertPasswordProperty, "super-secret-password");
+        properties.Set(SettingsHandoff.ListenModeExplicitProperty, "1");
+        properties.Set(SettingsHandoff.ListenModeProperty, "any");
+        string described = SettingsHandoff.Describe(properties);
+        Assert.Contains("tls=certificate", described, StringComparison.Ordinal);
+        Assert.DoesNotContain("super-secret-password", described, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SilentAutoWritesSansAndOffClearsMaterial()
+    {
+        const string existing = """
+            { "Vestigo": { "Tls": { "Mode": "Certificate", "CertificatePath": "C:\\\\old.pfx", "CertificatePassword": "old" } } }
+            """;
+        ResolvedTlsSettings off = TlsSettings.Resolve("off", null, null, null, null, null, null, null, TlsSettings.ReadExisting(existing));
+        string cleared = ListenSettings.Merge(existing, ListenSettings.Resolve("localhost", "none", "5098", null, null), tls: off);
+        Assert.Contains("\"Mode\": \"Off\"", cleared, StringComparison.Ordinal);
+        Assert.DoesNotContain("CertificatePath", cleared, StringComparison.Ordinal);
+        Assert.DoesNotContain("old", cleared, StringComparison.Ordinal);
+
+        ResolvedTlsSettings auto = TlsSettings.Resolve(
+            "auto", null, null, null, null, null, null, "lab.example.test,192.0.2.8", null);
+        string written = ListenSettings.Merge(null, ListenSettings.Resolve("any", "none", "5098", null, null), tls: auto);
+        Assert.Contains("AutoSelfSigned", written, StringComparison.Ordinal);
+        Assert.Contains("lab.example.test", written, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ProtectedKeepIsTheDefaultAndPasswordStaysOutOfHandoffLogs()
+    {
+        DictionaryInstallerProperties properties = new();
+        List<string> log = [];
+        SettingsHandoff.Load(properties, settingsJson: null, settingsProtected: true, isUpgrade: true, isInstalled: false, log.Add);
+        Assert.Equal(TlsSettings.UiKeep, properties.Get(SettingsHandoff.TlsUiModeProperty));
+        properties.Set(SettingsHandoff.TlsCertPasswordProperty, "hidden-tls-password");
+        Dictionary<string, string> data = SettingsHandoff.Prepare(properties, isUpgrade: true, isInstalled: false, string.Empty);
+        Assert.Equal("1", data[SettingsHandoff.DataTlsKeep]);
+        ResolvedTlsSettings tls = SettingsHandoff.ResolveTlsWrite(data, TlsSettings.ReadExisting("""{ "Vestigo": { "Tls": { "Mode": "AutoSelfSigned" } } }"""));
+        Assert.True(tls.Keep);
+        Assert.DoesNotContain(log, line => line.Contains("hidden-tls-password", StringComparison.Ordinal));
+        Assert.DoesNotContain(SettingsHandoff.Describe(properties), "hidden-tls-password");
+    }
+
+    [Fact]
+    public void InstallerSource_WiresTlsDialogAndHiddenPassword()
+    {
+        string root = RepositoryRoot();
+        string listen = File.ReadAllText(Path.Combine(root, "installer", "ListenPage.cs"));
+        string actions = File.ReadAllText(Path.Combine(root, "installer", "Vestigo.Installer.Actions", "CustomActions.cs"));
+        Assert.Contains("VestigoTlsDlg", listen, StringComparison.Ordinal);
+        Assert.Contains("Plain HTTP (default)", listen, StringComparison.Ordinal);
+        Assert.Contains("Keep existing TLS settings (recommended)", listen, StringComparison.Ordinal);
+        Assert.Contains("VESTIGO_TLS_CERT_PASSWORD", listen, StringComparison.Ordinal);
+        Assert.Contains("Hidden", listen, StringComparison.Ordinal);
+        Assert.Contains("Path.Combine(product, \"tls\")", actions, StringComparison.Ordinal);
+        Assert.Contains("tls=" , actions, StringComparison.Ordinal);
+    }
+
+    private static string RepositoryRoot()
+    {
+        DirectoryInfo? directory = new(AppContext.BaseDirectory);
+        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Vestigo.sln")))
+        {
+            directory = directory.Parent;
+        }
+
+        Assert.NotNull(directory);
+        return directory.FullName;
+    }
+}

@@ -29,6 +29,7 @@
             else
             {
                 <ConfigEnumField Label="@path" EnumType="enumType" Value="@enumName" ValueChanged="@(value => Set(key, JsonValue.Create(value)))"
+                                 HelperText="@ConfigurationFieldMetadata.BundledExecutableHint(path)"
                                  ValidChanged="@(valid => Report(key, valid))" />
             }
         }
@@ -36,7 +37,8 @@
         {
             <MudTextField T="string" Immediate="true" Label="@path" Value="@string.Join("\n", strings.Select(item => item?.GetValue<string>()))"
                           ValueChanged="@(value => Set(key, new JsonArray(value.Replace("\r", "").Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => (JsonNode?)JsonValue.Create(line)).ToArray())))"
-                          Lines="3" Variant="Variant.Outlined" Class="my-3" HelperText="One entry per line. Leave empty to clear the list." />
+                          Lines="3" Variant="Variant.Outlined" Class="my-3"
+                          HelperText="@(ConfigurationFieldMetadata.BundledExecutableHint(path) ?? "One entry per line. Leave empty to clear the list.")" />
         }
         else if (field.Value is JsonArray roots && ConfigurationFieldMetadata.IsNamedRoots(path))
         {
@@ -65,7 +67,7 @@
                 field.Value is JsonValue scalar && scalar.TryGetValue<string>(out string? s) ? s : field.Value?.ToJsonString(ConfigurationEditor.JsonOptions) ?? "";
             <MudTextField T="string" Immediate="true" Value="@text" ValueChanged="@(value => Change(key, value, field.Value))" Label="@path"
                           Lines="@(structured ? 4 : 1)" Variant="Variant.Outlined" Class="my-3"
-                          InputType="@(path.Contains("Secret", StringComparison.OrdinalIgnoreCase) && !structured ? InputType.Password : InputType.Text)"
+                          InputType="@(!structured && IsSecretField(path) ? InputType.Password : InputType.Text)"
                           HelperText="@(structured ? "JSON value without a dedicated editor. It must stay valid JSON of the same type." : ConfigurationFieldMetadata.BundledExecutableHint(path) ?? "")" />
         }
         @if (_errors.TryGetValue(key, out string? error)) { <MudAlert Severity="Severity.Error">@error</MudAlert> }
@@ -81,6 +83,10 @@
     [Parameter] public string Search { get; set; } = "";
     private readonly Dictionary<string, string> _drafts = [];
     private readonly Dictionary<string, string> _errors = [];
+    private static bool IsSecretField(string path) =>
+        path.Contains("Secret", StringComparison.OrdinalIgnoreCase) ||
+        (path.Contains("Password", StringComparison.OrdinalIgnoreCase) &&
+         !path.EndsWith("PasswordFile", StringComparison.OrdinalIgnoreCase));
     private void Set(string key, JsonNode? value) => Values[key] = value;
     private string FullPath(string key) => string.IsNullOrEmpty(Prefix) ? key : Prefix + ":" + key;
     private Task Report(string key, bool valid) => ValidityChanged.InvokeAsync((FullPath(key), valid));

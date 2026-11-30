@@ -30,6 +30,8 @@ public sealed class VestigoOptions
 
     public int ListenPort { get; set; } = 5098;
 
+    public TlsOptions Tls { get; set; } = new();
+
     public List<string> ApiTokens { get; set; } = [];
 
     public List<string> AllowedInputRoots { get; set; } = [];
@@ -205,6 +207,19 @@ public sealed class VestigoOptions
             ? $"[{ip}]:{port}"
             : $"{address}:{port}";
 
+    /// <summary>Scheme and host used when an HTTP context is not available.</summary>
+    public string PublicOrigin
+    {
+        get
+        {
+            string host = IPAddress.TryParse(ListenAddress, out IPAddress? ip) && ip.AddressFamily == AddressFamily.InterNetworkV6
+                ? $"[{ip}]"
+                : ListenAddress;
+            string scheme = Tls.IsEnabled ? "https" : "http";
+            return $"{scheme}://{host}:{ListenPort}";
+        }
+    }
+
     /// <summary>
     ///     Returns a startup warning when the server is reachable from the network without any API token, otherwise null.
     ///     The message never contains token values.
@@ -245,6 +260,8 @@ public sealed class VestigoOptions
         {
             throw new InvalidOperationException("Vestigo:ListenPort must be between 1 and 65535.");
         }
+
+        Tls.Validate();
 
         if (ApiTokens.Any(string.IsNullOrWhiteSpace))
         {

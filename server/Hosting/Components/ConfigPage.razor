@@ -2,6 +2,8 @@
 @rendermode InteractiveServer
 @inject ConfigurationEditor Editor
 @inject ServiceRestart Restart
+@inject ITlsRuntimeInfo Tls
+@inject VestigoOptions Options
 
 <MudPopoverProvider />
 <MudDialogProvider />
@@ -14,6 +16,17 @@
     </MudStack>
     <MudText Class="mb-4">Edit machine settings, then save and restart Vestigo to apply them. Restart interrupts active jobs and client connections.</MudText>
     <MudAlert Severity="Severity.Warning" Class="mb-4">This page exposes credentials and privileged settings to local users. Keep this route private and never forward it through a proxy.</MudAlert>
+    @if (Tls.Enabled)
+    {
+        <MudPaper Class="pa-4 mb-4" Outlined="true">
+            <MudText Typo="Typo.h6" Class="mb-2">TLS</MudText>
+            <MudText Typo="Typo.body2">Mode @Tls.Mode. Certificate @Tls.Subject expires @Tls.NotAfterUtc?.ToString("u").</MudText>
+            <MudText Typo="Typo.body2" Class="mb-2">SPKI SHA-256 pin <code>@Tls.SpkiPin</code></MudText>
+            <MudTextField T="string" Value="@Tls.SpkiPin" Label="SPKI SHA-256 pin" ReadOnly="true" Variant="Variant.Outlined" Class="my-3" />
+            <MudTextField T="string" Value="@ConnectSnippet" Label="vestigo-connect mcp.json snippet" Lines="14" ReadOnly="true" Variant="Variant.Outlined"
+                          HelperText="The snippet reads VESTIGO_TOKEN from the environment and does not contain the API token." />
+        </MudPaper>
+    }
     @if (_message is not null)
     {
         <MudAlert Severity="_severity" Class="mb-4">@_message</MudAlert>
@@ -65,6 +78,30 @@
     private bool _confirmRestart;
     private bool _restarting;
     private readonly HashSet<string> _invalidFields = [];
+    private string ConnectSnippet
+    {
+        get
+        {
+            int port = Options.ListenPort;
+            string pin = Tls.SpkiPin ?? "";
+            return $$"""
+                {
+                  "mcpServers": {
+                    "vestigo": {
+                      "command": "vestigo-connect",
+                      "args": [
+                        "--url", "https://HOST:{{port}}/mcp",
+                        "--pin", "{{pin}}"
+                      ],
+                      "env": {
+                        "VESTIGO_TOKEN": "<set in the environment>"
+                      }
+                    }
+                  }
+                }
+                """;
+        }
+    }
     private bool Matches(JsonObject values, string prefix) => string.IsNullOrWhiteSpace(_search) ||
         values.Any(field => (prefix + ":" + field.Key).Contains(_search, StringComparison.OrdinalIgnoreCase) ||
             field.Value is JsonObject child && Matches(child, prefix + ":" + field.Key));

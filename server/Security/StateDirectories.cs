@@ -47,7 +47,8 @@ public static class StateDirectories
             Path.GetFullPath(VestigoPaths.LogDirectory),
             Path.GetFullPath(VestigoPaths.SpoolDirectory),
             Path.GetFullPath(VestigoPaths.DefaultSymbolCache),
-            Path.GetFullPath(VestigoPaths.TraceDirectory)
+            Path.GetFullPath(VestigoPaths.TraceDirectory),
+            Path.GetFullPath(VestigoPaths.TlsDirectory)
         ];
 
         if (OperatingSystem.IsWindows())

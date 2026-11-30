@@ -10,6 +10,7 @@ using Microsoft.Extensions.DependencyInjection;
 
 using Vestigo.Configuration;
 using Vestigo.Modules;
+using Vestigo.Security;
 using Vestigo.Tools;
 
 namespace Vestigo.Server.Tests;
@@ -148,6 +149,7 @@ public class HostTests : IDisposable
         string body = await response.Content.ReadAsStringAsync();
         Assert.Contains("Save settings", body);
         Assert.Contains("ListenPort", body);
+        Assert.DoesNotContain("SPKI SHA-256 pin", body, StringComparison.Ordinal);
         Assert.Contains("_framework/blazor", body);
         Assert.Contains("class=\"vestigo-theme-pending\"", body, StringComparison.Ordinal);
         Assert.Contains("html.vestigo-theme-pending body { display: none; }", body, StringComparison.Ordinal);
@@ -174,9 +176,37 @@ public class HostTests : IDisposable
         Environment.SetEnvironmentVariable("VESTIGO_SETTINGS_DIR", _previous);
     }
 
-    private VestigoApplication CreateApplication(string[] tokens)
+    [Fact]
+    public async Task ConfigurationShowsTlsPinWhenHttpsIsEnabled()
+    {
+        await using VestigoApplication application = CreateApplication(["secret-token"], tlsAuto: true);
+        await using var local = application.WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => services.AddSingleton<IStartupFilter>(new LocalPeerStartupFilter())));
+        ITlsRuntimeInfo tls = local.Services.GetRequiredService<ITlsRuntimeInfo>();
+        Assert.True(tls.Enabled);
+        Assert.StartsWith("sha256:", tls.SpkiPin);
+        using HttpClient client = local.CreateClient();
+        using HttpResponseMessage response = await client.GetAsync("/config");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        string body = System.Net.WebUtility.HtmlDecode(await response.Content.ReadAsStringAsync())
+            .Replace("\\u002B", "+", StringComparison.Ordinal);
+        Assert.Contains("SPKI SHA-256 pin", body, StringComparison.Ordinal);
+        Assert.Contains(tls.SpkiPin!, body, StringComparison.Ordinal);
+        Assert.Contains("vestigo-connect", body, StringComparison.Ordinal);
+        Assert.Contains("VESTIGO_TOKEN", body, StringComparison.Ordinal);
+        Assert.Contains("<set in the environment>", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("--token", body, StringComparison.Ordinal);
+    }
+
+    private VestigoApplication CreateApplication(string[] tokens, bool tlsAuto = false)
     {
         int port = ReservePort();
+        string tls = tlsAuto
+            ? """
+            ,
+            "Tls": { "Mode": "AutoSelfSigned" }
+            """
+            : "";
         string json = $$"""
         {
           "Vestigo": {
@@ -184,7 +214,7 @@ public class HostTests : IDisposable
             "ListenPort": {{port}},
             "ApiTokens": [{{string.Join(",", tokens.Select(token => "\"" + token + "\""))}}],
             "AllowedInputRoots": [],
-            "AllowedOutputRoots": []
+            "AllowedOutputRoots": []{{tls}}
           }
         }
         """;
@@ -283,7 +313,12 @@ public class RepositoryBoundaryTests
         Assert.DoesNotContain("defaults (see ", generated, StringComparison.Ordinal);
         foreach (string name in new[]
                  {
-                     "ListenAddress", "ListenPort", "ApiTokens", "AllowedInputRoots", "AllowedOutputRoots",
+                     "ListenAddress", "ListenPort",
+                     "Tls:Mode", "Tls:CertificatePath", "Tls:PrivateKeyPath",
+                     "Tls:CertificatePassword", "Tls:CertificatePasswordFile",
+                     "Tls:StoreThumbprint", "Tls:StoreLocation",
+                     "Tls:AdditionalSubjectAlternativeNames",
+                     "ApiTokens", "AllowedInputRoots", "AllowedOutputRoots",
                      "Roots", "VolumeRoots", "VolumeRootAccess", "Modules", "SymbolServer", "SymbolCache",
                      "SymbolServerAuth:Scheme", "SymbolServerAuth:HeaderName", "SymbolServerAuth:Username",
                      "SymbolServerAuth:Secret", "SymbolServerAuth:SecretFile", "MaxArchiveEntries",

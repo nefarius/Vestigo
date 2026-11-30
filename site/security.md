@@ -16,6 +16,7 @@ Vestigo is meant to give an agent administrator-equivalent reach on a lab PC. Th
 - When `ApiTokens` is non-empty, `/mcp` requires `Authorization: Bearer <token>`, while `/files` accepts that bearer token or a valid one-time ticket. Tokens are compared by SHA-256 digest and are never written to logs.
 - `/` and `/health` stay anonymous.
 - Binding beyond loopback without tokens is allowed and logs a startup `SECURITY WARNING`. Use that only on a network you trust.
+- HTTPS is optional (`Vestigo:Tls`, off by default). `AutoSelfSigned` plus `vestigo-connect --pin` encrypts LAN MCP traffic without a public CA. `/config` still must not be proxied; `vestigo-connect --local-proxy` refuses that route.
 - An MSI upgrade or repair keeps the saved tokens, listen address and port, even from an unelevated wizard that cannot read the protected settings file, and reconciles the inbound firewall rule `Vestigo MCP Server` (removed for loopback and on uninstall). It also provisions the protected ProgramData tree, including `spool\helper`, and refuses to proceed over a link, plain file, or a directory holding anything but Vestigo scratch files.
 
 ## Roots
@@ -103,7 +104,7 @@ cancellation stops waiting and retains that slot until Windows returns.
 
 ## Plain HTTP
 
-Traffic is not TLS. Tokens, tickets, traces, screenshots, and Windows passwords typed on the logon consent page cross the network in the clear unless a TLS-terminating proxy is in front. The consent page warns on plain HTTP from a non-loopback client and still accepts the form. Use a trusted network or a TLS-terminating proxy when the server is reachable beyond the machine. One-time `/files` tickets expire, bind to one path, and are consumed on first use; treat the URL as a secret until then. A `take_screenshot` share URL is the same kind of secret for a downscaled preview: it lasts 10 minutes, works once, and does not require the API token.
+Traffic is plain HTTP until `Vestigo:Tls` is enabled. Tokens, tickets, traces, screenshots, and Windows passwords typed on the logon consent page cross the network in the clear unless HTTPS, a pin with `vestigo-connect`, or a TLS-terminating proxy is in front. The consent page warns on plain HTTP from a non-loopback client and still accepts the form. Use a trusted network, HTTPS, or a TLS-terminating proxy when the server is reachable beyond the machine. One-time `/files` tickets expire, bind to one path, and are consumed on first use; treat the URL as a secret until then. A `take_screenshot` share URL is the same kind of secret for a downscaled preview: it lasts 10 minutes, works once, and does not require the API token.
 
 ## Trusted plugins
 

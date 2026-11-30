@@ -260,7 +260,7 @@ public static class LogonConsentEndpoint
         return string.Join(" ", parts);
     }
 
-    private static bool HttpWarning(HttpContext context) =>
+    internal static bool HttpWarning(HttpContext context) =>
         !context.Request.IsHttps &&
         context.Connection.RemoteIpAddress is { } remote &&
         !System.Net.IPAddress.IsLoopback(remote.IsIPv4MappedToIPv6 ? remote.MapToIPv4() : remote);

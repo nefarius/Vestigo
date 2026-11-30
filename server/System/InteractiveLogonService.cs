@@ -418,10 +418,6 @@ public sealed class InteractiveLogonService(
             return $"{request.Scheme}://{request.Host.Value}";
         }
 
-        System.Net.IPAddress address = System.Net.IPAddress.Parse(options.ListenAddress);
-        string host = address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
-            ? $"[{address}]"
-            : address.ToString();
-        return $"http://{host}:{options.ListenPort}";
+        return options.PublicOrigin;
     }
 }
