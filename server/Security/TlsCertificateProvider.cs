@@ -80,7 +80,7 @@ public static class TlsCertificateProvider
             return ForKestrel(X509CertificateLoader.LoadPkcs12FromFile(
                 path,
                 tls.ResolvedPassword,
-                X509KeyStorageFlags.EphemeralKeySet | X509KeyStorageFlags.Exportable));
+                KestrelStorageFlags));
         }
         catch (InvalidOperationException)
         {
@@ -155,14 +155,20 @@ public static class TlsCertificateProvider
         }
     }
 
+    /// <summary>
+    ///     Schannel cannot complete a Kestrel handshake with <see cref="X509KeyStorageFlags.EphemeralKeySet" />.
+    ///     Linux OpenSSL can, so ephemeral keys stay the default off Windows.
+    /// </summary>
+    private static X509KeyStorageFlags KestrelStorageFlags =>
+        OperatingSystem.IsWindows()
+            ? X509KeyStorageFlags.Exportable
+            : X509KeyStorageFlags.EphemeralKeySet | X509KeyStorageFlags.Exportable;
+
     private static X509Certificate2 ForKestrel(X509Certificate2 loaded)
     {
         byte[] pfx = loaded.Export(X509ContentType.Pfx);
         loaded.Dispose();
-        return X509CertificateLoader.LoadPkcs12(
-            pfx,
-            password: null,
-            X509KeyStorageFlags.EphemeralKeySet | X509KeyStorageFlags.Exportable);
+        return X509CertificateLoader.LoadPkcs12(pfx, password: null, KestrelStorageFlags);
     }
 
     private static X509Certificate2 LoadOrCreateAuto(VestigoOptions options)
@@ -178,7 +184,7 @@ public static class TlsCertificateProvider
                 X509Certificate2 existing = X509CertificateLoader.LoadPkcs12FromFile(
                     pfxPath,
                     password: null,
-                    X509KeyStorageFlags.EphemeralKeySet | X509KeyStorageFlags.Exportable);
+                    KestrelStorageFlags);
                 if (IsReusable(existing, sans))
                 {
                     WriteFingerprint(fingerprintPath, existing, sans);
