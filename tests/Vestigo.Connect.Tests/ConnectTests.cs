@@ -411,6 +411,38 @@ public class McpStdioBridgeTests
     }
 
     [Fact]
+    public async Task SseSkipsLeadingBomAndAcceptsCrSeparators()
+    {
+        byte[] bomEvent = Encoding.UTF8.GetPreamble()
+            .Concat(Encoding.UTF8.GetBytes("data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n"))
+            .ToArray();
+        using StringWriter bomOut = new();
+        await RunSse(bomEvent, """{"jsonrpc":"2.0","id":1,"method":"sse"}""", bomOut);
+        Assert.Contains("\"ok\":true", bomOut.ToString(), StringComparison.Ordinal);
+
+        byte[] crEvent = Encoding.UTF8.GetBytes(
+            "event: message\rdata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\r\r");
+        using StringWriter crOut = new();
+        await RunSse(crEvent, """{"jsonrpc":"2.0","id":2,"method":"sse"}""", crOut);
+        Assert.Contains("\"ok\":true", crOut.ToString(), StringComparison.Ordinal);
+        Assert.Contains("\"id\":2", crOut.ToString(), StringComparison.Ordinal);
+    }
+
+    private static async Task RunSse(byte[] body, string request, StringWriter output)
+    {
+        StubHandler handler = new((_, _) =>
+        {
+            ByteArrayContent content = new(body);
+            content.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+        });
+        using HttpClient client = new(handler);
+        ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
+        await new McpStdioBridge(client, options.Url, options, new PinProbe(), null)
+            .RunAsync(new StringReader(request + "\n"), output, CancellationToken.None);
+    }
+
+    [Fact]
     public async Task HttpErrorForwardsJsonRpcAndOtherwiseWritesStatus()
     {
         StubHandler json = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)

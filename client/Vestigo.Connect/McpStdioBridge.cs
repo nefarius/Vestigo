@@ -147,10 +147,12 @@ internal sealed class McpStdioBridge(
     private async Task ReadSse(Stream stream, TextWriter output, JsonNode? id, CancellationToken cancellation)
     {
         byte[] buffer = new byte[8192];
-        char[] chars = new char[8192];
+        char[] chars = new char[Encoding.UTF8.GetMaxCharCount(buffer.Length)];
         Decoder decoder = Encoding.UTF8.GetDecoder();
         StringBuilder line = new();
         StringBuilder data = new();
+        bool skipBom = true;
+        bool skipLf = false;
         while (true)
         {
             int read;
@@ -186,15 +188,33 @@ internal sealed class McpStdioBridge(
             for (int i = 0; i < count; i++)
             {
                 char character = chars[i];
-                if (character == '\n')
+                if (skipBom)
                 {
-                    string text = line.ToString();
-                    line.Clear();
-                    if (text.Length > 0 && text[^1] == '\r')
+                    skipBom = false;
+                    if (character == '\uFEFF')
                     {
-                        text = text[..^1];
+                        continue;
+                    }
+                }
+
+                if (skipLf)
+                {
+                    skipLf = false;
+                    if (character == '\n')
+                    {
+                        continue;
+                    }
+                }
+
+                if (character == '\n' || character == '\r')
+                {
+                    if (character == '\r')
+                    {
+                        skipLf = true;
                     }
 
+                    string text = line.ToString();
+                    line.Clear();
                     if (text.Length == 0)
                     {
                         if (data.Length > 0)

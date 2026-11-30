@@ -385,7 +385,9 @@ namespace Vestigo.Installer.Actions.Logic
                                ? string.Equals(session.Get(TlsUiModeProperty), TlsSettings.UiKeep, StringComparison.OrdinalIgnoreCase)
                                : session.Get(TlsModeExplicitProperty) != "1" && (isUpgrade || isInstalled));
             data[DataTlsKeep] = tlsKeep ? "1" : "0";
-            data[DataTlsMode] = tlsKeep ? string.Empty : session.Get(TlsModeProperty);
+            data[DataTlsMode] = tlsKeep || session.Get(TlsModeExplicitProperty) != "1"
+                ? string.Empty
+                : session.Get(TlsModeProperty);
             data[DataTlsCertPath] = session.Get(TlsCertPathProperty);
             data[DataTlsKeyPath] = session.Get(TlsKeyPathProperty);
             data[DataTlsCertPassword] = session.Get(TlsCertPasswordProperty);

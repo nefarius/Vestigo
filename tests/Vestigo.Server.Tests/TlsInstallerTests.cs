@@ -146,6 +146,24 @@ public class TlsInstallerTests
     }
 
     [Fact]
+    public void NonExplicitPrefillWithCertPathInfersCertificateOnWrite()
+    {
+        const string existing = """
+            { "Vestigo": { "Tls": { "Mode": "AutoSelfSigned" } } }
+            """;
+        DictionaryInstallerProperties properties = new();
+        SettingsHandoff.Load(properties, existing, settingsProtected: false, isUpgrade: true, isInstalled: true, log: null);
+        properties.Set(SettingsHandoff.TlsCertPathProperty, @"C:\certs\server.pfx");
+        Dictionary<string, string> data = SettingsHandoff.Prepare(properties, isUpgrade: true, isInstalled: true, string.Empty);
+        Assert.Equal("0", data[SettingsHandoff.DataTlsKeep]);
+        Assert.Equal(string.Empty, data[SettingsHandoff.DataTlsMode]);
+        ResolvedTlsSettings tls = SettingsHandoff.ResolveTlsWrite(data, TlsSettings.ReadExisting(existing));
+        Assert.False(tls.Keep);
+        Assert.Equal(TlsSettings.ModeCertificate, tls.Mode);
+        Assert.Equal(@"C:\certs\server.pfx", tls.CertificatePath);
+    }
+
+    [Fact]
     public void ProtectedKeepIsTheDefaultAndPasswordStaysOutOfHandoffLogs()
     {
         DictionaryInstallerProperties properties = new();
