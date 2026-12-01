@@ -60,7 +60,7 @@ public sealed class TlsOptions
             throw new InvalidOperationException($"Vestigo:Tls:StoreLocation '{StoreLocation}' is not recognised.");
         }
 
-        if (!string.IsNullOrWhiteSpace(CertificatePassword) && !string.IsNullOrWhiteSpace(CertificatePasswordFile))
+        if (!string.IsNullOrEmpty(CertificatePassword) && !string.IsNullOrWhiteSpace(CertificatePasswordFile))
         {
             throw new InvalidOperationException("Vestigo:Tls cannot set both CertificatePassword and CertificatePasswordFile.");
         }
@@ -113,7 +113,7 @@ public sealed class TlsOptions
         if (hasStore)
         {
             if (!string.IsNullOrWhiteSpace(PrivateKeyPath) ||
-                !string.IsNullOrWhiteSpace(CertificatePassword) ||
+                !string.IsNullOrEmpty(CertificatePassword) ||
                 !string.IsNullOrWhiteSpace(CertificatePasswordFile))
             {
                 throw new InvalidOperationException(
@@ -171,7 +171,7 @@ public sealed class TlsOptions
     private bool HasCertificateMaterial() =>
         !string.IsNullOrWhiteSpace(CertificatePath) ||
         !string.IsNullOrWhiteSpace(PrivateKeyPath) ||
-        !string.IsNullOrWhiteSpace(CertificatePassword) ||
+        !string.IsNullOrEmpty(CertificatePassword) ||
         !string.IsNullOrWhiteSpace(CertificatePasswordFile) ||
         !string.IsNullOrWhiteSpace(StoreThumbprint);
 
@@ -185,7 +185,7 @@ public sealed class TlsOptions
 
     private string? ReadPassword()
     {
-        if (!string.IsNullOrWhiteSpace(CertificatePassword))
+        if (!string.IsNullOrEmpty(CertificatePassword))
         {
             return CertificatePassword;
         }

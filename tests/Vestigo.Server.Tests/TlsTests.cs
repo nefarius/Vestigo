@@ -83,6 +83,49 @@ public class TlsOptionsTests
         Assert.Equal("s3cret", tls.ResolvedPassword);
     }
 
+    [Fact]
+    public void WhitespaceCertificatePasswordIsPreservedAndValidated()
+    {
+        string pfx = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "server.pfx"));
+        string pwFile = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "pw.txt"));
+
+        TlsOptions valid = new()
+        {
+            Mode = TlsMode.Certificate,
+            CertificatePath = pfx,
+            CertificatePassword = " "
+        };
+        valid.Validate();
+        Assert.Equal(" ", valid.ResolvedPassword);
+
+        Assert.Throws<InvalidOperationException>(() => new TlsOptions
+        {
+            Mode = TlsMode.Certificate,
+            CertificatePath = pfx,
+            CertificatePassword = " ",
+            CertificatePasswordFile = pwFile
+        }.Validate());
+
+        Assert.Throws<InvalidOperationException>(() => new TlsOptions
+        {
+            Mode = TlsMode.Certificate,
+            StoreThumbprint = "AA" + new string('B', 38),
+            CertificatePassword = " "
+        }.Validate());
+
+        Assert.Throws<InvalidOperationException>(() => new TlsOptions
+        {
+            Mode = TlsMode.Off,
+            CertificatePassword = " "
+        }.Validate());
+
+        Assert.Throws<InvalidOperationException>(() => new TlsOptions
+        {
+            Mode = TlsMode.AutoSelfSigned,
+            CertificatePassword = " "
+        }.Validate());
+    }
+
     [Theory]
     [InlineData("127.0.0.1", "http://127.0.0.1:5098", false)]
     [InlineData("::1", "http://[::1]:5098", false)]
