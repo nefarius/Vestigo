@@ -164,6 +164,58 @@ public class TlsInstallerTests
     }
 
     [Fact]
+    public void UpgradeSamePathKeepsSavedPasswordWhenOmitted()
+    {
+        const string existing = """
+            { "Vestigo": { "Tls": { "Mode": "Certificate", "CertificatePath": "C:\\certs\\server.pfx", "CertificatePassword": "saved-secret" } } }
+            """;
+        ExistingTlsSettings? saved = TlsSettings.ReadExisting(existing);
+        ResolvedTlsSettings kept = TlsSettings.Resolve(
+            "certificate",
+            @"C:\certs\server.pfx",
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            saved,
+            isUpgrade: true);
+        Assert.Equal("saved-secret", kept.CertificatePassword);
+        string merged = ListenSettings.Merge(
+            existing,
+            ListenSettings.Resolve("any", "token", "5098", "0123456789abcdefghij", null),
+            tls: kept);
+        Assert.Contains("saved-secret", merged, StringComparison.Ordinal);
+
+        ResolvedTlsSettings changedPath = TlsSettings.Resolve(
+            "certificate",
+            @"C:\certs\other.pfx",
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            saved,
+            isUpgrade: true);
+        Assert.Null(changedPath.CertificatePassword);
+
+        ResolvedTlsSettings replaced = TlsSettings.Resolve(
+            "certificate",
+            @"C:\certs\server.pfx",
+            null,
+            "new-secret",
+            null,
+            null,
+            null,
+            null,
+            saved,
+            isUpgrade: true);
+        Assert.Equal("new-secret", replaced.CertificatePassword);
+    }
+
+    [Fact]
     public void ProtectedKeepIsTheDefaultAndPasswordStaysOutOfHandoffLogs()
     {
         DictionaryInstallerProperties properties = new();

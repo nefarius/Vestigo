@@ -22,7 +22,7 @@ This is local administration without an API token, including when `/mcp` require
 | --- | --- | --- |
 | `ListenAddress` | `127.0.0.1` | IP address to bind: loopback (`127.0.0.1`, `::1`), IPv4-only wildcard (`0.0.0.0`), dual-stack IPv4 and IPv6 wildcard (`::`, the MSI default on a fresh install; falls back to `0.0.0.0` with a startup warning when IPv6 is disabled on the host), or a specific interface IP. Host names are rejected, as is `Kestrel:Endpoints`. Changing it requires a service restart. Binding beyond loopback without `ApiTokens` logs a startup warning. |
 | `ListenPort` | `5098` | HTTP or HTTPS port. Changing it requires a service restart. |
-| `Tls:Mode` | `Off` | `Off` keeps plain HTTP (the fresh-install default). `AutoSelfSigned` generates a persisted ECDSA P-256 certificate under `<settings>\tls` with a stable SPKI SHA-256 pin. `Certificate` loads a PFX, PEM, or Windows store certificate. Changing TLS requires a restart. |
+| `Tls:Mode` | `Off` | `Off` keeps plain HTTP (the fresh-install default). `AutoSelfSigned` generates a persisted ECDSA P-256 certificate under `<settings>\tls` with a stable SPKI SHA-256 pin. An existing `tls\server.pfx` that cannot be loaded fails startup instead of minting a new pin; delete the file to rotate. `Certificate` loads a PFX, PEM, or Windows store certificate. Changing TLS requires a restart. |
 | `Tls:CertificatePath` | empty | Absolute `.pfx`/`.p12` or PEM certificate path. Used only when `Mode` is `Certificate`. |
 | `Tls:PrivateKeyPath` | empty | Absolute PEM private-key path when `CertificatePath` is PEM without an embedded key. |
 | `Tls:CertificatePassword` | empty | PFX password. Mutually exclusive with `CertificatePasswordFile`. Never logged. Masked on `/config`. |

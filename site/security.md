@@ -16,7 +16,7 @@ Vestigo is meant to give an agent administrator-equivalent reach on a lab PC. Th
 - When `ApiTokens` is non-empty, `/mcp` requires `Authorization: Bearer <token>`, while `/files` accepts that bearer token or a valid one-time ticket. Tokens are compared by SHA-256 digest and are never written to logs.
 - `/` and `/health` stay anonymous.
 - Binding beyond loopback without tokens is allowed and logs a startup `SECURITY WARNING`. Use that only on a network you trust.
-- HTTPS is optional (`Vestigo:Tls`, off by default). `AutoSelfSigned` plus `vestigo-connect --pin` encrypts LAN MCP traffic without a public CA. `/config` still must not be proxied; `vestigo-connect --local-proxy` refuses that route.
+- HTTPS is optional (`Vestigo:Tls`, off by default). `AutoSelfSigned` plus `vestigo-connect --pin` encrypts LAN MCP traffic without a public CA. An unreadable persisted PFX fails startup instead of rotating the pin. `/config` still must not be proxied; `vestigo-connect --local-proxy` refuses that route.
 - An MSI upgrade or repair keeps the saved tokens, listen address and port, even from an unelevated wizard that cannot read the protected settings file, and reconciles the inbound firewall rule `Vestigo MCP Server` (removed for loopback and on uninstall). It also provisions the protected ProgramData tree, including `spool\helper`, and refuses to proceed over a link, plain file, or a directory holding anything but Vestigo scratch files.
 
 ## Roots

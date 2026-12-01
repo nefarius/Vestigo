@@ -313,6 +313,13 @@ namespace Vestigo.Installer.Actions.Logic
             if (hasPath)
             {
                 RequireAbsolute("VESTIGO_TLS_CERT_PATH", certificatePath);
+                if (string.IsNullOrEmpty(certificatePassword) &&
+                    string.IsNullOrWhiteSpace(certificatePasswordFile) &&
+                    SameCertificatePath(certificatePath, existing?.CertificatePath))
+                {
+                    certificatePassword = existing!.CertificatePassword;
+                    certificatePasswordFile = existing.CertificatePasswordFile;
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(privateKeyPath))
@@ -712,6 +719,16 @@ namespace Vestigo.Installer.Actions.Logic
         public static string? PasswordOrNull(string? value)
         {
             return string.IsNullOrEmpty(value) ? null : value;
+        }
+
+        private static bool SameCertificatePath(string? left, string? right)
+        {
+            if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
+            {
+                return false;
+            }
+
+            return string.Equals(left.Trim(), right.Trim(), StringComparison.OrdinalIgnoreCase);
         }
     }
 }

@@ -168,6 +168,26 @@ public sealed class TlsCertificateProviderTests : IDisposable
     }
 
     [Fact]
+    public void AutoSelfSignedDoesNotReplaceUnreadableKey()
+    {
+        VestigoOptions options = new() { Tls = { Mode = TlsMode.AutoSelfSigned } };
+        options.Validate();
+        TlsCertificateLoad first = TlsCertificateProvider.Load(options);
+        string pin = first.Info.SpkiPin!;
+        first.Certificate!.Dispose();
+        string pfx = Path.Combine(VestigoPaths.TlsDirectory, TlsCertificateProvider.CertificateFileName);
+        byte[] original = File.ReadAllBytes(pfx);
+        File.WriteAllBytes(pfx, [0x00, 0x01, 0x02]);
+        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => TlsCertificateProvider.Load(options));
+        Assert.Contains("could not be loaded", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(new byte[] { 0x00, 0x01, 0x02 }, File.ReadAllBytes(pfx));
+        File.WriteAllBytes(pfx, original);
+        TlsCertificateLoad again = TlsCertificateProvider.Load(options);
+        Assert.Equal(pin, again.Info.SpkiPin);
+        again.Certificate!.Dispose();
+    }
+
+    [Fact]
     public void AutoSelfSignedRenewalKeepsThePrivateKey()
     {
         VestigoOptions options = new() { Tls = { Mode = TlsMode.AutoSelfSigned } };

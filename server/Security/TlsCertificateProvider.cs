@@ -179,7 +179,7 @@ public static class TlsCertificateProvider
         IReadOnlyList<string> sans = SubjectAlternativeNames.Collect(options);
         if (File.Exists(pfxPath))
         {
-            X509Certificate2? existing = null;
+            X509Certificate2 existing;
             try
             {
                 existing = X509CertificateLoader.LoadPkcs12FromFile(
@@ -189,22 +189,20 @@ public static class TlsCertificateProvider
             }
             catch (Exception ex) when (ex is CryptographicException or IOException or UnauthorizedAccessException)
             {
-                // A corrupt auto-generated file is replaced; the SPKI pin will change.
+                throw new InvalidOperationException(
+                    $"Vestigo:Tls AutoSelfSigned certificate could not be loaded: {ex.GetType().Name}.");
             }
 
-            if (existing is not null)
+            if (IsReusable(existing, sans))
             {
-                if (IsReusable(existing, sans))
-                {
-                    WriteFingerprint(fingerprintPath, existing, sans);
-                    return existing;
-                }
-
-                X509Certificate2 renewed = Renew(existing, sans);
-                existing.Dispose();
-                Persist(pfxPath, fingerprintPath, renewed, sans);
-                return renewed;
+                WriteFingerprint(fingerprintPath, existing, sans);
+                return existing;
             }
+
+            X509Certificate2 renewed = Renew(existing, sans);
+            existing.Dispose();
+            Persist(pfxPath, fingerprintPath, renewed, sans);
+            return renewed;
         }
 
         X509Certificate2 created = Create(sans, key: null);
