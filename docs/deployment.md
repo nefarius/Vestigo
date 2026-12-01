@@ -1,0 +1,615 @@
+# Automated and multi-machine deployment
+
+This guide is for IT operations, lab administrators, and infrastructure engineers deploying Vestigo silently or remotely across multiple Windows machines using PowerShell Remoting (WinRM), Microsoft Intune, SCCM/MECM, Ansible, Group Policy, or golden images.
+
+For single-machine installer details and the interactive wizard, see [Windows service](windows-service.md). For the full host schema and security boundaries, see [configuration](configuration.md) and [security](security.md).
+
+## Package identity and layout
+
+| Item | Value |
+| --- | --- |
+| Installer format | Per-machine x64 MSI (`Vestigo-v<version>.msi`) |
+| `UpgradeCode` | `{9A4D6E28-1C7B-4F05-8D3E-5B2C7A9F0E64}` (constant across releases; major upgrades replace older versions automatically) |
+| `ProductCode` | Generated per build |
+| Install directory | `%ProgramFiles%\Nefarius Software Solutions\Vestigo` |
+| State and settings directory | `%ProgramData%\Nefarius Software Solutions\Vestigo` (protected ACL: `SYSTEM` and `Administrators` only) |
+| Windows service | `Vestigo` (`Vestigo MCP Server`), `LocalSystem`, automatic start, starts on install |
+| Inbound firewall rule | `Vestigo MCP Server` (reconciled automatically for non-loopback bindings; removed for localhost and on uninstall) |
+| Authenticode signer | `Nefarius Software Solutions e.U.` |
+
+## Prerequisites and staging
+
+### Runtime requirement
+
+The MSI is framework-dependent and installs a 64-bit (`win-x64`) service. Every target machine must have **both**:
+
+- **.NET Runtime 10.0 (x64)** (`Microsoft.NETCore.App` `10.0.x`)
+- **ASP.NET Core Runtime 10.0 (x64)** (`Microsoft.AspNetCore.App` `10.0.x`)
+
+The highest installed `Microsoft.NETCore.App` 10.0 patch must be at least the highest installed `Microsoft.AspNetCore.App` 10.0 patch. A later major version (11.0+) does not satisfy the check. On **Windows 11 on ARM64**, Vestigo runs under x64 emulation and still requires the **x64** runtimes under `%ProgramFiles%\dotnet\x64` (native ARM64 runtimes do not satisfy the MSI).
+
+For fleet deployment, the **ASP.NET Core 10.0 Hosting Bundle** (`dotnet-hosting-10.0.x-win.exe` from [https://dotnet.microsoft.com/download/dotnet/10.0](https://dotnet.microsoft.com/download/dotnet/10.0)) installs both x64 runtimes in one unattended command:
+
+```powershell
+dotnet-hosting-10.0.x-win.exe /install /quiet /norestart
+```
+
+Alternatively, install the two standalone x64 runtime installers (`dotnet-runtime-10.0.x-win-x64.exe` and `aspnetcore-runtime-10.0.x-win-x64.exe`) with `/install /quiet /norestart`, or use `winget` in an elevated machine context:
+
+```powershell
+winget install --id Microsoft.DotNet.Runtime.10 --architecture x64 --scope machine --silent --accept-package-agreements --accept-source-agreements
+winget install --id Microsoft.DotNet.AspNetCore.10 --architecture x64 --scope machine --silent --accept-package-agreements --accept-source-agreements
+```
+
+#### Prerequisite detection keys (for Intune / SCCM / Ansible)
+
+The MSI checks WiX's x64 `hostfxr` compatibility and, on ARM64, the 32-bit registry view (`WOW6432Node`) shared-framework keys written by Microsoft's official x64 runtime and Hosting Bundle installers:
+
+- `HKLM\SOFTWARE\WOW6432Node\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.NETCore.App` (value name matching `10.0.<patch>`)
+- `HKLM\SOFTWARE\WOW6432Node\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.AspNetCore.App` (value name matching `10.0.<patch>`)
+
+### Obtaining and verifying the MSI
+
+Download signed releases from either:
+
+- Buildbot feed: `https://buildbot.nefarius.at/builds/Vestigo/latest/` (`updates.json`, `updates.json.minisig`, and the referenced `Vestigo-v<version>.msi`)
+- GitHub Releases: `https://github.com/nefarius/Vestigo/releases`
+
+Before distributing the MSI to an internal share, Intune, or an artifact repository, verify its Authenticode signature and SHA-256:
+
+```powershell
+$msi = '.\Vestigo-v1.2.3.4.msi'
+$sig = Get-AuthenticodeSignature -LiteralPath $msi
+if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'Nefarius Software Solutions e.U.') {
+    throw "Unexpected MSI signature: $($sig.Status) / $($sig.SignerCertificate.Subject)"
+}
+(Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash
+```
+
+Stage the MSI on a local path on each target (or an internal software distribution point). Avoid running `msiexec` directly against a UNC path inside a remote PowerShell session unless CredSSP or Kerberos constrained delegation is configured, because WinRM double-hop authentication rejects the share access.
+
+## Silent MSI properties
+
+All deployment-time settings are passed as public `msiexec` properties. Invalid values fail the install early during `VestigoLoadSettings` with a descriptive message in the MSI log.
+
+| Property | Allowed values | Default (fresh install) | Upgrade / repair when omitted |
+| --- | --- | --- | --- |
+| `VESTIGO_LISTEN_MODE` | `localhost`, `any` | `any` (writes `::`) | Keeps saved `ListenAddress` (`127.0.0.1` fallback if unreadable) |
+| `VESTIGO_AUTH_MODE` | `token`, `none` | `token` | Keeps existing mode (`none` fallback if unreadable) |
+| `VESTIGO_PORT` | `1`–`65535` | `5098` | Keeps saved `ListenPort` (`5098` fallback if unreadable) |
+| `VESTIGO_API_TOKEN` | Token text (`>= 16` chars, no whitespace or control characters) | Randomly generated 32-byte base64url token | Keeps existing `ApiTokens` (generates one if empty in `token` mode) |
+| `VESTIGO_ROOTS_MODE` | `custom`, `system`, `fixed`, `all`, `live` | `fixed` (`FixedVolumes`) | Keeps existing `VolumeRoots` (`custom` if `VolumeRoots` missing and custom `Roots` exist) |
+| `VESTIGO_ROOTS_ACCESS` | `r`, `rw`, `rwx` | `rwx` (`Read, Write, Execute`) | Keeps existing `VolumeRootAccess` verbatim |
+| `VESTIGO_TLS_MODE` | `off`, `auto`, `certificate`, `keep` | `off` | Keeps existing `Vestigo:Tls` section |
+| `VESTIGO_TLS_SANS` | Comma- or semicolon-separated DNS names or IPs (no wildcards; `auto` mode only) | empty | Kept when `VESTIGO_TLS_MODE` is omitted or `keep` |
+| `VESTIGO_TLS_CERT_PATH` | Absolute PFX/P12 or PEM certificate path (`certificate` mode) | empty | Kept when TLS is kept |
+| `VESTIGO_TLS_KEY_PATH` | Absolute PEM private-key path (`certificate` mode) | empty | Kept when TLS is kept |
+| `VESTIGO_TLS_CERT_PASSWORD` | PFX password, or `-` to clear a saved password (`certificate` mode) | empty | Preserved if re-specifying the same `VESTIGO_TLS_CERT_PATH` without a password |
+| `VESTIGO_TLS_CERT_PASSWORD_FILE` | Absolute path to a file containing the PFX password (`certificate` mode; mutually exclusive with `VESTIGO_TLS_CERT_PASSWORD`) | empty | Kept when TLS is kept |
+| `VESTIGO_TLS_STORE_THUMBPRINT` | Hexadecimal SHA-1 thumbprint in Windows `My` store (`certificate` mode; mutually exclusive with file paths) | empty | Kept when TLS is kept |
+| `VESTIGO_TLS_STORE_LOCATION` | `LocalMachine`, `CurrentUser` (`certificate` mode with store thumbprint) | `LocalMachine` | Kept when TLS is kept |
+
+### Secret handling on command lines
+
+`VESTIGO_API_TOKEN` and `VESTIGO_TLS_CERT_PASSWORD` are marked `Hidden` (`MsiHiddenProperties`), so Windows Installer omits them from MSI logs. However, **process-creation auditing (Security Event ID 4688 with command-line logging), PowerShell Script Block Logging (Event ID 4104), EDR telemetry, and deployment-tool job logs can still record the `msiexec` command line.**
+
+To avoid putting secrets on command lines across a fleet:
+
+1. **Let Vestigo generate per-host API tokens** by setting `VESTIGO_AUTH_MODE=token` and omitting `VESTIGO_API_TOKEN`. After installation, read the generated token from `%ProgramData%\Nefarius Software Solutions\Vestigo\appsettings.json` over an encrypted administrative channel (for example WinRM or your configuration manager) and store it directly in your secret vault or MCP inventory.
+2. **Avoid `VESTIGO_TLS_CERT_PASSWORD` on the command line.** Prefer either:
+   - `VESTIGO_TLS_MODE=certificate` with `VESTIGO_TLS_STORE_THUMBPRINT=<sha1-thumbprint>` and `VESTIGO_TLS_STORE_LOCATION=LocalMachine` (ideal for AD CS auto-enrolled machine certificates), or
+   - `VESTIGO_TLS_CERT_PASSWORD_FILE` pointing to a `SYSTEM` + `Administrators`-only file provisioned beforehand, or
+   - `VESTIGO_TLS_MODE=auto` (generates a persisted ECDSA P-256 certificate under `%ProgramData%\Nefarius Software Solutions\Vestigo\tls` with a stable SPKI SHA-256 pin).
+3. **Never reuse one static `VESTIGO_API_TOKEN` across all machines** unless every host is in the exact same trust boundary. Compromise of one machine or client config would otherwise grant access to the entire fleet.
+
+## Feature selection (`ADDLOCAL` / `REMOVE` vs `VESTIGO_MOD_*`)
+
+Vestigo ships all binaries in the mandatory `Server` feature. Optional features control the Vicius updater (`Updater`), each server module (`Vestigo:Modules:<Name>:Enabled`), and each high-privilege option gate (such as `Vestigo:Software:AllowUninstall` or `Vestigo:System:AllowReboot`).
+
+### Critical rule: `Preselected` behavior in Windows Installer
+
+There are two mutually exclusive ways to select features silently:
+
+1. **Omit both `ADDLOCAL` and `REMOVE`, and pass `VESTIGO_MOD_<NAME>=1` or `0`** (for example `VESTIGO_MOD_DEVICES=1 VESTIGO_MOD_PROCESSES=1`).
+   - Fresh installs start from the built-in defaults (including `Updater`) and apply your `VESTIGO_MOD_*` overrides.
+   - Elevated silent upgrades read the existing module states from `appsettings.json` and carry them forward automatically, except `Updater` (which is not in `appsettings.json` and defaults to installed).
+2. **Pass explicit `ADDLOCAL=...` (and optionally `REMOVE=...`).**
+   - Passing either `ADDLOCAL` or `REMOVE` sets Windows Installer's `Preselected` property. Once `Preselected` is set, **Windows Installer ignores every `VESTIGO_MOD_*` property**, including module states loaded from an existing `appsettings.json`.
+   - Always list **every** feature that must be installed in `ADDLOCAL`, including `Server` and any required parent feature (`Jobs`, `Processes`, `Desktop`, `Input`, `Diagnostics`, `Performance`, `System`, `Software`, `ScheduledTasks`, `Audio`, `Updates`).
+   - Do **not** combine `REMOVE=Updater` with `VESTIGO_MOD_*` expecting default modules to remain enabled; instead, pass the full `ADDLOCAL` list together with `REMOVE=Updater`.
+
+### Managed fleets and automatic updates (`Updater`, `Updates`, `SelfUpdate`)
+
+Three separate features relate to updates:
+
+- **`Updater`** (default on): installs `Nefarius_Vestigo_Updater.exe` and `Nefarius_Vestigo_Updater.json`, writes `HKLM\SOFTWARE\Nefarius Software Solutions\Vestigo\Version`, and registers a per-user logon/daily scheduled task for the installing user.
+  - When the MSI runs as `SYSTEM` (`S-1-5-18`, as in Intune, SCCM, GPO, or SYSTEM scheduled tasks), Vicius user registration is skipped automatically so no broken `SYSTEM` autostart task is created.
+  - When patching is controlled centrally (Intune, SCCM, Ansible, WSUS/Chocolatey/custom pipelines), exclude `Updater` via `REMOVE=Updater` with an explicit `ADDLOCAL` list so interactive users are not prompted by Vicius.
+- **`Updates`** (default on): MCP module providing `check_for_updates`, which makes outbound HTTPS requests to `https://buildbot.nefarius.at/builds/Vestigo/latest/`. Omit `Updates` from `ADDLOCAL` (or set `VESTIGO_MOD_UPDATES=0`) on air-gapped hosts or machines that must not contact Buildbot.
+- **`SelfUpdate`** (default off, child of `Updates`): sets `Vestigo:Updates:AllowSelfUpdate=true` so MCP clients can invoke `start_self_update`. Requires the `Updater` feature to be installed as well. Keep it off on centrally managed fleets.
+
+### Complete MSI feature reference
+
+All 50 MSI feature IDs, their required parent feature, and default state:
+
+| Feature ID | Parent | Default | Effect |
+| --- | --- | --- | --- |
+| `Server` | *(root)* | Required | Core binaries, `Vestigo` service, bundled tools (`nefconc.exe`, `DebugViewConsole.exe`, `rg.exe`), `Vestigo.InputHelper.exe`, staged Credential Provider DLL |
+| `Updater` | `Server` | On | Packaged Vicius updater, config JSON, `Version` registry value, per-user task (skipped for `SYSTEM`) |
+| `Trace` | `Server` | On | `Vestigo:Modules:Trace:Enabled` |
+| `Files` | `Server` | On | `Vestigo:Modules:Files:Enabled` |
+| `Environment` | `Server` | On | `Vestigo:Modules:Environment:Enabled` (includes mutating tools) |
+| `System` | `Server` | On | `Vestigo:Modules:System:Enabled` (read-only system/boot/logon queries) |
+| `BootConfigurationChanges` | `System` | Off | `Vestigo:System:AllowBootConfigurationChanges` |
+| `UacChanges` | `System` | Off | `Vestigo:System:AllowUacChanges` |
+| `SystemReboot` | `System` | Off | `Vestigo:System:AllowReboot` |
+| `SystemAutoLogon` | `System` | Off | `Vestigo:System:AllowAutoLogonChanges` |
+| `SystemInteractiveLogon` | `System` | Off | `Vestigo:System:AllowInteractiveLogon` + deploys and registers the Credential Provider DLL |
+| `Power` | `Server` | On | `Vestigo:Modules:Power:Enabled` |
+| `Logs` | `Server` | On | `Vestigo:Modules:Logs:Enabled` |
+| `Registry` | `Server` | Off | `Vestigo:Modules:Registry:Enabled` |
+| `EventLog` | `Server` | On | `Vestigo:Modules:EventLog:Enabled` |
+| `Desktop` | `Server` | Off | `Vestigo:Modules:Desktop:Enabled` |
+| `DesktopScreenshots` | `Desktop` | Off | `Vestigo:Desktop:AllowScreenshots` |
+| `DesktopWindowPlacement` | `Desktop` | Off | `Vestigo:Desktop:AllowWindowPlacement` |
+| `DesktopDisplayLayout` | `Desktop` | Off | `Vestigo:Desktop:AllowDisplayLayoutChanges` |
+| `DesktopSessions` | `Desktop` | Off | `Vestigo:Desktop:AllowDesktopSessions` |
+| `Input` | `Desktop` | Off | `Vestigo:Modules:Input:Enabled` |
+| `InputInjection` | `Input` | Off | `Vestigo:Input:AllowInput` |
+| `Audio` | `Server` | Off | `Vestigo:Modules:Audio:Enabled` |
+| `AudioSetDefault` | `Audio` | Off | `Vestigo:Audio:AllowSetDefault` |
+| `DebugOutput` | `Server` | Off | `Vestigo:Modules:DebugOutput:Enabled` |
+| `Services` | `Server` | On | `Vestigo:Modules:Services:Enabled` (includes mutating tools) |
+| `ScheduledTasks` | `Server` | On | `Vestigo:Modules:ScheduledTasks:Enabled` |
+| `ScheduledTaskChanges` | `ScheduledTasks` | Off | `Vestigo:ScheduledTasks:AllowChanges` |
+| `Devices` | `Server` | Off | `Vestigo:Modules:Devices:Enabled` |
+| `Jobs` | `Server` | On | `Vestigo:Modules:Jobs:Enabled` |
+| `WindowsServicing` | `Jobs` | Off | `Vestigo:Modules:WindowsServicing:Enabled` |
+| `Diagnostics` | `Jobs` | Off | `Vestigo:Modules:Diagnostics:Enabled` |
+| `DiagnosticsCaptureProbes` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowCaptureProbes` |
+| `DiagnosticsNetworkProbes` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowNetworkProbes` (also requires `AllowedProbeDestinations` in JSON) |
+| `DiagnosticsAudioPlayback` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowAudioPlayback` |
+| `DiagnosticsProcessDumps` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowProcessDumps` |
+| `DiagnosticsKernelDumpStaging` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowKernelDumpStaging` |
+| `DiagnosticsFirewallInventory` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowFirewallInventory` |
+| `DiagnosticsDriverVerifier` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowDriverVerifier` |
+| `Performance` | `Jobs` | Off | `Vestigo:Modules:Performance:Enabled` |
+| `PerformanceKernelTrace` | `Performance` | Off | `Vestigo:Performance:AllowKernelTrace` |
+| `PerformanceRawEtlCapture` | `Performance` | Off | `Vestigo:Performance:AllowRawEtlCapture` |
+| `PerformanceStorageProbes` | `Performance` | Off | `Vestigo:Performance:AllowStorageProbes` |
+| `PerformancePacketDropCapture` | `Performance` | Off | `Vestigo:Performance:AllowPacketDropCapture` |
+| `Processes` | `Jobs` | Off | `Vestigo:Modules:Processes:Enabled` |
+| `RemoteDebugger` | `Processes` | Off | `Vestigo:Modules:RemoteDebugger:Enabled` |
+| `Software` | `Jobs` | On | `Vestigo:Modules:Software:Enabled` |
+| `SoftwareUninstall` | `Software` | Off | `Vestigo:Software:AllowUninstall` |
+| `Updates` | `Server` | On | `Vestigo:Modules:Updates:Enabled` |
+| `SelfUpdate` | `Updates` | Off | `Vestigo:Updates:AllowSelfUpdate` (needs `Updater` installed) |
+
+## Ready-to-use silent install profiles
+
+Always include `/qn /norestart` and `/l*v <logfile>` for unattended deployments so failures can be diagnosed remotely.
+
+### Profile A: Standard managed fleet (HTTPS auto self-signed, generated token, no updater)
+
+Installs the default module set without Vicius, enables HTTPS with an auto-generated per-host ECDSA certificate, binds dual-stack `::` on port `5098`, generates a unique per-host bearer token, and grants `Read, Write, Execute` on fixed volumes:
+
+```powershell
+msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-install.log `
+  ADDLOCAL=Server,Trace,Files,Environment,System,Power,Logs,EventLog,Services,ScheduledTasks,Jobs,Software `
+  REMOVE=Updater `
+  VESTIGO_LISTEN_MODE=any `
+  VESTIGO_PORT=5098 `
+  VESTIGO_AUTH_MODE=token `
+  VESTIGO_TLS_MODE=auto `
+  VESTIGO_ROOTS_MODE=fixed `
+  VESTIGO_ROOTS_ACCESS=rwx
+```
+
+Pass `VESTIGO_TLS_SANS=lab01.corp.example,10.20.30.11` when clients connect by an alias or DNS name that is not the machine's local hostname.
+
+### Profile B: Enterprise PKI / AD CS certificate store (HTTPS via `LocalMachine\My`, custom roots)
+
+Uses an auto-enrolled machine certificate from `LocalMachine\My` (no PFX password needed anywhere) and disables automatic whole-volume roots so only explicit `Vestigo:Roots` entries in `appsettings.json` are exposed:
+
+```powershell
+msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-install.log `
+  ADDLOCAL=Server,Trace,Files,Environment,System,Power,Logs,EventLog,Services,ScheduledTasks,Jobs,Software `
+  REMOVE=Updater `
+  VESTIGO_LISTEN_MODE=any `
+  VESTIGO_PORT=5098 `
+  VESTIGO_AUTH_MODE=token `
+  VESTIGO_TLS_MODE=certificate `
+  VESTIGO_TLS_STORE_THUMBPRINT=<sha1-thumbprint> `
+  VESTIGO_TLS_STORE_LOCATION=LocalMachine `
+  VESTIGO_ROOTS_MODE=custom
+```
+
+### Profile C: Driver and QA test-rig fleet
+
+Enables the common driver/QA modules and gates (`Devices`, `Processes`, `RemoteDebugger`, `Desktop`, `DesktopScreenshots`, `Input`, `InputInjection`, `DebugOutput`, `Diagnostics`, `Performance`, `WindowsServicing`, `SystemReboot`, `SoftwareUninstall`) while omitting the interactive updater:
+
+```powershell
+msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-install.log `
+  ADDLOCAL=Server,Trace,Files,Environment,System,SystemReboot,Power,Logs,EventLog,Services,ScheduledTasks,Jobs,Software,SoftwareUninstall,Devices,Processes,RemoteDebugger,Desktop,DesktopScreenshots,Input,InputInjection,DebugOutput,Diagnostics,Performance,WindowsServicing `
+  REMOVE=Updater `
+  VESTIGO_LISTEN_MODE=any `
+  VESTIGO_PORT=5098 `
+  VESTIGO_AUTH_MODE=token `
+  VESTIGO_TLS_MODE=auto `
+  VESTIGO_ROOTS_MODE=fixed `
+  VESTIGO_ROOTS_ACCESS=rwx
+```
+
+### Profile D: Read-only diagnostics and log collection fleet
+
+Exposes only read-only inventory, event logs, file reads, servicing diagnostics, and non-mutating diagnostics/performance tools (no `Services`, `Environment`, `Processes`, `Devices`, or write access):
+
+```powershell
+msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-install.log `
+  ADDLOCAL=Server,Trace,Files,System,Power,Logs,EventLog,ScheduledTasks,Jobs,Software,Diagnostics,Performance,WindowsServicing `
+  REMOVE=Updater `
+  VESTIGO_LISTEN_MODE=any `
+  VESTIGO_PORT=5098 `
+  VESTIGO_AUTH_MODE=token `
+  VESTIGO_TLS_MODE=auto `
+  VESTIGO_ROOTS_MODE=fixed `
+  VESTIGO_ROOTS_ACCESS=r
+```
+
+## Remote and multi-machine deployment methods
+
+### PowerShell Remoting (WinRM) fan-out
+
+This script pushes the verified MSI over WinRM sessions (avoiding UNC double-hop failures), runs a silent install with `AutoSelfSigned` HTTPS and a generated per-host token, verifies `/health`, and returns each host's status, SPKI pin (from `tls\fingerprint.txt`), and generated token to the operator's controller session so you can save them into a vault.
+
+```powershell
+#Requires -Version 5.1
+param(
+    [Parameter(Mandatory)] [string[]]$ComputerName,
+    [Parameter(Mandatory)] [string]$MsiPath,
+    [string]$Features = 'Server,Trace,Files,Environment,System,Power,Logs,EventLog,Services,ScheduledTasks,Jobs,Software',
+    [int]$Port = 5098,
+    [int]$ThrottleLimit = 10
+)
+
+$ErrorActionPreference = 'Stop'
+$msiItem = Get-Item -LiteralPath $MsiPath
+$sig = Get-AuthenticodeSignature -LiteralPath $msiItem.FullName
+if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'Nefarius Software Solutions e.U.') {
+    throw "Refusing to deploy unverified MSI: $($msiItem.FullName)"
+}
+
+$sessions = New-PSSession -ComputerName $ComputerName -ThrottleLimit $ThrottleLimit
+try {
+    $remoteStage = 'C:\Windows\Temp\VestigoDeploy'
+    foreach ($s in $sessions) {
+        Invoke-Command -Session $s -ScriptBlock {
+            param($dir)
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        } -ArgumentList $remoteStage
+        Copy-Item -LiteralPath $msiItem.FullName -Destination (Join-Path $remoteStage $msiItem.Name) -ToSession $s -Force
+    }
+
+    $results = Invoke-Command -Session $sessions -ThrottleLimit $ThrottleLimit -ScriptBlock {
+        param($msiFile, $features, $port)
+        $ErrorActionPreference = 'Stop'
+        $logFile = 'C:\Windows\Temp\VestigoDeploy\install.log'
+        $args = @(
+            '/i', "`"$msiFile`"",
+            '/qn', '/norestart',
+            '/l*v', "`"$logFile`"",
+            "ADDLOCAL=$features",
+            'REMOVE=Updater',
+            'VESTIGO_LISTEN_MODE=any',
+            "VESTIGO_PORT=$port",
+            'VESTIGO_AUTH_MODE=token',
+            'VESTIGO_TLS_MODE=auto',
+            'VESTIGO_ROOTS_MODE=fixed',
+            'VESTIGO_ROOTS_ACCESS=rwx'
+        )
+        $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $args -Wait -PassThru
+        if ($proc.ExitCode -notin @(0, 3010)) {
+            return [pscustomobject]@{
+                Computer  = $env:COMPUTERNAME
+                ExitCode  = $proc.ExitCode
+                Service   = (Get-Service -Name Vestigo -ErrorAction SilentlyContinue).Status
+                Healthy   = $false
+                SpkiPin   = $null
+                Token     = $null
+                LogFile   = $logFile
+            }
+        }
+
+        $svc = Get-Service -Name Vestigo
+        $programData = Join-Path $env:ProgramData 'Nefarius Software Solutions\Vestigo'
+        $settings = Get-Content -LiteralPath (Join-Path $programData 'appsettings.json') -Raw | ConvertFrom-Json
+        $token = $settings.Vestigo.ApiTokens | Select-Object -First 1
+
+        $pinFile = Join-Path $programData 'tls\fingerprint.txt'
+        $spkiPin = $null
+        for ($i = 0; $i -lt 15 -and -not (Test-Path -LiteralPath $pinFile); $i++) {
+            Start-Sleep -Milliseconds 500
+        }
+        if (Test-Path -LiteralPath $pinFile) {
+            $line = Get-Content -LiteralPath $pinFile | Where-Object { $_ -like 'spki-sha256=*' } | Select-Object -First 1
+            if ($line) { $spkiPin = $line.Substring('spki-sha256='.Length).Trim() }
+        }
+
+        # Verify local HTTPS /health endpoint (self-signed cert skipped only for local health probe)
+        $healthy = $false
+        try {
+            if ($PSVersionTable.PSVersion.Major -ge 7) {
+                $resp = Invoke-WebRequest -Uri "https://127.0.0.1:$port/health" -SkipCertificateCheck -UseBasicParsing -TimeoutSec 10
+                $healthy = ($resp.StatusCode -eq 200)
+            } else {
+                $healthy = ($svc.Status -eq 'Running')
+            }
+        } catch {
+            $healthy = $false
+        }
+
+        Remove-Item -LiteralPath $msiFile -Force -ErrorAction SilentlyContinue
+
+        [pscustomobject]@{
+            Computer = $env:COMPUTERNAME
+            ExitCode = $proc.ExitCode
+            Service  = $svc.Status.ToString()
+            Healthy  = $healthy
+            SpkiPin  = $spkiPin
+            Token    = $token
+            LogFile  = $logFile
+        }
+    } -ArgumentList (Join-Path $remoteStage $msiItem.Name), $Features, $Port
+
+    # Display non-secret summary; write $results secrets directly to your vault instead of console logs.
+    $results | Select-Object Computer, ExitCode, Service, Healthy, SpkiPin, @{ Name = 'HasToken'; Expression = { -not [string]::IsNullOrEmpty($_.Token) } } | Format-Table -AutoSize
+    # Return $results to caller so automation can store Computer / SpkiPin / Token in a secret manager.
+    $results
+}
+finally {
+    if ($sessions) { Remove-PSSession -Session $sessions }
+}
+```
+
+> Do not pipe `$results` (which includes `Token`) to a shared transcript, CI log, or plaintext CSV. Store each host's token directly in a secret manager or per-operator encrypted store.
+
+### Microsoft Intune and SCCM / MECM
+
+Package the MSI as a **Win32 App** (`.intunewin`) in Intune or a **Windows Installer Application** in SCCM/MECM so you have full control over prerequisites, dependencies, and custom detection rules:
+
+- **Install context:** System (`LocalSystem`). Vicius user registration is automatically skipped when running as `SYSTEM`.
+- **Dependency:** Package the ASP.NET Core 10.0 Hosting Bundle (x64) as a required dependency app so both x64 .NET 10 runtimes are installed before Vestigo.
+- **Install command:** Use one of the silent profiles above (omitting `VESTIGO_API_TOKEN` so the token does not appear in Intune/SCCM deployment logs).
+- **Uninstall command:** Because `ProductCode` changes on every build, either pass the current MSI's `ProductCode` (`msiexec /x {PRODUCT-CODE} /qn /norestart`) or wrap uninstall in a short PowerShell script that looks up the installed `UninstallString` / `ProductCode` under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*` where `DisplayName` equals `Vestigo MCP Server`.
+- **Detection rule:**
+  - **Recommended (works with or without `Updater`):** File detection on `%ProgramFiles%\Nefarius Software Solutions\Vestigo\Vestigo.exe` with version `>= <target-version>`.
+  - **Only when `Updater` is installed:** Registry value `HKLM\SOFTWARE\Nefarius Software Solutions\Vestigo\Version` (64-bit view). Do **not** rely on this registry value if you exclude `Updater` via `REMOVE=Updater`, because that registry value belongs to the `Updater` feature.
+- **Return codes:** Treat `0` (success) and `3010` (soft reboot required, for example when replacing a Credential Provider DLL currently loaded by `LogonUI.exe`) as success.
+
+### Ansible (Windows)
+
+Use `ansible.windows.win_package` with explicit `product_id` (or `creates_path` / version check) and `arguments`. Keep `no_log: true` on any task that handles tokens or certificate passwords.
+
+```yaml
+- name: Deploy Vestigo MCP Server
+  hosts: windows_lab
+  gather_facts: false
+  vars:
+    vestigo_msi_src: files/Vestigo-v1.2.3.4.msi
+    vestigo_msi_dest: C:\Windows\Temp\Vestigo-v1.2.3.4.msi
+    vestigo_version: "1.2.3.4"
+    vestigo_port: 5098
+    vestigo_features: >-
+      Server,Trace,Files,Environment,System,Power,Logs,EventLog,Services,ScheduledTasks,Jobs,Software
+  tasks:
+    - name: Stage Vestigo MSI
+      ansible.windows.win_copy:
+        src: "{{ vestigo_msi_src }}"
+        dest: "{{ vestigo_msi_dest }}"
+
+    - name: Install or upgrade Vestigo silently
+      ansible.windows.win_package:
+        path: "{{ vestigo_msi_dest }}"
+        state: present
+        arguments: >-
+          /qn /norestart /l*v C:\Windows\Temp\vestigo-install.log
+          ADDLOCAL={{ vestigo_features }}
+          REMOVE=Updater
+          VESTIGO_LISTEN_MODE=any
+          VESTIGO_PORT={{ vestigo_port }}
+          VESTIGO_AUTH_MODE=token
+          VESTIGO_TLS_MODE=auto
+          VESTIGO_ROOTS_MODE=fixed
+          VESTIGO_ROOTS_ACCESS=rwx
+
+    - name: Remove staged MSI
+      ansible.windows.win_file:
+        path: "{{ vestigo_msi_dest }}"
+        state: absent
+
+    - name: Verify Vestigo service is running
+      ansible.windows.win_service_info:
+        name: Vestigo
+      register: vestigo_svc
+      failed_when: vestigo_svc.services | length == 0 or vestigo_svc.services[0].state != 'started'
+
+    - name: Probe local /health endpoint
+      ansible.windows.win_uri:
+        url: "https://127.0.0.1:{{ vestigo_port }}/health"
+        validate_certs: false
+        status_code: 200
+```
+
+### Active Directory Group Policy (GPO)
+
+GPO Software Installation does not let you pass custom `msiexec` command-line properties directly. You have two supported options:
+
+1. **Create a Windows Installer Transform (`.mst`)** with Orca or WiX that sets the desired `VESTIGO_*` properties (and feature install levels if needed), and assign the MSI + MST under **Computer Configuration -> Policies -> Software Settings -> Software installation**. Do not embed a shared static `VESTIGO_API_TOKEN` inside an `.mst` stored on `SYSVOL` (which is readable by all domain computers and users); leave `VESTIGO_API_TOKEN` unset so each host generates its own token locally.
+2. **Use a Computer Startup PowerShell script** (runs as `SYSTEM`) that verifies the installed `Vestigo.exe` file version against the desired version, checks the .NET 10 runtime prerequisite, copies the MSI locally, and runs `msiexec /i ... /qn /norestart`.
+
+### Golden images, Sysprep, and VM templates
+
+> **Do not clone a VM or OS image containing an already-generated `appsettings.json` token or `tls\server.pfx` without re-keying.** Every clone would share the exact same bearer token and TLS private key/SPKI pin.
+
+For VM templates and golden images, use one of these patterns:
+
+1. **Install during first-boot specialization** (recommended): bake only the x64 .NET 10 / ASP.NET Core 10 runtimes into the template, and run the silent Vestigo MSI during `SetupComplete.cmd`, cloudbase-init, or your provisioning step.
+2. **Re-key on specialization** if Vestigo is pre-installed in the image:
+   - Stop `Vestigo`.
+   - Delete `%ProgramData%\Nefarius Software Solutions\Vestigo\tls\server.pfx` and `tls\fingerprint.txt` so the clone mints its own ECDSA keypair on first start.
+   - Replace `Vestigo:ApiTokens` in `%ProgramData%\Nefarius Software Solutions\Vestigo\appsettings.json` with a freshly generated 32-byte base64url token (or clear `ApiTokens` and re-run a repair/script to generate one), keeping UTF-8 without BOM and the protected ACL.
+   - Start `Vestigo`.
+
+## Post-install configuration and fleet customization
+
+### Installer-owned vs administrator-owned settings
+
+The MSI merges into `%ProgramData%\Nefarius Software Solutions\Vestigo\appsettings.json` using `System.Text.Json`, keeping all unrelated keys, property order, and comments (on merge).
+
+- **Installer-owned keys** (written on fresh install, repair, modify, and upgrade according to the MSI properties and feature states):
+  - `ListenAddress`, `ListenPort`, `ApiTokens`, `Tls:*` (preserved unless explicitly changed), `VolumeRoots`, `VolumeRootAccess`, `Modules:<Name>:Enabled`, and the option-toggle gates listed in the feature table above.
+- **Administrator-owned keys** (never overwritten by MSI upgrades or repairs):
+  - Custom `Vestigo:Roots`, `AllowedInputRoots`, `AllowedOutputRoots`, `SymbolServer`, `SymbolServerAuth`, `Diagnostics:AllowedProbeDestinations`, `Registry:AllowedPrefixes`, `AttachableSessions`, `Services:ProtectedNames`, `ScheduledTasks:ProtectedPaths`, `Environment:ProtectedNames`, `Software:ProtectedNames`, `Plugins:*`, and all size/duration/concurrency caps.
+
+To apply fleet-wide non-MSI settings (for example `SymbolServer`, custom `Roots`, or `Diagnostics:AllowedProbeDestinations`):
+
+1. Edit `%ProgramData%\Nefarius Software Solutions\Vestigo\appsettings.json` atomically as **UTF-8 without BOM**.
+2. Keep the file's protected DACL (`SYSTEM` and `Administrators` only; inheritance disabled).
+3. Restart the service (`Restart-Service Vestigo`) — Vestigo reads configuration at startup and has no hot reload.
+
+### Binding to a specific management interface
+
+`VESTIGO_LISTEN_MODE=any` writes `::` (dual-stack IPv4 and IPv6). If a host is multi-homed and Vestigo should listen only on a management NIC (for example `10.20.30.40`), set `"ListenAddress": "10.20.30.40"` in `appsettings.json` and restart `Vestigo`. Subsequent MSI upgrades and repairs keep that specific non-loopback IP automatically when `VESTIGO_LISTEN_MODE` is omitted (or left on `any`).
+
+### Restricting the Windows Firewall rule
+
+When `ListenAddress` is non-loopback, the MSI creates an inbound TCP allow rule named `Vestigo MCP Server` for the configured port across all profiles and all remote addresses.
+
+If your security policy restricts inbound connections to a jump-host or agent subnet (for example `10.20.0.0/16`):
+
+- **Important:** On every subsequent MSI upgrade or repair, the installer inspects any local firewall rule named `Vestigo MCP Server`. If the rule's scope differs from its default all-interfaces/all-addresses rule (including a restricted `RemoteAddress`, `Profile`, or `InterfaceType`), the installer **replaces** it with the unrestricted rule.
+- **Recommended patterns for persistent firewall restriction:**
+  1. Deploy the scoped allow rule through **Active Directory GPO Windows Defender Firewall policy** or **Intune Endpoint Security Firewall policy** (managed policy rules are separate from the local rule store), and optionally remove or override the local `Vestigo MCP Server` rule in your deployment script.
+  2. Or re-apply `Set-NetFirewallRule -DisplayName 'Vestigo MCP Server' -RemoteAddress '10.20.0.0/16'` as a post-install / post-upgrade step in your configuration management tool (Ansible, DSC, Intune remediation, or WinRM script).
+
+### Deploying external plugins at scale
+
+External `.NET 10` plugins are never part of the public MSI feature tree. To roll out a plugin across a fleet:
+
+1. Stop the `Vestigo` service.
+2. Create `%ProgramData%\Nefarius Software Solutions\Vestigo\plugins` with a protected ACL (`SYSTEM` and `Administrators` full control, inheritance disabled) and no reparse points.
+3. Copy the published plugin directory (including `plugin.json`, entry DLL, `.deps.json`, and private/native assets) under `plugins\<plugin-id>\`.
+4. Set `Vestigo:Plugins:Enabled`, `Vestigo:Plugins:TrustMode` (`AdministratorManaged` or `PinnedSha256` with `PackageHashes`), and `Vestigo:Modules:<ModuleName>:Enabled` in `appsettings.json`.
+5. Start `Vestigo` and check the startup log for plugin loading status.
+
+See [External plugins](plugins.md) for the exact ACL commands, SHA-256 package hashing script, and trust rules.
+
+## TLS, pinning, and client onboarding at scale
+
+| TLS strategy | Best for | Client configuration |
+| --- | --- | --- |
+| `VESTIGO_TLS_MODE=auto` | Lab networks without an internal CA | Run `vestigo-connect --url https://<host>:5098/mcp --pin <spki-pin>` with `VESTIGO_TOKEN` in the environment. |
+| `VESTIGO_TLS_MODE=certificate` + `VESTIGO_TLS_STORE_THUMBPRINT` | Domain-joined fleets with AD CS / enterprise PKI | Clients trusting the enterprise CA (or `vestigo-connect --ca-cert <ca.pem>`) need no per-host pins. |
+| `VESTIGO_TLS_MODE=off` behind a TLS-terminating reverse proxy | Existing reverse-proxy infrastructure | Proxy `/mcp`, `/files`, `/desktop/shares`, `/system/logon/consent`, and `/_content/MudBlazor/` (CSS/fonts only). **Never proxy `/config`, `/_blazor`, `/_framework`, or `/_content` scripts** — see [Security](security.md#local-configuration). |
+
+### Harvesting SPKI pins in `AutoSelfSigned` mode
+
+When `Tls:Mode` is `AutoSelfSigned`, the service persists the certificate at `%ProgramData%\Nefarius Software Solutions\Vestigo\tls\server.pfx` and writes `%ProgramData%\Nefarius Software Solutions\Vestigo\tls\fingerprint.txt` on startup:
+
+```text
+spki-sha256=sha256:<base64-digest>
+cert-sha256=<hex-digest>
+subject=CN=Vestigo
+not-after=2027-01-01T00:00:00.0000000Z
+sans=localhost,127.0.0.1,::1,...
+```
+
+Automation can read `spki-sha256=` directly from `tls\fingerprint.txt` without opening `/config`. The same pin is also logged at startup (`Vestigo TLS AutoSelfSigned is enabled. SPKI pin sha256:...`).
+
+Auto-generated certificates are valid for 397 days and renew automatically within 30 days of expiration while **reusing the existing ECDSA P-256 key**, so the `spki-sha256` pin stays stable across renewals. If `tls\server.pfx` becomes unreadable, startup fails closed rather than silently minting a new pin; delete `server.pfx` to intentionally rotate.
+
+## Upgrades, modifications, and unattended uninstalls
+
+### Silent major upgrades
+
+Because every Vestigo MSI shares `UpgradeCode` `{9A4D6E28-1C7B-4F05-8D3E-5B2C7A9F0E64}`, running a newer MSI silently performs an in-place major upgrade, stops the running service, replaces binaries, reconciles ACLs and the firewall rule, and restarts the service (interrupting any in-flight captures, jobs, or MCP sessions):
+
+```powershell
+msiexec /i Vestigo-v1.3.0.0.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-upgrade.log
+```
+
+Important rules for silent fleet upgrades:
+
+- **Preserved settings:** Omitting `VESTIGO_LISTEN_MODE`, `VESTIGO_PORT`, `VESTIGO_API_TOKEN`, `VESTIGO_TLS_MODE`, `VESTIGO_ROOTS_MODE`, and `VESTIGO_ROOTS_ACCESS` preserves the existing listen address (including specific LAN IPs or legacy `0.0.0.0`), port, API tokens, TLS settings, and volume roots.
+- **Preserved modules vs `Updater`:** When running elevated without `ADDLOCAL`/`REMOVE`, `VestigoLoadSettings` reads existing module states from `appsettings.json` and preserves them across the upgrade. However, `Updater` is not stored in `appsettings.json`, so an upgrade run without `ADDLOCAL`/`REMOVE` will install `Updater` again. To keep `Updater` excluded across upgrades, continue passing your fleet's `ADDLOCAL=... REMOVE=Updater` arguments on upgrade.
+- **Credential Provider upgrades:** If `SystemInteractiveLogon` is installed and `LogonUI.exe` currently has the Credential Provider DLL loaded, the MSI rotates the live copy by content hash so the upgrade completes without requiring a reboot.
+
+### Silent repair or configuration update
+
+To repair files, re-apply protected ProgramData ACLs, and reconcile the firewall rule without changing settings:
+
+```powershell
+msiexec /fa Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-repair.log
+```
+
+To change a specific installer-owned setting silently on an already-installed host (for example enabling `AutoSelfSigned` TLS or changing the port), invoke the installed MSI with `REINSTALL=ALL REINSTALLMODE=vomus` and the property to update:
+
+```powershell
+msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart REINSTALL=ALL REINSTALLMODE=vomus VESTIGO_TLS_MODE=auto
+```
+
+### Silent uninstall and full decommission
+
+Uninstall using the matching MSI file:
+
+```powershell
+msiexec /x Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-uninstall.log
+```
+
+Or uninstall any installed version on a host by looking up its current `ProductCode`:
+
+```powershell
+$entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+    Where-Object { $_.DisplayName -eq 'Vestigo MCP Server' } |
+    Select-Object -First 1
+if ($entry) {
+    $proc = Start-Process msiexec.exe -ArgumentList @('/x', $entry.PSChildName, '/qn', '/norestart') -Wait -PassThru
+    $proc.ExitCode
+}
+```
+
+Uninstall stops and removes the `Vestigo` service, removes the `Vestigo MCP Server` firewall rule, unregisters the Credential Provider (scheduling any locked live DLL for delete-on-reboot without forcing a reboot), deregisters Vicius for the uninstalling user, and deletes `%ProgramFiles%\Nefarius Software Solutions\Vestigo`.
+
+Uninstall deliberately **preserves** `%ProgramData%\Nefarius Software Solutions\Vestigo` (settings, API tokens, TLS private keys, logs, traces, and external plugins) so reinstalls and upgrades do not lose configuration. For full machine decommission, delete `%ProgramData%\Nefarius Software Solutions\Vestigo` explicitly after uninstall completes.
+
+## Verification, exit codes, and troubleshooting
+
+### MSI exit codes
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success. |
+| `3010` | Success; a reboot is required to complete a file operation (for example deleting a previously loaded Credential Provider DLL). Treat as success in deployment tools. |
+| `1602` | Cancelled by user or policy. |
+| `1603` | Fatal installation error — inspect the `/l*v` MSI log (see common causes below). |
+| `1618` | Another Windows Installer transaction is already in progress; retry after a short backoff. |
+
+### Post-deployment verification checklist
+
+Run these checks per host after deployment:
+
+1. **Service state:** `(Get-Service Vestigo).Status -eq 'Running'`
+2. **Health probe:** `GET http://127.0.0.1:<port>/health` (or `https://...`) returns HTTP `200` and body `Healthy`. (`/health` is always anonymous.)
+3. **Authentication check:** An unauthenticated `POST /mcp` returns HTTP `401` with `WWW-Authenticate: Bearer` when `ApiTokens` is configured.
+4. **Firewall rule (non-loopback bindings):** `Get-NetFirewallRule -DisplayName 'Vestigo MCP Server'` exists and is enabled for the expected port.
+5. **Startup log audit:** Inspect `%ProgramData%\Nefarius Software Solutions\Vestigo\logs\vestigo-*.log` for unexpected `SECURITY WARNING` lines (for example non-loopback without tokens, or write/execute volume roots) and verify the expected TLS mode and listen endpoint.
+
+### Common silent-install failures in `/l*v` logs
+
+- **Missing x64 .NET 10 / ASP.NET Core 10 runtime:** Look for `Vestigo requires the .NET Runtime 10.0 (x64) and the ASP.NET Core Runtime 10.0 (x64)` or `x64 Microsoft.NETCore.App 10.0.x is older than Microsoft.AspNetCore.App 10.0.x`. On ARM64 hosts, verify x64 runtimes with `& "$env:ProgramFiles\dotnet\x64\dotnet.exe" --list-runtimes`.
+- **Invalid MSI property value:** Look for `Invalid Vestigo install settings:` in the log (for example a token shorter than 16 characters, spaces in a token, a port outside `1`–`65535`, wildcard SANs in `VESTIGO_TLS_SANS`, or combining `VESTIGO_TLS_STORE_THUMBPRINT` with `VESTIGO_TLS_CERT_PATH`).
+- **Protected state tree / `spool\helper` refusal:** The installer fails before starting the service if `%ProgramData%\Nefarius Software Solutions\Vestigo` (or `logs`, `spool`, `symcache`, `traces`, `tls`, `spool\helper`) is a symlink/junction, or if an untrusted `spool\helper` contains non-Vestigo files or subdirectories. The MSI log names the exact path and reason.
+- **Error `1920` (Service `Vestigo` failed to start):** Check the Windows Application Event Log and `%ProgramData%\Nefarius Software Solutions\Vestigo\logs\vestigo-*.log`. Common causes are missing x64 `Microsoft.NETCore.App` on ARM64, a port conflict, an unreadable `Vestigo:Tls` certificate/thumbprint/password, or a missing module dependency in `appsettings.json`.
+- **Firewall rule warning:** Firewall sync errors are logged to the MSI log (`Could not update the Windows Firewall rule` or `Could not replace the Windows Firewall rule`) and intentionally do **not** fail the MSI. Check the log and firewall rules when a freshly deployed host is unreachable over the network.
+
+See [Troubleshooting](troubleshooting.md) for runtime and MCP tool error codes.
