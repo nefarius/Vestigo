@@ -242,7 +242,7 @@ msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-inst
 
 ### Profile D: Diagnostics and log collection fleet (read-only volumes)
 
-Exposes read-only inventory, event logs, file reads, servicing diagnostics, and diagnostics/performance telemetry with no writable roots and no `Services`, `Environment`, `Processes`, `Devices`, or `Trace`:
+Exposes read-only inventory, event logs, file reads, servicing diagnostics, and diagnostics/performance telemetry with read-only fixed-volume roots and no `Services`, `Environment`, `Processes`, `Devices`, or `Trace`:
 
 ```powershell
 msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-install.log `
@@ -256,8 +256,9 @@ msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-inst
   VESTIGO_ROOTS_ACCESS=r
 ```
 
-Two important caveats for strict zero-mutation environments:
+Three important caveats for strict zero-mutation environments:
 
+- **`VESTIGO_ROOTS_ACCESS=r` restricts volume roots only:** on an upgrade of an existing installation, any administrator-defined custom `Vestigo:Roots` entries already in `appsettings.json` are preserved verbatim. Audit and remove or narrow any writable custom `Vestigo:Roots` entries on existing hosts before treating them as read-only.
 - **`Trace` is omitted intentionally:** when `Trace` is enabled with an empty `AllowedInputRoots` list (the fresh-install default), Vestigo automatically registers the built-in `traces` named root with `Read, Write` access even when `VESTIGO_ROOTS_ACCESS=r`. If you need `Trace` in a read-only profile, configure a non-empty `AllowedInputRoots` list (or an explicit read-only `traces` root) in `appsettings.json` to suppress the writable built-in root.
 - **`Diagnostics` includes `reset_driver_verifier`:** even with `Diagnostics:AllowDriverVerifier=false`, `reset_driver_verifier` remains available and clears saved Driver Verifier settings (taking effect after the next reboot). Omit `Diagnostics` from `ADDLOCAL` if authenticated clients must have zero mutating tools.
 
@@ -265,7 +266,7 @@ Two important caveats for strict zero-mutation environments:
 
 ### PowerShell Remoting (WinRM) fan-out
 
-This script pushes the verified MSI over WinRM sessions (avoiding UNC double-hop failures), runs a silent install with `AutoSelfSigned` HTTPS and a generated per-host token, probes `/health` directly, and outputs only non-secret status (`Computer`, `ExitCode`, `Service`, `Healthy`, `SpkiPin`, `HasToken`, `LogFile`). To hand off generated bearer tokens directly into a vault without emitting them to console output or logs, pass `-StoreSecret` (for example backed by `Microsoft.PowerShell.SecretManagement`).
+This script pushes the verified MSI over WinRM sessions (avoiding UNC double-hop failures), runs a silent install with `AutoSelfSigned` HTTPS and a generated per-host token, probes `/health` directly, and outputs only non-secret status (`Computer`, `ExitCode`, `Service`, `Healthy`, `SpkiPin`, `HasToken`, `VaultStored`, `LogFile`, `Error`). To hand off generated bearer tokens directly into a vault without emitting them to console output or logs, pass `-StoreSecret` (for example backed by `Microsoft.PowerShell.SecretManagement`).
 
 ```powershell
 #Requires -Version 5.1
@@ -288,40 +289,137 @@ if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName',
 }
 
 $collectToken = ($null -ne $StoreSecret)
-$sessions = New-PSSession -ComputerName $ComputerName -ThrottleLimit $ThrottleLimit
+$connectErrors = @()
+$sessions = @(New-PSSession -ComputerName $ComputerName -ThrottleLimit $ThrottleLimit -ErrorAction Continue -ErrorVariable connectErrors)
+$allResults = @()
+foreach ($err in $connectErrors) {
+    $allResults += [pscustomobject]@{
+        Computer    = [string]$err.TargetObject
+        ExitCode    = $null
+        Service     = $null
+        Healthy     = $false
+        SpkiPin     = $null
+        HasToken    = $false
+        Token       = $null
+        VaultStored = $null
+        LogFile     = $null
+        Error       = "WinRM connection failed: $($err.Exception.Message)"
+    }
+}
+
 try {
     $remoteStage = 'C:\Windows\Temp\VestigoDeploy'
+    $stagedSessions = @()
     foreach ($s in $sessions) {
-        Invoke-Command -Session $s -ScriptBlock {
-            param($dir)
-            New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        } -ArgumentList $remoteStage
-        Copy-Item -LiteralPath $msiItem.FullName -Destination (Join-Path $remoteStage $msiItem.Name) -ToSession $s -Force
+        try {
+            Invoke-Command -Session $s -ScriptBlock {
+                param($dir)
+                New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            } -ArgumentList $remoteStage
+            Copy-Item -LiteralPath $msiItem.FullName -Destination (Join-Path $remoteStage $msiItem.Name) -ToSession $s -Force
+            $stagedSessions += $s
+        }
+        catch {
+            $allResults += [pscustomobject]@{
+                Computer    = $s.ComputerName
+                ExitCode    = $null
+                Service     = $null
+                Healthy     = $false
+                SpkiPin     = $null
+                HasToken    = $false
+                Token       = $null
+                VaultStored = $null
+                LogFile     = $null
+                Error       = "MSI staging failed: $($_.Exception.Message)"
+            }
+        }
     }
 
-    $rawResults = Invoke-Command -Session $sessions -ThrottleLimit $ThrottleLimit -ErrorAction Continue -ScriptBlock {
-        param($msiFile, $features, $port, $collectToken)
-        $ErrorActionPreference = 'Stop'
-        $logFile = 'C:\Windows\Temp\VestigoDeploy\install.log'
-        $exitCode = $null
-        try {
-            $args = @(
-                '/i', "`"$msiFile`"",
-                '/qn', '/norestart',
-                '/l*v', "`"$logFile`"",
-                "ADDLOCAL=$features",
-                'REMOVE=Updater',
-                'VESTIGO_LISTEN_MODE=any',
-                "VESTIGO_PORT=$port",
-                'VESTIGO_AUTH_MODE=token',
-                'VESTIGO_TLS_MODE=auto',
-                'VESTIGO_ROOTS_MODE=fixed',
-                'VESTIGO_ROOTS_ACCESS=rwx'
-            )
-            $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $args -Wait -PassThru
-            $exitCode = $proc.ExitCode
-            if ($exitCode -notin @(0, 3010)) {
-                return [pscustomobject]@{
+    $rawResults = @()
+    if ($stagedSessions.Count -gt 0) {
+        $rawResults = @(Invoke-Command -Session $stagedSessions -ThrottleLimit $ThrottleLimit -ErrorAction Continue -ScriptBlock {
+            param($msiFile, $features, $port, $collectToken)
+            $ErrorActionPreference = 'Stop'
+            $logFile = 'C:\Windows\Temp\VestigoDeploy\install.log'
+            $exitCode = $null
+            try {
+                $args = @(
+                    '/i', "`"$msiFile`"",
+                    '/qn', '/norestart',
+                    '/l*v', "`"$logFile`"",
+                    "ADDLOCAL=$features",
+                    'REMOVE=Updater',
+                    'VESTIGO_LISTEN_MODE=any',
+                    "VESTIGO_PORT=$port",
+                    'VESTIGO_AUTH_MODE=token',
+                    'VESTIGO_TLS_MODE=auto',
+                    'VESTIGO_ROOTS_MODE=fixed',
+                    'VESTIGO_ROOTS_ACCESS=rwx'
+                )
+                $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $args -Wait -PassThru
+                $exitCode = $proc.ExitCode
+                if ($exitCode -notin @(0, 3010)) {
+                    return [pscustomobject]@{
+                        Computer    = $env:COMPUTERNAME
+                        ExitCode    = $exitCode
+                        Service     = (Get-Service -Name Vestigo -ErrorAction SilentlyContinue).Status
+                        Healthy     = $false
+                        SpkiPin     = $null
+                        HasToken    = $false
+                        Token       = $null
+                        VaultStored = $null
+                        LogFile     = $logFile
+                        Error       = "msiexec exited with $exitCode"
+                    }
+                }
+
+                $svc = Get-Service -Name Vestigo
+                $programData = Join-Path $env:ProgramData 'Nefarius Software Solutions\Vestigo'
+                $settings = Get-Content -LiteralPath (Join-Path $programData 'appsettings.json') -Raw | ConvertFrom-Json
+                $firstToken = $settings.Vestigo.ApiTokens | Select-Object -First 1
+                $hasToken = -not [string]::IsNullOrEmpty($firstToken)
+
+                $pinFile = Join-Path $programData 'tls\fingerprint.txt'
+                $spkiPin = $null
+                for ($i = 0; $i -lt 15 -and -not (Test-Path -LiteralPath $pinFile); $i++) {
+                    Start-Sleep -Milliseconds 500
+                }
+                if (Test-Path -LiteralPath $pinFile) {
+                    $line = Get-Content -LiteralPath $pinFile | Where-Object { $_ -like 'spki-sha256=*' } | Select-Object -First 1
+                    if ($line) { $spkiPin = $line.Substring('spki-sha256='.Length).Trim() }
+                }
+
+                # Probe local HTTPS /health on both PowerShell 7+ and Windows PowerShell 5.1;
+                # leave $healthy as $null (unknown) if no HTTPS client is available rather than assuming service state == health.
+                $healthy = $null
+                try {
+                    if ($PSVersionTable.PSVersion.Major -ge 7) {
+                        $resp = Invoke-WebRequest -Uri "https://127.0.0.1:$port/health" -SkipCertificateCheck -UseBasicParsing -TimeoutSec 10
+                        $healthy = ($resp.StatusCode -eq 200)
+                    } elseif (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+                        $status = & curl.exe -k -s -o NUL -w '%{http_code}' --max-time 10 "https://127.0.0.1:$port/health"
+                        $healthy = ($LASTEXITCODE -eq 0 -and $status -eq '200')
+                    }
+                } catch {
+                    $healthy = $false
+                }
+
+                [pscustomobject]@{
+                    Computer    = $env:COMPUTERNAME
+                    ExitCode    = $exitCode
+                    Service     = $svc.Status.ToString()
+                    Healthy     = $healthy
+                    SpkiPin     = $spkiPin
+                    HasToken    = $hasToken
+                    Token       = if ($collectToken) { $firstToken } else { $null }
+                    VaultStored = $null
+                    LogFile     = $logFile
+                    Error       = $null
+                }
+            }
+            catch {
+                # Return a per-host error record so one failed host does not drop peer results or vault handoffs.
+                [pscustomobject]@{
                     Computer    = $env:COMPUTERNAME
                     ExitCode    = $exitCode
                     Service     = (Get-Service -Name Vestigo -ErrorAction SilentlyContinue).Status
@@ -331,92 +429,42 @@ try {
                     Token       = $null
                     VaultStored = $null
                     LogFile     = $logFile
-                    Error       = "msiexec exited with $exitCode"
+                    Error       = $_.Exception.Message
                 }
             }
-
-            $svc = Get-Service -Name Vestigo
-            $programData = Join-Path $env:ProgramData 'Nefarius Software Solutions\Vestigo'
-            $settings = Get-Content -LiteralPath (Join-Path $programData 'appsettings.json') -Raw | ConvertFrom-Json
-            $firstToken = $settings.Vestigo.ApiTokens | Select-Object -First 1
-            $hasToken = -not [string]::IsNullOrEmpty($firstToken)
-
-            $pinFile = Join-Path $programData 'tls\fingerprint.txt'
-            $spkiPin = $null
-            for ($i = 0; $i -lt 15 -and -not (Test-Path -LiteralPath $pinFile); $i++) {
-                Start-Sleep -Milliseconds 500
+            finally {
+                Remove-Item -LiteralPath $msiFile -Force -ErrorAction SilentlyContinue
             }
-            if (Test-Path -LiteralPath $pinFile) {
-                $line = Get-Content -LiteralPath $pinFile | Where-Object { $_ -like 'spki-sha256=*' } | Select-Object -First 1
-                if ($line) { $spkiPin = $line.Substring('spki-sha256='.Length).Trim() }
-            }
-
-            # Probe local HTTPS /health on both PowerShell 7+ and Windows PowerShell 5.1;
-            # leave $healthy as $null (unknown) if no HTTPS client is available rather than assuming service state == health.
-            $healthy = $null
-            try {
-                if ($PSVersionTable.PSVersion.Major -ge 7) {
-                    $resp = Invoke-WebRequest -Uri "https://127.0.0.1:$port/health" -SkipCertificateCheck -UseBasicParsing -TimeoutSec 10
-                    $healthy = ($resp.StatusCode -eq 200)
-                } elseif (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-                    $status = & curl.exe -k -s -o NUL -w '%{http_code}' --max-time 10 "https://127.0.0.1:$port/health"
-                    $healthy = ($LASTEXITCODE -eq 0 -and $status -eq '200')
-                }
-            } catch {
-                $healthy = $false
-            }
-
-            [pscustomobject]@{
-                Computer    = $env:COMPUTERNAME
-                ExitCode    = $exitCode
-                Service     = $svc.Status.ToString()
-                Healthy     = $healthy
-                SpkiPin     = $spkiPin
-                HasToken    = $hasToken
-                Token       = if ($collectToken) { $firstToken } else { $null }
-                VaultStored = $null
-                LogFile     = $logFile
-                Error       = $null
-            }
-        }
-        catch {
-            # Return a per-host error record so one failed host does not drop peer results or vault handoffs.
-            [pscustomobject]@{
-                Computer    = $env:COMPUTERNAME
-                ExitCode    = $exitCode
-                Service     = (Get-Service -Name Vestigo -ErrorAction SilentlyContinue).Status
-                Healthy     = $false
-                SpkiPin     = $null
-                HasToken    = $false
-                Token       = $null
-                VaultStored = $null
-                LogFile     = $logFile
-                Error       = $_.Exception.Message
-            }
-        }
-        finally {
-            Remove-Item -LiteralPath $msiFile -Force -ErrorAction SilentlyContinue
-        }
-    } -ArgumentList (Join-Path $remoteStage $msiItem.Name), $Features, $Port, $collectToken
+        } -ArgumentList (Join-Path $remoteStage $msiItem.Name), $Features, $Port, $collectToken)
+    }
 
     if ($null -ne $StoreSecret) {
         foreach ($row in $rawResults) {
             if ($row.ExitCode -in @(0, 3010) -and -not [string]::IsNullOrEmpty($row.Token)) {
+                if ([string]::IsNullOrEmpty($row.SpkiPin)) {
+                    # Do not store an incomplete vault entry without the SPKI pin; the token stays in appsettings.json so re-running once tls\fingerprint.txt appears completes the pair.
+                    $row.VaultStored = $false
+                    $row.Error = 'Vault handoff skipped: SPKI fingerprint unavailable; retry after tls\fingerprint.txt is written (token remains in appsettings.json)'
+                    continue
+                }
                 try {
                     # Discard callback output so a custom callback cannot leak credentials into the output stream.
                     & $StoreSecret $row.Computer $row.SpkiPin $row.Token | Out-Null
                     $row.VaultStored = $true
                 }
                 catch {
+                    # Do not copy callback exception text into emitted output, as custom providers may echo credentials.
                     $row.VaultStored = $false
-                    $row.Error = "Vault handoff failed: $($_.Exception.Message)"
+                    $row.Error = "Vault handoff failed ($($_.Exception.GetType().Name)); inspect vault diagnostics locally"
                 }
             }
         }
     }
 
+    $allResults += $rawResults
+
     # Emit only non-secret status records; tokens are never written to the output pipeline or console.
-    $rawResults | Select-Object Computer, ExitCode, Service, Healthy, SpkiPin, HasToken, VaultStored, LogFile, Error
+    $allResults | Select-Object Computer, ExitCode, Service, Healthy, SpkiPin, HasToken, VaultStored, LogFile, Error
 }
 finally {
     if ($sessions) { Remove-PSSession -Session $sessions }
