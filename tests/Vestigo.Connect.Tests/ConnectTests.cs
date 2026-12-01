@@ -60,6 +60,18 @@ public class ConnectOptionsTests
                 ["--url", "http://127.0.0.1:5098/mcp", "--ca-cert", ca],
                 new Dictionary<string, string?>()));
         Assert.Contains("ca-cert", cert.Message, StringComparison.Ordinal);
+
+        ConnectUsageException proxy = Assert.Throws<ConnectUsageException>(() =>
+            ConnectOptions.Parse(
+                ["--url", "http://127.0.0.1:5098/mcp", "--local-proxy"],
+                new Dictionary<string, string?>()));
+        Assert.Contains("--local-proxy", proxy.Message, StringComparison.Ordinal);
+
+        ConnectUsageException proxyPort = Assert.Throws<ConnectUsageException>(() =>
+            ConnectOptions.Parse(
+                ["--url", "http://127.0.0.1:5098/mcp", "--local-proxy-port", "5099"],
+                new Dictionary<string, string?>()));
+        Assert.Contains("https://", proxyPort.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -499,12 +511,27 @@ public class McpStdioBridgeTests
 public class LocalProxyTests
 {
     [Fact]
+    public async Task StartAsyncRejectsHttpUpstream()
+    {
+        ConnectOptions http = new()
+        {
+            Url = new Uri("http://127.0.0.1:5098/mcp"),
+            LocalProxy = true
+        };
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LocalProxy.StartAsync(http, new HttpClientHandler(), CancellationToken.None));
+    }
+
+    [Fact]
     public async Task AllowListForbidsConfigAndDoesNotInjectTheToken()
     {
+        using X509Certificate2 certificate = TlsPinningTests.CreateCert();
+        string pin = TlsPinning.SpkiSha256(certificate);
         int backendPort = ReservePort();
         WebApplicationBuilder backendBuilder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
         backendBuilder.Services.AddRouting();
-        backendBuilder.WebHost.UseKestrel(kestrel => kestrel.Listen(IPAddress.Loopback, backendPort));
+        backendBuilder.WebHost.UseKestrel(kestrel =>
+            kestrel.Listen(IPAddress.Loopback, backendPort, listen => listen.UseHttps(certificate)));
         WebApplication backend = backendBuilder.Build();
         string? authorization = "unset";
         backend.MapGet("/files/a", async context =>
@@ -524,12 +551,14 @@ public class LocalProxyTests
         {
             ConnectOptions options = new()
             {
-                Url = new Uri($"http://127.0.0.1:{backendPort}/mcp"),
+                Url = new Uri($"https://127.0.0.1:{backendPort}/mcp"),
+                Pins = [pin],
                 Token = "must-not-appear",
                 LocalProxy = true,
                 LocalProxyPort = 0
             };
-            await using LocalProxy proxy = await LocalProxy.StartAsync(options, new HttpClientHandler(), CancellationToken.None);
+            using HttpMessageHandler upstreamHandler = TlsPinning.CreateHandler(options, new PinProbe());
+            await using LocalProxy proxy = await LocalProxy.StartAsync(options, upstreamHandler, CancellationToken.None);
             using HttpClient client = new();
             using HttpResponseMessage file = await client.GetAsync(new Uri(proxy.Origin, "/files/a"));
             Assert.Equal(HttpStatusCode.OK, file.StatusCode);

@@ -28,6 +28,11 @@ internal sealed class LocalProxy : IAsyncDisposable
         HttpMessageHandler handler,
         CancellationToken cancellation)
     {
+        if (!options.Url.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("LocalProxy requires an https:// upstream URL.");
+        }
+
         int port = options.LocalProxyPort == 0 ? ReserveLoopbackPort() : options.LocalProxyPort;
         string origin = $"http://127.0.0.1:{port}/";
         WebApplicationBuilder builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());

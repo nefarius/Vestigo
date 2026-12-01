@@ -131,13 +131,14 @@ internal sealed class ConnectOptions
             throw new ConnectUsageException("--ca-cert must be an absolute path.");
         }
 
-        bool hasTrustOrBearer = pins.Count > 0 ||
-                                !string.IsNullOrWhiteSpace(ca) ||
-                                !string.IsNullOrWhiteSpace(token);
-        if (parsed.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) && hasTrustOrBearer)
+        bool requiresHttps = pins.Count > 0 ||
+                             !string.IsNullOrWhiteSpace(ca) ||
+                             !string.IsNullOrWhiteSpace(token) ||
+                             localProxy;
+        if (parsed.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) && requiresHttps)
         {
             throw new ConnectUsageException(
-                "HTTP URLs cannot be used with --pin, --ca-cert, or a bearer token. Use https://.");
+                "HTTP URLs cannot be used with --pin, --ca-cert, --local-proxy, or a bearer token. Use https://.");
         }
 
         return new ConnectOptions
@@ -156,13 +157,13 @@ internal sealed class ConnectOptions
         """
         vestigo-connect — stdio MCP bridge to a Vestigo HTTPS listener.
 
-          --url <https://host:5098/mcp>   VESTIGO_URL (HTTP only without pin, CA, or token)
+          --url <https://host:5098/mcp>   VESTIGO_URL (HTTP only without pin, CA, proxy, or token)
           --pin sha256:<base64>           VESTIGO_TLS_PIN (repeatable)
           --ca-cert <path>                VESTIGO_CA_CERT
           --token <secret>                VESTIGO_TOKEN
           --token-file <path>             VESTIGO_TOKEN_FILE
           --session-id <id>               VESTIGO_SESSION_ID
-          --local-proxy                   bind 127.0.0.1 for file/share/consent links
+          --local-proxy                   bind 127.0.0.1 for file/share/consent links (requires https://)
           --local-proxy-port <n>          default 0 (ephemeral)
         """;
 
