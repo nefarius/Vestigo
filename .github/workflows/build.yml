@@ -55,6 +55,8 @@ jobs:
             'installer/Vestigo.Installer.csproj'
             'installer/Vestigo.Installer.Actions/Vestigo.Installer.Actions.csproj'
             'input-helper/Vestigo.InputHelper.csproj'
+            'client/Vestigo.Connect/Vestigo.Connect.csproj'
+            'tests/Vestigo.Connect.Tests/Vestigo.Connect.Tests.csproj'
             'build/_build.csproj'
           )
           foreach ($project in $projects) {
@@ -71,8 +73,10 @@ jobs:
             installer/packages.lock.json
             installer/Vestigo.Installer.Actions/packages.lock.json
             input-helper/packages.lock.json
+            client/Vestigo.Connect/packages.lock.json
             server/packages.lock.json
             tests/Vestigo.Server.Tests/packages.lock.json
+            tests/Vestigo.Connect.Tests/packages.lock.json
           if-no-files-found: error
           retention-days: 1
 
@@ -97,8 +101,10 @@ jobs:
             --lockfile=installer/packages.lock.json \
             --lockfile=installer/Vestigo.Installer.Actions/packages.lock.json \
             --lockfile=input-helper/packages.lock.json \
+            --lockfile=client/Vestigo.Connect/packages.lock.json \
             --lockfile=server/packages.lock.json \
-            --lockfile=tests/Vestigo.Server.Tests/packages.lock.json
+            --lockfile=tests/Vestigo.Server.Tests/packages.lock.json \
+            --lockfile=tests/Vestigo.Connect.Tests/packages.lock.json
 
   build:
     # Vestigo is Windows-only (SCM, registry, Win32 path rules), so tests must run on Windows.
@@ -130,6 +136,71 @@ jobs:
         with:
           name: vestigo-publish-x64
           path: publish-x64/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-connect:
+    needs: [build, security, osv]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+            binary: vestigo-connect.exe
+          - os: ubuntu-latest
+            rid: linux-x64
+            binary: vestigo-connect
+          - os: macos-latest
+            rid: osx-arm64
+            binary: vestigo-connect
+    runs-on: ${{ matrix.os }}
+    env:
+      SIGN_RELAY_SERVER: ${{ vars.SIGN_RELAY_SERVER }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install Linux AOT prerequisites
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+
+      - name: Publish vestigo-connect
+        run: dotnet publish client/Vestigo.Connect/Vestigo.Connect.csproj -c Release -r ${{ matrix.rid }} --self-contained -p:PublishAot=true -p:StripSymbols=true -p:DebugType=none -o publish-connect/${{ matrix.rid }}
+
+      - name: Sign win-x64
+        if: success() && matrix.rid == 'win-x64' && startsWith(github.ref, 'refs/tags/v')
+        uses: nefarius/SignRelay@31a8d34f0d7da6e44e9c4a794b0f51e0f5f2e8fd
+        with:
+          server: ${{ env.SIGN_RELAY_SERVER }}
+          token: ${{ secrets.SIGN_RELAY_CI_TOKEN }}
+          in-place: true
+          files: publish-connect/${{ matrix.rid }}/${{ matrix.binary }}
+
+      - name: Archive Windows
+        if: matrix.rid == 'win-x64'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -LiteralPath "publish-connect/${{ matrix.rid }}/${{ matrix.binary }}" -DestinationPath "dist/vestigo-connect-${{ matrix.rid }}.zip"
+
+      - name: Archive Unix
+        if: matrix.rid != 'win-x64'
+        run: |
+          mkdir -p dist
+          tar -C publish-connect/${{ matrix.rid }} -czf dist/vestigo-connect-${{ matrix.rid }}.tar.gz ${{ matrix.binary }}
+
+      - name: Upload vestigo-connect
+        uses: actions/upload-artifact@v7
+        with:
+          name: vestigo-connect-${{ matrix.rid }}
+          path: dist/vestigo-connect-${{ matrix.rid }}.*
           if-no-files-found: error
           retention-days: 3
 
@@ -388,7 +459,7 @@ jobs:
           artifact-name: ${{ github.event.repository.name }}-msi
 
   release:
-    needs: build-installer
+    needs: [build-installer, publish-connect]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -401,6 +472,13 @@ jobs:
           name: ${{ github.event.repository.name }}-msi
           path: dist
 
+      - name: Download vestigo-connect
+        uses: actions/download-artifact@v8
+        with:
+          pattern: vestigo-connect-*
+          path: dist
+          merge-multiple: true
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -408,5 +486,8 @@ jobs:
             dist/Vestigo-v*.msi
             dist/updates.json
             dist/updates.json.minisig
+            dist/vestigo-connect-win-x64.zip
+            dist/vestigo-connect-linux-x64.tar.gz
+            dist/vestigo-connect-osx-arm64.tar.gz
           fail_on_unmatched_files: true
           generate_release_notes: true

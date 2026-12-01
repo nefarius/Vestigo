@@ -40,6 +40,7 @@ class Build : FalloutBuild
     static AbsolutePath StagedCredentialProviderDll => CredentialProviderStageDir / "Vestigo.CredentialProvider.dll";
     static AbsolutePath PublishInputHelperDir => PublishRoot / "input-helper";
     static AbsolutePath StagedInputHelperExe => PublishInputHelperDir / "Vestigo.InputHelper.exe";
+    static AbsolutePath PublishConnectDir => RootDirectory / "publish-connect";
     static AbsolutePath InstallerProjectFile => RootDirectory / "installer" / "Vestigo.Installer.csproj";
     static AbsolutePath StagedUpdaterExe => UpdaterStageDir / UpdateFeed.UpdaterExecutable;
 
@@ -51,6 +52,9 @@ class Build : FalloutBuild
 
     [Parameter("GitHub Release URL linked from the updater summary. Tag builds pass https://github.com/nefarius/Vestigo/releases/tag/<tag>.")]
     readonly string ReleaseUrl;
+
+    [Parameter("Runtime identifier for PublishConnect (win-x64, linux-x64, osx-arm64). Defaults to the current OS.")]
+    readonly string ConnectRuntime;
 
     [Solution] readonly Solution Solution;
 
@@ -129,6 +133,11 @@ class Build : FalloutBuild
     public Target PublishInputHelper => _ => _
         .Description("Publish the win-x64 Native AOT send_input helper and stage it for the MSI")
         .Executes(PublishInputHelperExecutable);
+
+    [UsedImplicitly]
+    public Target PublishConnect => _ => _
+        .Description("Publish Native AOT vestigo-connect. Not part of the server or MSI payload.")
+        .Executes(PublishConnectExecutable);
 
     [UsedImplicitly]
     public Target BuildCredentialProvider => _ => _
@@ -514,6 +523,42 @@ class Build : FalloutBuild
         }
 
         return msbuild;
+    }
+
+    void PublishConnectExecutable()
+    {
+        string rid = string.IsNullOrWhiteSpace(ConnectRuntime) ? DefaultConnectRuntime() : ConnectRuntime;
+        AbsolutePath output = PublishConnectDir / rid;
+        Project project = Solution.GetAllProjects("Vestigo.Connect").Single();
+        DotNetTasks.DotNetPublish(settings => settings
+            .SetProject(project)
+            .SetConfiguration(Configuration.Release)
+            .SetRuntime(rid)
+            .SetOutput(output)
+            .AddProperty("PublishAot", "true")
+            .AddProperty("StripSymbols", "true")
+            .AddProperty("DebugType", "none")
+            .AddProperty("SelfContained", "true"));
+        string fileName = rid.StartsWith("win", StringComparison.OrdinalIgnoreCase) ? "vestigo-connect.exe" : "vestigo-connect";
+        if (!File.Exists(output / fileName))
+        {
+            throw new InvalidOperationException($"Native AOT publish did not produce {output / fileName}.");
+        }
+    }
+
+    static string DefaultConnectRuntime()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return "win-x64";
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            return "osx-arm64";
+        }
+
+        return "linux-x64";
     }
 
     void PublishInputHelperExecutable()

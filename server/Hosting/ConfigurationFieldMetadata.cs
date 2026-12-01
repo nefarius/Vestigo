@@ -60,6 +60,14 @@ internal static class ConfigurationFieldMetadata
     public static string? BundledExecutableHint(string path) => path switch
     {
         "ListenAddress" => "IP address to bind: :: listens on IPv4 and IPv6 (falls back to 0.0.0.0 when IPv6 is disabled), 0.0.0.0 is IPv4 only, 127.0.0.1 or ::1 is loopback only.",
+        "Tls:Mode" => "Off keeps plain HTTP. AutoSelfSigned generates a persisted certificate under the settings tls folder. Certificate loads a PFX, PEM, or Windows store certificate. Changing TLS requires a restart.",
+        "Tls:CertificatePath" => "Absolute path of a .pfx/.p12 or PEM certificate. Used only when Mode is Certificate. Leave empty for AutoSelfSigned.",
+        "Tls:PrivateKeyPath" => "Absolute path of a PEM private key when CertificatePath is a PEM certificate without an embedded key.",
+        "Tls:CertificatePassword" => "PFX password. Mutually exclusive with CertificatePasswordFile. Never logged. Changing TLS requires a restart.",
+        "Tls:CertificatePasswordFile" => "Absolute path of a file whose contents are the PFX password. Mutually exclusive with CertificatePassword.",
+        "Tls:StoreLocation" => "Windows store location used with StoreThumbprint. LocalMachine is the default. CurrentUser is the account running Vestigo (the service account when installed as a service).",
+        "Tls:StoreThumbprint" => "Windows certificate-store SHA-1 thumbprint (My store). Mutually exclusive with CertificatePath. Windows only.",
+        "Tls:AdditionalSubjectAlternativeNames" => "Extra DNS names or IP addresses included on an AutoSelfSigned certificate. One entry per line. Wildcards are rejected.",
         "Devices:NefconPath" => @"Leave empty to use tools\nefconc.exe next to Vestigo.exe.",
         "DebugOutput:ExecutablePath" => @"Leave empty to use tools\DebugViewConsole.exe next to Vestigo.exe.",
         "Logs:RipgrepPath" => @"Leave empty to use tools\rg.exe next to Vestigo.exe.",

@@ -71,7 +71,7 @@
     <p>Explicit configuration gates many sensitive features. The Services and Environment modules, including their mutating tools, are enabled by default and need no separate opt-in.</p>
 
     <h2>Configure this machine</h2>
-    <p>On the service machine, open <a href="/config">local configuration</a> using <code>http://localhost:5098/config</code> (adjust the port). Edit settings, save, and restart the service to apply them. This page is available only over a direct loopback connection. Do not proxy it.</p>
+    <p>On the service machine, open <a href="/config">local configuration</a> using <code>http://localhost:5098/config</code> (or <code>https://localhost:5098/config</code> when HTTPS is enabled; adjust the port). Edit settings, save, and restart the service to apply them. This page is available only over a direct loopback connection. Do not proxy it.</p>
     <p>Use the tools through an AI agent or MCP client such as Cursor, Claude, or Visual Studio Code over Streamable HTTP.</p>
 
     <h2>Connect an agent</h2>
@@ -88,7 +88,7 @@
     }
   }
 }</code></pre>
-    <p>Bearer tokens sent over plain HTTP are visible on the network. If you connect remotely, use a trusted network or a TLS-terminating proxy.</p>
+    <p>Bearer tokens sent over plain HTTP are visible on the network. Enable <code>Vestigo:Tls</code> and connect with <code>vestigo-connect</code> using the SPKI pin from local configuration, or use a trusted network or a TLS-terminating proxy.</p>
 
     <h2>Authentication</h2>
     <p>When <code>ApiTokens</code> is configured, send <code>Authorization: Bearer &lt;token&gt;</code>. After an MSI install the token is in <code>%ProgramData%\Nefarius Software Solutions\Vestigo\appsettings.json</code>. <code>/health</code> is available for probes and stays anonymous. File-transfer URLs returned by tools carry a one-time <code>?ticket=</code> so clients do not need the token for <code>/files</code>.</p>

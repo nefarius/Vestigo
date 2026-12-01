@@ -26,7 +26,8 @@ namespace Vestigo.Installer.Actions
     ///     VESTIGO_TOKEN_SUGGESTED (auto-generated token the user may not have edited),
     ///     VESTIGO_SETTINGS_PROTECTED (settings file exists but is unreadable before elevation),
     ///     VESTIGO_AUTH_UI_MODE (keep / replace / none when settings are protected),
-    ///     VESTIGO_VALIDATE_TOKEN (1 when Next must reject an empty replace-token field).
+    ///     VESTIGO_VALIDATE_TOKEN (1 when Next must reject an empty replace-token field),
+    ///     VESTIGO_TLS_MODE / VESTIGO_TLS_UI_MODE / VESTIGO_TLS_CERT_PATH / VESTIGO_TLS_CERT_PASSWORD (hidden).
     /// </summary>
     public static class CustomActions
     {
@@ -258,18 +259,19 @@ namespace Vestigo.Installer.Actions
                     data["RootsAccess"],
                     RootSettings.ReadExisting(current),
                     accessIsExplicit: data["RootsAccessExplicit"] == "1");
+                ResolvedTlsSettings tls = SettingsHandoff.ResolveTlsWrite(ReadActionData(data), TlsSettings.ReadExisting(current));
 
                 string merged;
                 try
                 {
-                    merged = ListenSettings.Merge(current, resolved, modules, roots);
+                    merged = ListenSettings.Merge(current, resolved, modules, roots, tls);
                 }
                 catch (FormatException ex)
                 {
                     string backup = path + ".bak-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
                     session.Log("Existing settings file is not valid JSON (" + ex.Message + "). Keeping it as " + backup + ".");
                     WriteSecureFile(backup, File.ReadAllBytes(path));
-                    merged = ListenSettings.Merge(null, resolved, modules, roots);
+                    merged = ListenSettings.Merge(null, resolved, modules, roots, tls);
                 }
 
                 string temp = path + ".tmp";
@@ -282,7 +284,7 @@ namespace Vestigo.Installer.Actions
                 File.Move(temp, path);
                 SecureFile(path);
                 session.Log("Wrote Vestigo settings to " + path + " (listen=" + resolved.ListenMode + ", auth=" + resolved.AuthMode +
-                            ", port=" + resolved.Port + ", roots=" + roots.Mode + ", access=" + roots.Access + ").");
+                            ", port=" + resolved.Port + ", tls=" + (tls.Keep ? "keep" : tls.Mode) + ", roots=" + roots.Mode + ", access=" + roots.Access + ").");
                 try
                 {
                     using (WindowsFirewallRuleStore store = new WindowsFirewallRuleStore())
@@ -695,7 +697,7 @@ namespace Vestigo.Installer.Actions
 
         /// <summary>
         ///     Creates (or re-secures on upgrade) the ProgramData state tree (settings, logs, spool, symcache, traces,
-        ///     and spool\helper) with a protected SYSTEM + Administrators DACL and fails the install when a component is
+        ///     tls, and spool\helper) with a protected SYSTEM + Administrators DACL and fails the install when a component is
         ///     a reparse point. A stale spool\helper with an untrusted owner or ACL is replaced only when it holds nothing
         ///     but Vestigo's per-run scratch files; otherwise the install fails naming the path and reason.
         ///     The company folder's ACL is always reset; an untrusted owner is logged and replaced. Other Nefarius
@@ -713,7 +715,8 @@ namespace Vestigo.Installer.Actions
                 Path.Combine(product, "logs"),
                 Path.Combine(product, "spool"),
                 Path.Combine(product, "symcache"),
-                Path.Combine(product, "traces")
+                Path.Combine(product, "traces"),
+                Path.Combine(product, "tls")
             };
 
             foreach (string existing in new[] { company }.Concat(managed))

@@ -252,6 +252,12 @@ public class UpdateFeedTests
         Assert.Contains("Vestigo.Installer.Actions/Vestigo.Installer.Actions.csproj", workflow, StringComparison.Ordinal);
         Assert.Contains("input-helper/Vestigo.InputHelper.csproj", workflow, StringComparison.Ordinal);
         Assert.Contains("input-helper/packages.lock.json", workflow, StringComparison.Ordinal);
+        Assert.Contains("client/Vestigo.Connect/Vestigo.Connect.csproj", workflow, StringComparison.Ordinal);
+        Assert.Contains("client/Vestigo.Connect/packages.lock.json", workflow, StringComparison.Ordinal);
+        Assert.Contains("tests/Vestigo.Connect.Tests/packages.lock.json", workflow, StringComparison.Ordinal);
+        Assert.Contains("publish-connect:", workflow, StringComparison.Ordinal);
+        Assert.Contains("needs: [build-installer, publish-connect]", workflow, StringComparison.Ordinal);
+        Assert.Contains("vestigo-connect-win-x64.zip", workflow, StringComparison.Ordinal);
         Assert.Contains("publish-x64/input-helper/Vestigo.InputHelper.exe", workflow, StringComparison.Ordinal);
         Assert.Contains("PublishInputHelper", workflow, StringComparison.Ordinal);
         Assert.Contains("installer/Vestigo.Installer.Actions/packages.lock.json", workflow, StringComparison.Ordinal);

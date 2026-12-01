@@ -403,7 +403,8 @@ namespace Vestigo.Installer.Actions.Logic
             string? existingJson,
             ResolvedSettings settings,
             IDictionary<string, bool>? modules = null,
-            ResolvedRootSettings? roots = null)
+            ResolvedRootSettings? roots = null,
+            ResolvedTlsSettings? tls = null)
         {
             JsonObject root;
             if (string.IsNullOrWhiteSpace(existingJson))
@@ -454,6 +455,11 @@ namespace Vestigo.Installer.Actions.Logic
             if (roots != null)
             {
                 RootSettings.Apply(vestigo, roots);
+            }
+
+            if (tls != null)
+            {
+                TlsSettings.Apply(vestigo, tls);
             }
 
             return SettingsJson.Write(root);

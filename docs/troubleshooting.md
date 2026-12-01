@@ -1,5 +1,12 @@
 # Troubleshooting
 
+## HTTPS and vestigo-connect
+
+- Service fails to start after enabling `Vestigo:Tls:Certificate`: the path, PEM key, or store thumbprint must resolve to a certificate with a private key. Passwords are never written to the log; the startup error names the exception type only.
+- MCP clients warn about a self-signed certificate: do not install the Vestigo CA into the system store. Copy the SPKI SHA-256 pin from `/config` into `vestigo-connect --pin` (or `VESTIGO_TLS_PIN`). A pin mismatch fails closed and names the observed pin.
+- File, share, or consent links still use `https://` on a host the browser does not trust: run `vestigo-connect --local-proxy`. Only `/files`, `/desktop/shares`, `/system/logon/consent`, and non-script MudBlazor static assets are forwarded. `/config` returns 403.
+- `/config` over HTTPS still requires a direct loopback Host. The pin card is not shown on the anonymous `/` page.
+
 ## Local configuration page
 
 - HTTP 403 at `/config`: open a direct loopback URL on the service machine with the correct port, without a proxy. Remote peers, forwarded headers, cross-origin requests and non-local Host names are rejected. A listener bound only to a LAN IP does not accept loopback; update the JSON binding first.

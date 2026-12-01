@@ -53,6 +53,9 @@ public static class VestigoPaths
     /// <summary>Default folder for ETL, PDB, TMF, and conversion-output paths when no trace roots are configured.</summary>
     public static string TraceDirectory => Path.Combine(SettingsDirectory, "traces");
 
+    /// <summary>Persisted auto-generated TLS certificate and fingerprint files.</summary>
+    public static string TlsDirectory => Path.Combine(SettingsDirectory, "tls");
+
     private static string SettingsRoot =>
         OperatingSystem.IsWindows()
             ? Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
