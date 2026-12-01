@@ -31,6 +31,7 @@ Primary reference from the public repository. These are the source Markdown file
 - [Security](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/security.md): Tokens, roots, gates, `/config` trust boundary, and plugin trust
 - [Limitations](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/limitations.md): Bounds, refusals, elevation, and session context
 - [Windows service](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/windows-service.md): MSI, listen modes, firewall, and silent install
+- [Automated and multi-machine deployment](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/deployment.md): Fleet rollouts via WinRM, Intune, SCCM, Ansible, GPO, and golden images
 - [Architecture](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/architecture.md): Host, modules, and MCP pipeline
 - [External plugins](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/plugins.md): Manifests, trust, API 1.1 providers, and deployment
 - [Windows servicing diagnostics](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/windows-servicing.md): Opt-in read-only Windows Update and CBS/DISM tools

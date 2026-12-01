@@ -25,7 +25,7 @@ A remote agent uses Vestigo to convert WPP traces, capture ETW, move files, and 
 3. After a default MSI install, copy the generated `ApiTokens` entry from `%ProgramData%\Nefarius Software Solutions\Vestigo\appsettings.json`. The same settings can be edited at `http://localhost:5098/config`, or at `https://localhost:5098/config` when HTTPS was selected during installation (copy the SPKI pin from that page). `dotnet run` stays anonymous until you add tokens.
 4. Point an MCP client at `http://127.0.0.1:5098/mcp`. When `ApiTokens` is non-empty, send `Authorization: Bearer <token>`. Opening `http://127.0.0.1:5098/` shows the same connection instructions. For HTTPS (`Vestigo:Tls`), copy the SPKI pin from `/config` into `vestigo-connect --pin` instead of installing a CA.
 
-The default MSI listen mode is any address with a token (`[::]:5098`, dual-stack IPv4 and IPv6). Loopback still works on the same machine. `/health` is always anonymous. Binding beyond loopback without tokens logs a startup warning. File-transfer tools return short-lived `/files` URLs, and `take_screenshot` with `share: true` returns its own preview URL. Endpoint and ticket details are in [server/README.md](server/README.md). Listen modes, the firewall rule, and silent install are in [Windows service](docs/windows-service.md).
+The default MSI listen mode is any address with a token (`[::]:5098`, dual-stack IPv4 and IPv6). Loopback still works on the same machine. `/health` is always anonymous. Binding beyond loopback without tokens logs a startup warning. File-transfer tools return short-lived `/files` URLs, and `take_screenshot` with `share: true` returns its own preview URL. Endpoint and ticket details are in [server/README.md](server/README.md). Listen modes, the firewall rule, and silent install are in [Windows service](docs/windows-service.md), and fleet rollout guides (WinRM, Intune, SCCM, Ansible, GPO, and golden images) are in [Automated and multi-machine deployment](docs/deployment.md).
 
 ## Features
 
@@ -108,6 +108,7 @@ Gates, root flags, and plugin trust are in [security](docs/security.md) and [con
 - [Configuration defaults](docs/generated/configuration.md)
 - [Security](docs/security.md)
 - [Windows service](docs/windows-service.md)
+- [Automated and multi-machine deployment](docs/deployment.md)
 - [Symbols](docs/symbols.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Release](docs/release.md)
