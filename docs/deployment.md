@@ -308,13 +308,52 @@ foreach ($err in $connectErrors) {
 }
 
 try {
-    $remoteStage = 'C:\Windows\Temp\VestigoDeploy'
+    # Use a fresh per-run GUID directory so overlapping deployments cannot collide and local users cannot predict the path.
+    $remoteStage = "C:\Windows\Temp\VestigoDeploy-$([guid]::NewGuid().ToString('N'))"
     $stagedSessions = @()
     foreach ($s in $sessions) {
         try {
             Invoke-Command -Session $s -ScriptBlock {
                 param($dir)
-                New-Item -ItemType Directory -Path $dir -Force | Out-Null
+                $ErrorActionPreference = 'Stop'
+                if (Test-Path -LiteralPath $dir) {
+                    throw "Refusing to reuse existing staging directory: $dir"
+                }
+                # Create without -Force and lock the ACL strictly to SYSTEM and Administrators before copying the MSI.
+                $dirInfo = New-Item -ItemType Directory -Path $dir
+                if (($dirInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "Refusing to use reparse-point staging directory: $dir"
+                }
+                $systemSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+                $adminsSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+                $acl = Get-Acl -LiteralPath $dir
+                $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+                if ($ownerSid -ne $systemSid -and $ownerSid -ne $adminsSid) {
+                    throw "Unexpected staging directory owner ($ownerSid): $dir"
+                }
+                $acl.SetAccessRuleProtection($true, $false)
+                foreach ($rule in @($acl.Access)) {
+                    $null = $acl.RemoveAccessRule($rule)
+                }
+                $flags = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+                $prop = [System.Security.AccessControl.PropagationFlags]::None
+                $allow = [System.Security.AccessControl.AccessControlType]::Allow
+                $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, 'FullControl', $flags, $prop, $allow)))
+                $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminsSid, 'FullControl', $flags, $prop, $allow)))
+                Set-Acl -LiteralPath $dir -AclObject $acl
+
+                # Re-verify owner and ACL so no non-administrative principal retains access.
+                $verifiedAcl = Get-Acl -LiteralPath $dir
+                $verifiedOwner = $verifiedAcl.GetOwner([System.Security.Principal.SecurityIdentifier])
+                if ($verifiedOwner -ne $systemSid -and $verifiedOwner -ne $adminsSid) {
+                    throw "Staging directory owner changed unexpectedly ($verifiedOwner): $dir"
+                }
+                foreach ($rule in $verifiedAcl.Access) {
+                    $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier])
+                    if ($sid -ne $systemSid -and $sid -ne $adminsSid) {
+                        throw "Staging directory grants unexpected access to $($rule.IdentityReference): $dir"
+                    }
+                }
             } -ArgumentList $remoteStage
             Copy-Item -LiteralPath $msiItem.FullName -Destination (Join-Path $remoteStage $msiItem.Name) -ToSession $s -Force
             $stagedSessions += $s
@@ -336,11 +375,13 @@ try {
     }
 
     $rawResults = @()
+    $invokeErrors = @()
     if ($stagedSessions.Count -gt 0) {
-        $rawResults = @(Invoke-Command -Session $stagedSessions -ThrottleLimit $ThrottleLimit -ErrorAction Continue -ScriptBlock {
-            param($msiFile, $features, $port, $collectToken)
+        $rawResults = @(Invoke-Command -Session $stagedSessions -ThrottleLimit $ThrottleLimit -ErrorAction Continue -ErrorVariable invokeErrors -ScriptBlock {
+            param($stageDir, $msiName, $features, $port, $collectToken)
             $ErrorActionPreference = 'Stop'
-            $logFile = 'C:\Windows\Temp\VestigoDeploy\install.log'
+            $msiFile = Join-Path $stageDir $msiName
+            $logFile = Join-Path $stageDir 'install.log'
             $exitCode = $null
             try {
                 $args = @(
@@ -435,7 +476,51 @@ try {
             finally {
                 Remove-Item -LiteralPath $msiFile -Force -ErrorAction SilentlyContinue
             }
-        } -ArgumentList (Join-Path $remoteStage $msiItem.Name), $Features, $Port, $collectToken)
+        } -ArgumentList $remoteStage, $msiItem.Name, $Features, $Port, $collectToken)
+
+        # Reconcile staged sessions against returned results so dropped/failed WinRM dispatches appear in status output.
+        $returnedHosts = @{}
+        foreach ($row in $rawResults) {
+            if ($row.PSComputerName) {
+                $row.Computer = $row.PSComputerName
+                $returnedHosts[$row.PSComputerName.ToLowerInvariant()] = $true
+            }
+        }
+        $dispatchErrorByHost = @{}
+        foreach ($err in $invokeErrors) {
+            $errHost = if ($err.OriginInfo -and $err.OriginInfo.PSComputerName) {
+                $err.OriginInfo.PSComputerName
+            } elseif ($err.TargetObject -is [System.Management.Automation.Runspaces.PSSession]) {
+                $err.TargetObject.ComputerName
+            } else {
+                [string]$err.TargetObject
+            }
+            if ($errHost -and -not $dispatchErrorByHost.ContainsKey($errHost.ToLowerInvariant())) {
+                $dispatchErrorByHost[$errHost.ToLowerInvariant()] = $err.Exception.Message
+            }
+        }
+        foreach ($s in $stagedSessions) {
+            $key = $s.ComputerName.ToLowerInvariant()
+            if (-not $returnedHosts.ContainsKey($key)) {
+                $reason = if ($dispatchErrorByHost.ContainsKey($key)) {
+                    "WinRM dispatch failed: $($dispatchErrorByHost[$key])"
+                } else {
+                    'WinRM session disconnected before returning status; inspect host before retrying'
+                }
+                $allResults += [pscustomobject]@{
+                    Computer    = $s.ComputerName
+                    ExitCode    = $null
+                    Service     = $null
+                    Healthy     = $false
+                    SpkiPin     = $null
+                    HasToken    = $false
+                    Token       = $null
+                    VaultStored = $null
+                    LogFile     = Join-Path $remoteStage 'install.log'
+                    Error       = $reason
+                }
+            }
+        }
     }
 
     if ($null -ne $StoreSecret) {
@@ -471,10 +556,10 @@ finally {
 }
 ```
 
-Example atomic vault handoff using `Microsoft.PowerShell.SecretManagement` (stores the host's token and SPKI pin together as one secret entry so a partial write cannot leave a stale pin):
+Example atomic vault handoff using `Microsoft.PowerShell.SecretManagement` (pass FQDNs in `-ComputerName` so vault keys are fleet-unique, and store the host's token and SPKI pin together as one secret entry so a partial write cannot leave a stale pin):
 
 ```powershell
-.\Deploy-Vestigo.ps1 -ComputerName lab01,lab02 -MsiPath .\Vestigo-v1.2.3.4.msi -StoreSecret {
+.\Deploy-Vestigo.ps1 -ComputerName lab01.corp.example,lab02.corp.example -MsiPath .\Vestigo-v1.2.3.4.msi -StoreSecret {
     param($computer, $spkiPin, $token)
     Set-Secret -Vault OpsVault -Name "vestigo/$computer" -Secret @{
         Token   = $token
