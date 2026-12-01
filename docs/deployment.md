@@ -195,7 +195,7 @@ Installs the default module set without Vicius, enables HTTPS with an auto-gener
 
 ```powershell
 msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-install.log `
-  ADDLOCAL=Server,Trace,Files,Environment,System,Power,Logs,EventLog,Services,ScheduledTasks,Jobs,Software `
+  ADDLOCAL=Server,Trace,Files,Environment,System,Power,Logs,EventLog,Services,ScheduledTasks,Jobs,Software,Updates `
   REMOVE=Updater `
   VESTIGO_LISTEN_MODE=any `
   VESTIGO_PORT=5098 `
@@ -205,7 +205,7 @@ msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-inst
   VESTIGO_ROOTS_ACCESS=rwx
 ```
 
-Pass `VESTIGO_TLS_SANS=lab01.corp.example,10.20.30.11` when clients connect by an alias or DNS name that is not the machine's local hostname.
+Pass `VESTIGO_TLS_SANS=lab01.corp.example,10.20.30.11` when clients connect by an alias or DNS name that is not the machine's local hostname. Omit `Updates` from `ADDLOCAL` on air-gapped hosts that must not query `buildbot.nefarius.at`.
 
 ### Profile B: Enterprise PKI / AD CS certificate store (HTTPS via `LocalMachine\My`, custom roots)
 
@@ -242,11 +242,11 @@ msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-inst
 
 ### Profile D: Read-only diagnostics and log collection fleet
 
-Exposes only read-only inventory, event logs, file reads, servicing diagnostics, and non-mutating diagnostics/performance tools (no `Services`, `Environment`, `Processes`, `Devices`, or write access):
+Exposes read-only inventory, event logs, file reads, servicing diagnostics, and diagnostics/performance telemetry with no writable roots and no `Services`, `Environment`, `Processes`, `Devices`, or `Trace`:
 
 ```powershell
 msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-install.log `
-  ADDLOCAL=Server,Trace,Files,System,Power,Logs,EventLog,ScheduledTasks,Jobs,Software,Diagnostics,Performance,WindowsServicing `
+  ADDLOCAL=Server,Files,System,Power,Logs,EventLog,ScheduledTasks,Jobs,Software,Diagnostics,Performance,WindowsServicing `
   REMOVE=Updater `
   VESTIGO_LISTEN_MODE=any `
   VESTIGO_PORT=5098 `
@@ -256,20 +256,28 @@ msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-inst
   VESTIGO_ROOTS_ACCESS=r
 ```
 
+Two important caveats for strict zero-mutation environments:
+
+- **`Trace` is omitted intentionally:** when `Trace` is enabled with an empty `AllowedInputRoots` list (the fresh-install default), Vestigo automatically registers the built-in `traces` named root with `Read, Write` access even when `VESTIGO_ROOTS_ACCESS=r`. If you need `Trace` in a read-only profile, configure a non-empty `AllowedInputRoots` list (or an explicit read-only `traces` root) in `appsettings.json` to suppress the writable built-in root.
+- **`Diagnostics` includes `reset_driver_verifier`:** even with `Diagnostics:AllowDriverVerifier=false`, `reset_driver_verifier` remains available and clears saved Driver Verifier settings (taking effect after the next reboot). Omit `Diagnostics` from `ADDLOCAL` if authenticated clients must have zero mutating tools.
+
 ## Remote and multi-machine deployment methods
 
 ### PowerShell Remoting (WinRM) fan-out
 
-This script pushes the verified MSI over WinRM sessions (avoiding UNC double-hop failures), runs a silent install with `AutoSelfSigned` HTTPS and a generated per-host token, verifies `/health`, and returns each host's status, SPKI pin (from `tls\fingerprint.txt`), and generated token to the operator's controller session so you can save them into a vault.
+This script pushes the verified MSI over WinRM sessions (avoiding UNC double-hop failures), runs a silent install with `AutoSelfSigned` HTTPS and a generated per-host token, probes `/health` directly, and outputs only non-secret status (`Computer`, `ExitCode`, `Service`, `Healthy`, `SpkiPin`, `HasToken`, `LogFile`). To hand off generated bearer tokens directly into a vault without emitting them to console output or logs, pass `-StoreSecret` (for example backed by `Microsoft.PowerShell.SecretManagement`).
 
 ```powershell
 #Requires -Version 5.1
 param(
     [Parameter(Mandatory)] [string[]]$ComputerName,
     [Parameter(Mandatory)] [string]$MsiPath,
-    [string]$Features = 'Server,Trace,Files,Environment,System,Power,Logs,EventLog,Services,ScheduledTasks,Jobs,Software',
+    [string]$Features = 'Server,Trace,Files,Environment,System,Power,Logs,EventLog,Services,ScheduledTasks,Jobs,Software,Updates',
     [int]$Port = 5098,
-    [int]$ThrottleLimit = 10
+    [int]$ThrottleLimit = 10,
+    # Optional callback invoked with ($computer, $spkiPin, $token) to write secrets straight to a vault.
+    # When omitted, tokens are never retrieved from the remote hosts.
+    [scriptblock]$StoreSecret
 )
 
 $ErrorActionPreference = 'Stop'
@@ -279,6 +287,7 @@ if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName',
     throw "Refusing to deploy unverified MSI: $($msiItem.FullName)"
 }
 
+$collectToken = ($null -ne $StoreSecret)
 $sessions = New-PSSession -ComputerName $ComputerName -ThrottleLimit $ThrottleLimit
 try {
     $remoteStage = 'C:\Windows\Temp\VestigoDeploy'
@@ -290,88 +299,110 @@ try {
         Copy-Item -LiteralPath $msiItem.FullName -Destination (Join-Path $remoteStage $msiItem.Name) -ToSession $s -Force
     }
 
-    $results = Invoke-Command -Session $sessions -ThrottleLimit $ThrottleLimit -ScriptBlock {
-        param($msiFile, $features, $port)
+    $rawResults = Invoke-Command -Session $sessions -ThrottleLimit $ThrottleLimit -ScriptBlock {
+        param($msiFile, $features, $port, $collectToken)
         $ErrorActionPreference = 'Stop'
         $logFile = 'C:\Windows\Temp\VestigoDeploy\install.log'
-        $args = @(
-            '/i', "`"$msiFile`"",
-            '/qn', '/norestart',
-            '/l*v', "`"$logFile`"",
-            "ADDLOCAL=$features",
-            'REMOVE=Updater',
-            'VESTIGO_LISTEN_MODE=any',
-            "VESTIGO_PORT=$port",
-            'VESTIGO_AUTH_MODE=token',
-            'VESTIGO_TLS_MODE=auto',
-            'VESTIGO_ROOTS_MODE=fixed',
-            'VESTIGO_ROOTS_ACCESS=rwx'
-        )
-        $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $args -Wait -PassThru
-        if ($proc.ExitCode -notin @(0, 3010)) {
-            return [pscustomobject]@{
-                Computer  = $env:COMPUTERNAME
-                ExitCode  = $proc.ExitCode
-                Service   = (Get-Service -Name Vestigo -ErrorAction SilentlyContinue).Status
-                Healthy   = $false
-                SpkiPin   = $null
-                Token     = $null
-                LogFile   = $logFile
-            }
-        }
-
-        $svc = Get-Service -Name Vestigo
-        $programData = Join-Path $env:ProgramData 'Nefarius Software Solutions\Vestigo'
-        $settings = Get-Content -LiteralPath (Join-Path $programData 'appsettings.json') -Raw | ConvertFrom-Json
-        $token = $settings.Vestigo.ApiTokens | Select-Object -First 1
-
-        $pinFile = Join-Path $programData 'tls\fingerprint.txt'
-        $spkiPin = $null
-        for ($i = 0; $i -lt 15 -and -not (Test-Path -LiteralPath $pinFile); $i++) {
-            Start-Sleep -Milliseconds 500
-        }
-        if (Test-Path -LiteralPath $pinFile) {
-            $line = Get-Content -LiteralPath $pinFile | Where-Object { $_ -like 'spki-sha256=*' } | Select-Object -First 1
-            if ($line) { $spkiPin = $line.Substring('spki-sha256='.Length).Trim() }
-        }
-
-        # Verify local HTTPS /health endpoint (self-signed cert skipped only for local health probe)
-        $healthy = $false
         try {
-            if ($PSVersionTable.PSVersion.Major -ge 7) {
-                $resp = Invoke-WebRequest -Uri "https://127.0.0.1:$port/health" -SkipCertificateCheck -UseBasicParsing -TimeoutSec 10
-                $healthy = ($resp.StatusCode -eq 200)
-            } else {
-                $healthy = ($svc.Status -eq 'Running')
+            $args = @(
+                '/i', "`"$msiFile`"",
+                '/qn', '/norestart',
+                '/l*v', "`"$logFile`"",
+                "ADDLOCAL=$features",
+                'REMOVE=Updater',
+                'VESTIGO_LISTEN_MODE=any',
+                "VESTIGO_PORT=$port",
+                'VESTIGO_AUTH_MODE=token',
+                'VESTIGO_TLS_MODE=auto',
+                'VESTIGO_ROOTS_MODE=fixed',
+                'VESTIGO_ROOTS_ACCESS=rwx'
+            )
+            $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $args -Wait -PassThru
+            if ($proc.ExitCode -notin @(0, 3010)) {
+                return [pscustomobject]@{
+                    Computer = $env:COMPUTERNAME
+                    ExitCode = $proc.ExitCode
+                    Service  = (Get-Service -Name Vestigo -ErrorAction SilentlyContinue).Status
+                    Healthy  = $false
+                    SpkiPin  = $null
+                    HasToken = $false
+                    Token    = $null
+                    LogFile  = $logFile
+                }
             }
-        } catch {
-            $healthy = $false
+
+            $svc = Get-Service -Name Vestigo
+            $programData = Join-Path $env:ProgramData 'Nefarius Software Solutions\Vestigo'
+            $settings = Get-Content -LiteralPath (Join-Path $programData 'appsettings.json') -Raw | ConvertFrom-Json
+            $firstToken = $settings.Vestigo.ApiTokens | Select-Object -First 1
+            $hasToken = -not [string]::IsNullOrEmpty($firstToken)
+
+            $pinFile = Join-Path $programData 'tls\fingerprint.txt'
+            $spkiPin = $null
+            for ($i = 0; $i -lt 15 -and -not (Test-Path -LiteralPath $pinFile); $i++) {
+                Start-Sleep -Milliseconds 500
+            }
+            if (Test-Path -LiteralPath $pinFile) {
+                $line = Get-Content -LiteralPath $pinFile | Where-Object { $_ -like 'spki-sha256=*' } | Select-Object -First 1
+                if ($line) { $spkiPin = $line.Substring('spki-sha256='.Length).Trim() }
+            }
+
+            # Probe local HTTPS /health on both PowerShell 7+ and Windows PowerShell 5.1;
+            # leave $healthy as $null (unknown) if no HTTPS client is available rather than assuming service state == health.
+            $healthy = $null
+            try {
+                if ($PSVersionTable.PSVersion.Major -ge 7) {
+                    $resp = Invoke-WebRequest -Uri "https://127.0.0.1:$port/health" -SkipCertificateCheck -UseBasicParsing -TimeoutSec 10
+                    $healthy = ($resp.StatusCode -eq 200)
+                } elseif (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+                    $status = & curl.exe -k -s -o NUL -w '%{http_code}' --max-time 10 "https://127.0.0.1:$port/health"
+                    $healthy = ($LASTEXITCODE -eq 0 -and $status -eq '200')
+                }
+            } catch {
+                $healthy = $false
+            }
+
+            [pscustomobject]@{
+                Computer = $env:COMPUTERNAME
+                ExitCode = $proc.ExitCode
+                Service  = $svc.Status.ToString()
+                Healthy  = $healthy
+                SpkiPin  = $spkiPin
+                HasToken = $hasToken
+                Token    = if ($collectToken) { $firstToken } else { $null }
+                LogFile  = $logFile
+            }
         }
-
-        Remove-Item -LiteralPath $msiFile -Force -ErrorAction SilentlyContinue
-
-        [pscustomobject]@{
-            Computer = $env:COMPUTERNAME
-            ExitCode = $proc.ExitCode
-            Service  = $svc.Status.ToString()
-            Healthy  = $healthy
-            SpkiPin  = $spkiPin
-            Token    = $token
-            LogFile  = $logFile
+        finally {
+            Remove-Item -LiteralPath $msiFile -Force -ErrorAction SilentlyContinue
         }
-    } -ArgumentList (Join-Path $remoteStage $msiItem.Name), $Features, $Port
+    } -ArgumentList (Join-Path $remoteStage $msiItem.Name), $Features, $Port, $collectToken
 
-    # Display non-secret summary; write $results secrets directly to your vault instead of console logs.
-    $results | Select-Object Computer, ExitCode, Service, Healthy, SpkiPin, @{ Name = 'HasToken'; Expression = { -not [string]::IsNullOrEmpty($_.Token) } } | Format-Table -AutoSize
-    # Return $results to caller so automation can store Computer / SpkiPin / Token in a secret manager.
-    $results
+    if ($null -ne $StoreSecret) {
+        foreach ($row in $rawResults) {
+            if ($row.ExitCode -in @(0, 3010) -and -not [string]::IsNullOrEmpty($row.Token)) {
+                & $StoreSecret $row.Computer $row.SpkiPin $row.Token
+            }
+        }
+    }
+
+    # Emit only non-secret status records; tokens are never written to the output pipeline or console.
+    $rawResults | Select-Object Computer, ExitCode, Service, Healthy, SpkiPin, HasToken, LogFile
 }
 finally {
     if ($sessions) { Remove-PSSession -Session $sessions }
 }
 ```
 
-> Do not pipe `$results` (which includes `Token`) to a shared transcript, CI log, or plaintext CSV. Store each host's token directly in a secret manager or per-operator encrypted store.
+Example vault handoff using `Microsoft.PowerShell.SecretManagement`:
+
+```powershell
+.\Deploy-Vestigo.ps1 -ComputerName lab01,lab02 -MsiPath .\Vestigo-v1.2.3.4.msi -StoreSecret {
+    param($computer, $spkiPin, $token)
+    Set-Secret -Vault OpsVault -Name "vestigo/$computer/token" -Secret $token
+    Set-Secret -Vault OpsVault -Name "vestigo/$computer/spki-pin" -Secret $spkiPin
+}
+```
 
 ### Microsoft Intune and SCCM / MECM
 
@@ -483,14 +514,18 @@ To apply fleet-wide non-MSI settings (for example `SymbolServer`, custom `Roots`
 
 ### Restricting the Windows Firewall rule
 
-When `ListenAddress` is non-loopback, the MSI creates an inbound TCP allow rule named `Vestigo MCP Server` for the configured port across all profiles and all remote addresses.
+When `ListenAddress` is non-loopback, the MSI creates an inbound TCP allow rule named `Vestigo MCP Server` in the local firewall store for the configured port across all profiles and all remote addresses.
 
 If your security policy restricts inbound connections to a jump-host or agent subnet (for example `10.20.0.0/16`):
 
-- **Important:** On every subsequent MSI upgrade or repair, the installer inspects any local firewall rule named `Vestigo MCP Server`. If the rule's scope differs from its default all-interfaces/all-addresses rule (including a restricted `RemoteAddress`, `Profile`, or `InterfaceType`), the installer **replaces** it with the unrestricted rule.
-- **Recommended patterns for persistent firewall restriction:**
-  1. Deploy the scoped allow rule through **Active Directory GPO Windows Defender Firewall policy** or **Intune Endpoint Security Firewall policy** (managed policy rules are separate from the local rule store), and optionally remove or override the local `Vestigo MCP Server` rule in your deployment script.
-  2. Or re-apply `Set-NetFirewallRule -DisplayName 'Vestigo MCP Server' -RemoteAddress '10.20.0.0/16'` as a post-install / post-upgrade step in your configuration management tool (Ansible, DSC, Intune remediation, or WinRM script).
+- **Important — local rule merging and upgrade behavior:**
+  - Windows Defender Firewall **merges local firewall rules with GPO/Intune rules by default** (`AllowLocalFirewallRules = True`). Adding a separate scoped GPO or Intune allow rule alone does **not** restrict access while the installer's broader local `Vestigo MCP Server` allow rule remains active.
+  - On every subsequent MSI upgrade or repair, the installer inspects any local firewall rule named `Vestigo MCP Server`. If its scope differs from the default all-interfaces/all-addresses rule (including a restricted `RemoteAddress`, `Profile`, or `InterfaceType`), the installer **replaces** it with the unrestricted local rule.
+- **Effective patterns for persistent firewall restriction:**
+  1. **GPO / Intune managed policy with local rule suppression (recommended):** Deploy your scoped inbound allow rule via **Active Directory GPO Windows Defender Firewall policy** or **Intune Endpoint Security Firewall policy** **and** either:
+     - Disable local firewall rule merging for the applicable profiles (`Set-NetFirewallProfile -Profile Domain,Private,Public -AllowLocalFirewallRules False`, or the equivalent GPO/Intune **Apply local firewall rules: No** setting) so the installer's local rule has no effect — ensure all other required local firewall rules are represented in managed policy first; **or**
+     - Explicitly remove the local `Vestigo MCP Server` rule (`Remove-NetFirewallRule -DisplayName 'Vestigo MCP Server'`) immediately after every install, repair, and upgrade so only the scoped GPO/Intune allow rule remains.
+  2. **Scoped local rule via deployment automation:** Run `Set-NetFirewallRule -DisplayName 'Vestigo MCP Server' -RemoteAddress '10.20.0.0/16'` immediately inside the same install, repair, and upgrade workflow (not solely via a delayed remediation schedule, because an MSI repair or upgrade temporarily restores the unrestricted local rule until the post-step completes, and an interrupted post-step would leave the broader rule active). Verify the resulting rule scope after every rollout.
 
 ### Deploying external plugins at scale
 
