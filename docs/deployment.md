@@ -240,7 +240,7 @@ msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-inst
   VESTIGO_ROOTS_ACCESS=rwx
 ```
 
-### Profile D: Read-only diagnostics and log collection fleet
+### Profile D: Diagnostics and log collection fleet (read-only volumes)
 
 Exposes read-only inventory, event logs, file reads, servicing diagnostics, and diagnostics/performance telemetry with no writable roots and no `Services`, `Environment`, `Processes`, `Devices`, or `Trace`:
 
@@ -299,10 +299,11 @@ try {
         Copy-Item -LiteralPath $msiItem.FullName -Destination (Join-Path $remoteStage $msiItem.Name) -ToSession $s -Force
     }
 
-    $rawResults = Invoke-Command -Session $sessions -ThrottleLimit $ThrottleLimit -ScriptBlock {
+    $rawResults = Invoke-Command -Session $sessions -ThrottleLimit $ThrottleLimit -ErrorAction Continue -ScriptBlock {
         param($msiFile, $features, $port, $collectToken)
         $ErrorActionPreference = 'Stop'
         $logFile = 'C:\Windows\Temp\VestigoDeploy\install.log'
+        $exitCode = $null
         try {
             $args = @(
                 '/i', "`"$msiFile`"",
@@ -318,16 +319,19 @@ try {
                 'VESTIGO_ROOTS_ACCESS=rwx'
             )
             $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $args -Wait -PassThru
-            if ($proc.ExitCode -notin @(0, 3010)) {
+            $exitCode = $proc.ExitCode
+            if ($exitCode -notin @(0, 3010)) {
                 return [pscustomobject]@{
-                    Computer = $env:COMPUTERNAME
-                    ExitCode = $proc.ExitCode
-                    Service  = (Get-Service -Name Vestigo -ErrorAction SilentlyContinue).Status
-                    Healthy  = $false
-                    SpkiPin  = $null
-                    HasToken = $false
-                    Token    = $null
-                    LogFile  = $logFile
+                    Computer    = $env:COMPUTERNAME
+                    ExitCode    = $exitCode
+                    Service     = (Get-Service -Name Vestigo -ErrorAction SilentlyContinue).Status
+                    Healthy     = $false
+                    SpkiPin     = $null
+                    HasToken    = $false
+                    Token       = $null
+                    VaultStored = $null
+                    LogFile     = $logFile
+                    Error       = "msiexec exited with $exitCode"
                 }
             }
 
@@ -363,14 +367,31 @@ try {
             }
 
             [pscustomobject]@{
-                Computer = $env:COMPUTERNAME
-                ExitCode = $proc.ExitCode
-                Service  = $svc.Status.ToString()
-                Healthy  = $healthy
-                SpkiPin  = $spkiPin
-                HasToken = $hasToken
-                Token    = if ($collectToken) { $firstToken } else { $null }
-                LogFile  = $logFile
+                Computer    = $env:COMPUTERNAME
+                ExitCode    = $exitCode
+                Service     = $svc.Status.ToString()
+                Healthy     = $healthy
+                SpkiPin     = $spkiPin
+                HasToken    = $hasToken
+                Token       = if ($collectToken) { $firstToken } else { $null }
+                VaultStored = $null
+                LogFile     = $logFile
+                Error       = $null
+            }
+        }
+        catch {
+            # Return a per-host error record so one failed host does not drop peer results or vault handoffs.
+            [pscustomobject]@{
+                Computer    = $env:COMPUTERNAME
+                ExitCode    = $exitCode
+                Service     = (Get-Service -Name Vestigo -ErrorAction SilentlyContinue).Status
+                Healthy     = $false
+                SpkiPin     = $null
+                HasToken    = $false
+                Token       = $null
+                VaultStored = $null
+                LogFile     = $logFile
+                Error       = $_.Exception.Message
             }
         }
         finally {
@@ -381,26 +402,36 @@ try {
     if ($null -ne $StoreSecret) {
         foreach ($row in $rawResults) {
             if ($row.ExitCode -in @(0, 3010) -and -not [string]::IsNullOrEmpty($row.Token)) {
-                & $StoreSecret $row.Computer $row.SpkiPin $row.Token
+                try {
+                    # Discard callback output so a custom callback cannot leak credentials into the output stream.
+                    & $StoreSecret $row.Computer $row.SpkiPin $row.Token | Out-Null
+                    $row.VaultStored = $true
+                }
+                catch {
+                    $row.VaultStored = $false
+                    $row.Error = "Vault handoff failed: $($_.Exception.Message)"
+                }
             }
         }
     }
 
     # Emit only non-secret status records; tokens are never written to the output pipeline or console.
-    $rawResults | Select-Object Computer, ExitCode, Service, Healthy, SpkiPin, HasToken, LogFile
+    $rawResults | Select-Object Computer, ExitCode, Service, Healthy, SpkiPin, HasToken, VaultStored, LogFile, Error
 }
 finally {
     if ($sessions) { Remove-PSSession -Session $sessions }
 }
 ```
 
-Example vault handoff using `Microsoft.PowerShell.SecretManagement`:
+Example atomic vault handoff using `Microsoft.PowerShell.SecretManagement` (stores the host's token and SPKI pin together as one secret entry so a partial write cannot leave a stale pin):
 
 ```powershell
 .\Deploy-Vestigo.ps1 -ComputerName lab01,lab02 -MsiPath .\Vestigo-v1.2.3.4.msi -StoreSecret {
     param($computer, $spkiPin, $token)
-    Set-Secret -Vault OpsVault -Name "vestigo/$computer/token" -Secret $token
-    Set-Secret -Vault OpsVault -Name "vestigo/$computer/spki-pin" -Secret $spkiPin
+    Set-Secret -Vault OpsVault -Name "vestigo/$computer" -Secret @{
+        Token   = $token
+        SpkiPin = $spkiPin
+    }
 }
 ```
 
@@ -522,10 +553,8 @@ If your security policy restricts inbound connections to a jump-host or agent su
   - Windows Defender Firewall **merges local firewall rules with GPO/Intune rules by default** (`AllowLocalFirewallRules = True`). Adding a separate scoped GPO or Intune allow rule alone does **not** restrict access while the installer's broader local `Vestigo MCP Server` allow rule remains active.
   - On every subsequent MSI upgrade or repair, the installer inspects any local firewall rule named `Vestigo MCP Server`. If its scope differs from the default all-interfaces/all-addresses rule (including a restricted `RemoteAddress`, `Profile`, or `InterfaceType`), the installer **replaces** it with the unrestricted local rule.
 - **Effective patterns for persistent firewall restriction:**
-  1. **GPO / Intune managed policy with local rule suppression (recommended):** Deploy your scoped inbound allow rule via **Active Directory GPO Windows Defender Firewall policy** or **Intune Endpoint Security Firewall policy** **and** either:
-     - Disable local firewall rule merging for the applicable profiles (`Set-NetFirewallProfile -Profile Domain,Private,Public -AllowLocalFirewallRules False`, or the equivalent GPO/Intune **Apply local firewall rules: No** setting) so the installer's local rule has no effect — ensure all other required local firewall rules are represented in managed policy first; **or**
-     - Explicitly remove the local `Vestigo MCP Server` rule (`Remove-NetFirewallRule -DisplayName 'Vestigo MCP Server'`) immediately after every install, repair, and upgrade so only the scoped GPO/Intune allow rule remains.
-  2. **Scoped local rule via deployment automation:** Run `Set-NetFirewallRule -DisplayName 'Vestigo MCP Server' -RemoteAddress '10.20.0.0/16'` immediately inside the same install, repair, and upgrade workflow (not solely via a delayed remediation schedule, because an MSI repair or upgrade temporarily restores the unrestricted local rule until the post-step completes, and an interrupted post-step would leave the broader rule active). Verify the resulting rule scope after every rollout.
+  1. **GPO / Intune managed policy with local rule merging disabled before install (recommended — no exposure window):** Deploy your scoped inbound allow rule via **Active Directory GPO Windows Defender Firewall policy** or **Intune Endpoint Security Firewall policy** and disable local firewall rule merging for the applicable profiles (`Set-NetFirewallProfile -Profile Domain,Private,Public -AllowLocalFirewallRules False`, or the equivalent GPO/Intune **Apply local firewall rules: No** setting) **before** installing or upgrading Vestigo. The installer's local `Vestigo MCP Server` rule then never takes effect, including during repairs and upgrades. Ensure all other required local firewall rules are defined in managed policy first.
+  2. **Post-MSI local rule removal or scoping (brief exposure window):** Where disabling local rule merging is not feasible, either remove the local rule (`Remove-NetFirewallRule -DisplayName 'Vestigo MCP Server'`) alongside a scoped GPO/Intune allow rule, or narrow it (`Set-NetFirewallRule -DisplayName 'Vestigo MCP Server' -RemoteAddress '10.20.0.0/16'`) immediately inside the same install, repair, and upgrade workflow. Note that the MSI creates the unrestricted local rule before the post-step runs, so clients outside the intended subnet can reach the port during that window — and remain able to if the post-step is interrupted. Verify the resulting rule scope after every rollout, and use Pattern 1 when that exposure window is unacceptable.
 
 ### Deploying external plugins at scale
 
