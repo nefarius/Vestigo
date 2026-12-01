@@ -213,6 +213,25 @@ public class TlsInstallerTests
             saved,
             isUpgrade: true);
         Assert.Equal("new-secret", replaced.CertificatePassword);
+
+        ResolvedTlsSettings cleared = TlsSettings.Resolve(
+            "certificate",
+            @"C:\certs\server.pfx",
+            null,
+            TlsSettings.ClearPasswordSentinel,
+            null,
+            null,
+            null,
+            null,
+            saved,
+            isUpgrade: true);
+        Assert.Null(cleared.CertificatePassword);
+        string clearedJson = ListenSettings.Merge(
+            existing,
+            ListenSettings.Resolve("any", "token", "5098", "0123456789abcdefghij", null),
+            tls: cleared);
+        Assert.DoesNotContain("saved-secret", clearedJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("CertificatePassword", clearedJson, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -242,6 +261,7 @@ public class TlsInstallerTests
         Assert.Contains("Plain HTTP (default)", listen, StringComparison.Ordinal);
         Assert.Contains("Keep existing TLS settings (recommended)", listen, StringComparison.Ordinal);
         Assert.Contains("VESTIGO_TLS_CERT_PASSWORD", listen, StringComparison.Ordinal);
+        Assert.Contains("Enter - to clear it for an unencrypted PFX", listen, StringComparison.Ordinal);
         Assert.Contains("VESTIGO_TLS_KEY_PATH", listen, StringComparison.Ordinal);
         Assert.Contains("VESTIGO_TLS_CERT_PASSWORD_FILE", listen, StringComparison.Ordinal);
         Assert.Contains("VESTIGO_TLS_STORE_THUMBPRINT", listen, StringComparison.Ordinal);

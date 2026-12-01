@@ -513,8 +513,8 @@ static class ListenPage
                     20,
                     240,
                     330,
-                    48,
-                    "Absolute PFX or PEM path, or a Windows store thumbprint (LocalMachine or CurrentUser). Leave the password blank when the file is unencrypted.",
+                    56,
+                    "Absolute PFX or PEM path, or a Windows store thumbprint (LocalMachine or CurrentUser). Leave the password blank to keep a saved password for the same path. Enter - to clear it for an unencrypted PFX.",
                     ("Transparent", "yes"),
                     ("NoPrefix", "yes")),
                 showCertFields));

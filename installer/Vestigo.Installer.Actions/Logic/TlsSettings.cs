@@ -147,6 +147,9 @@ namespace Vestigo.Installer.Actions.Logic
         public const string ServerLocalMachine = "LocalMachine";
         public const string ServerCurrentUser = "CurrentUser";
 
+        /// <summary>Installer password value that removes a saved PFX password instead of keeping it.</summary>
+        public const string ClearPasswordSentinel = "-";
+
         public static ExistingTlsSettings? ReadExisting(string? json)
         {
             if (string.IsNullOrWhiteSpace(json))
@@ -313,7 +316,17 @@ namespace Vestigo.Installer.Actions.Logic
             if (hasPath)
             {
                 RequireAbsolute("VESTIGO_TLS_CERT_PATH", certificatePath);
-                if (string.IsNullOrEmpty(certificatePassword) &&
+                if (IsClearPassword(certificatePassword))
+                {
+                    if (!string.IsNullOrWhiteSpace(certificatePasswordFile))
+                    {
+                        throw new ArgumentException("VESTIGO_TLS_CERT_PASSWORD and VESTIGO_TLS_CERT_PASSWORD_FILE cannot both be set.");
+                    }
+
+                    certificatePassword = null;
+                    certificatePasswordFile = null;
+                }
+                else if (string.IsNullOrEmpty(certificatePassword) &&
                     string.IsNullOrWhiteSpace(certificatePasswordFile) &&
                     SameCertificatePath(certificatePath, existing?.CertificatePath))
                 {
@@ -719,6 +732,11 @@ namespace Vestigo.Installer.Actions.Logic
         public static string? PasswordOrNull(string? value)
         {
             return string.IsNullOrEmpty(value) ? null : value;
+        }
+
+        private static bool IsClearPassword(string? value)
+        {
+            return string.Equals(value, ClearPasswordSentinel, StringComparison.Ordinal);
         }
 
         private static bool SameCertificatePath(string? left, string? right)
