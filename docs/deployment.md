@@ -319,40 +319,47 @@ try {
                 if (Test-Path -LiteralPath $dir) {
                     throw "Refusing to reuse existing staging directory: $dir"
                 }
-                # Create without -Force and lock the ACL strictly to SYSTEM and Administrators before copying the MSI.
-                $dirInfo = New-Item -ItemType Directory -Path $dir
-                if (($dirInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                    throw "Refusing to use reparse-point staging directory: $dir"
-                }
                 $systemSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
                 $adminsSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
-                $acl = Get-Acl -LiteralPath $dir
-                $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
-                if ($ownerSid -ne $systemSid -and $ownerSid -ne $adminsSid) {
-                    throw "Unexpected staging directory owner ($ownerSid): $dir"
-                }
-                $acl.SetAccessRuleProtection($true, $false)
-                foreach ($rule in @($acl.Access)) {
-                    $null = $acl.RemoveAccessRule($rule)
-                }
+                $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+                $allowedOwners = @($systemSid, $adminsSid, $currentSid)
+
+                # Build a protected SYSTEM + Administrators-only ACL before creating the directory so it is applied atomically at creation time.
+                $dirSecurity = New-Object System.Security.AccessControl.DirectorySecurity
+                $dirSecurity.SetOwner($adminsSid)
+                $dirSecurity.SetAccessRuleProtection($true, $false)
                 $flags = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
                 $prop = [System.Security.AccessControl.PropagationFlags]::None
                 $allow = [System.Security.AccessControl.AccessControlType]::Allow
-                $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, 'FullControl', $flags, $prop, $allow)))
-                $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminsSid, 'FullControl', $flags, $prop, $allow)))
-                Set-Acl -LiteralPath $dir -AclObject $acl
+                $dirSecurity.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, 'FullControl', $flags, $prop, $allow)))
+                $dirSecurity.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminsSid, 'FullControl', $flags, $prop, $allow)))
 
-                # Re-verify owner and ACL so no non-administrative principal retains access.
+                if ('System.IO.FileSystemAclExtensions' -as [type]) {
+                    $dirInfo = [System.IO.FileSystemAclExtensions]::CreateDirectory($dirSecurity, $dir)
+                } else {
+                    $dirInfo = [System.IO.Directory]::CreateDirectory($dir, $dirSecurity)
+                }
+                if (($dirInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "Refusing to use reparse-point staging directory: $dir"
+                }
+
+                # Verify owner, protected DACL, and emptiness before copying the MSI.
                 $verifiedAcl = Get-Acl -LiteralPath $dir
                 $verifiedOwner = $verifiedAcl.GetOwner([System.Security.Principal.SecurityIdentifier])
-                if ($verifiedOwner -ne $systemSid -and $verifiedOwner -ne $adminsSid) {
-                    throw "Staging directory owner changed unexpectedly ($verifiedOwner): $dir"
+                if ($allowedOwners -notcontains $verifiedOwner) {
+                    throw "Unexpected staging directory owner ($verifiedOwner): $dir"
+                }
+                if (-not $verifiedAcl.AreAccessRulesProtected) {
+                    throw "Staging directory ACL inheritance is not disabled: $dir"
                 }
                 foreach ($rule in $verifiedAcl.Access) {
                     $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier])
                     if ($sid -ne $systemSid -and $sid -ne $adminsSid) {
                         throw "Staging directory grants unexpected access to $($rule.IdentityReference): $dir"
                     }
+                }
+                if (@(Get-ChildItem -LiteralPath $dir -Force).Count -ne 0) {
+                    throw "Staging directory is not empty before MSI copy: $dir"
                 }
             } -ArgumentList $remoteStage
             Copy-Item -LiteralPath $msiItem.FullName -Destination (Join-Path $remoteStage $msiItem.Name) -ToSession $s -Force
