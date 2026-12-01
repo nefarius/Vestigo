@@ -257,6 +257,7 @@ public class TlsInstallerTests
         string root = RepositoryRoot();
         string listen = File.ReadAllText(Path.Combine(root, "installer", "ListenPage.cs"));
         string actions = File.ReadAllText(Path.Combine(root, "installer", "Vestigo.Installer.Actions", "CustomActions.cs"));
+        string windowsService = File.ReadAllText(Path.Combine(root, "docs", "windows-service.md"));
         Assert.Contains("VestigoTlsDlg", listen, StringComparison.Ordinal);
         Assert.Contains("Plain HTTP (default)", listen, StringComparison.Ordinal);
         Assert.Contains("Keep existing TLS settings (recommended)", listen, StringComparison.Ordinal);
@@ -270,6 +271,10 @@ public class TlsInstallerTests
         Assert.Contains("Hidden", listen, StringComparison.Ordinal);
         Assert.Contains("Path.Combine(product, \"tls\")", actions, StringComparison.Ordinal);
         Assert.Contains("tls=" , actions, StringComparison.Ordinal);
+        Assert.Contains(
+            "VESTIGO_TLS_MODE=certificate VESTIGO_TLS_CERT_PATH=C:\\certs\\server.pfx VESTIGO_TLS_CERT_PASSWORD=-",
+            windowsService,
+            StringComparison.Ordinal);
     }
 
     private static string RepositoryRoot()
