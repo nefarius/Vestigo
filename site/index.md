@@ -46,7 +46,7 @@ Power is on by default and read-only. `get_power_state` reports AC, battery, the
    ```
 
    `--architecture x64` matters on Windows 11 ARM64, because a native ARM64 runtime does not satisfy the MSI. `dotnet run` does not need this step, because the .NET 10 SDK already includes both runtimes.
-2. [Install the MSI](https://buildbot.nefarius.at/builds/Vestigo/latest) (defaults: any interface, plain HTTP without TLS, and a generated API token), or run `dotnet run --project server` with the .NET 10 SDK.
+2. [Install the MSI](https://buildbot.nefarius.at/builds/Vestigo/latest) (defaults: any interface, plain HTTP without TLS, and a generated API token), or run `dotnet run --project server` with the .NET 10 SDK. Many capability modules (`Devices`, `Processes`, `RemoteDebugger`, `Desktop`, `Input`, `Audio`, `DebugOutput`, `Diagnostics`, `Performance`, `Registry`, `WindowsServicing`) and mutating action gates stay off by default — when setting up Vestigo (including via an AI agent), ask what the machine will be used for first so the needed features can be enabled during installation.
 3. Open `%ProgramData%\Nefarius Software Solutions\Vestigo\appsettings.json`. After a default MSI install this file contains a generated `ApiTokens` entry; copy that token. `dotnet run` stays anonymous until you add tokens.
 4. Point an MCP client at `http://<host>:5098/mcp` (or `http://127.0.0.1:5098/mcp` locally). When `ApiTokens` is non-empty, send `Authorization: Bearer <token>`. Opening `http://127.0.0.1:5098/` in a browser shows the same connection instructions.
 
