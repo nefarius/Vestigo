@@ -458,7 +458,7 @@ try {
                 }
 
                 # Probe local /health using the host's effective TLS mode (plain HTTP when Off, HTTPS otherwise).
-                $healthy = $null
+                $healthy = $false
                 try {
                     if ($effectiveTlsMode -ieq 'Off') {
                         $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/health" -UseBasicParsing -TimeoutSec 10
@@ -469,6 +469,31 @@ try {
                     } elseif (Get-Command curl.exe -ErrorAction SilentlyContinue) {
                         $status = & curl.exe -k -s -o NUL -w '%{http_code}' --max-time 10 "https://127.0.0.1:$port/health"
                         $healthy = ($LASTEXITCODE -eq 0 -and $status -eq '200')
+                    } else {
+                        # Windows PowerShell 5.1 fallback when curl.exe is unavailable (avoids global ServicePointManager changes).
+                        $tcp = New-Object System.Net.Sockets.TcpClient('127.0.0.1', $port)
+                        try {
+                            $tcp.ReceiveTimeout = 10000
+                            $tcp.SendTimeout = 10000
+                            $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false, [System.Net.Security.RemoteCertificateValidationCallback]{ $true })
+                            try {
+                                $ssl.AuthenticateAsClient('127.0.0.1', $null, [System.Security.Authentication.SslProtocols]::Tls12, $false)
+                                $bytes = [System.Text.Encoding]::ASCII.GetBytes("GET /health HTTP/1.1`r`nHost: 127.0.0.1:$port`r`nConnection: close`r`n`r`n")
+                                $ssl.Write($bytes, 0, $bytes.Length)
+                                $ssl.Flush()
+                                $reader = New-Object System.IO.StreamReader($ssl, [System.Text.Encoding]::ASCII)
+                                try {
+                                    $statusLine = $reader.ReadLine()
+                                    $healthy = ($statusLine -match '^HTTP/1\.[01]\s+200\b')
+                                } finally {
+                                    $reader.Dispose()
+                                }
+                            } finally {
+                                $ssl.Dispose()
+                            }
+                        } finally {
+                            $tcp.Dispose()
+                        }
                     }
                 } catch {
                     $healthy = $false
