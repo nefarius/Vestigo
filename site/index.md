@@ -18,9 +18,11 @@ It is Windows only. Opening `/` shows connection instructions, `/health` is an a
 
 ## How an agent talks to it
 
-The client speaks MCP over Streamable HTTP at `http://127.0.0.1:5098/mcp`, or over HTTPS through `vestigo-connect` when `Vestigo:Tls` is enabled. When `ApiTokens` is set, every `/mcp` call needs `Authorization: Bearer <token>`. File-transfer tools return short-lived, single-use `/files` URLs, so a client does not need the API token to fetch a saved screenshot or a converted trace. `take_screenshot` with `share: true` returns a 10-minute, single-use preview URL for a person to open when the chat does not render the MCP image. The logon consent tools return a one-time `/system/logon/consent/{id}` URL that a person opens in a desktop browser to type a Windows password, so it never passes through the agent.
+The preferred setup for most users is **any network interface (`::`), plain HTTP (no TLS), and an API token**. Vestigo assumes most users operate on their own internal networks or (V)LANs and know when they need a VPN or similar; full HTTPS/TLS (`Vestigo:Tls` + `vestigo-connect`) is optional and reserved for power users.
 
-A fresh MSI install binds every interface and writes a generated bearer token. An MSI upgrade or repair keeps the saved API tokens, listen address and port, and reconciles the inbound firewall rule `Vestigo MCP Server`, even when the wizard runs unelevated and cannot read the settings file. `dotnet run` from the repository uses loopback and no tokens until you add some.
+The client speaks MCP directly over Streamable HTTP at `http://<host>:5098/mcp` (or `http://127.0.0.1:5098/mcp` locally), or over HTTPS through `vestigo-connect` when optional `Vestigo:Tls` is enabled. When `ApiTokens` is set, every `/mcp` call needs `Authorization: Bearer <token>`. File-transfer tools return short-lived, single-use `/files` URLs, so a client does not need the API token to fetch a saved screenshot or a converted trace. `take_screenshot` with `share: true` returns a 10-minute, single-use preview URL for a person to open when the chat does not render the MCP image. The logon consent tools return a one-time `/system/logon/consent/{id}` URL that a person opens in a desktop browser to type a Windows password, so it never passes through the agent.
+
+A fresh MSI install applies the preferred defaults: it binds every interface (`::`), keeps plain HTTP (no TLS), and writes a generated bearer token. An MSI upgrade or repair keeps the saved API tokens, listen address and port, and reconciles the inbound firewall rule `Vestigo MCP Server`, even when the wizard runs unelevated and cannot read the settings file. `dotnet run` from the repository uses loopback and no tokens until you add some.
 
 ## Machine state and diagnostics
 
@@ -44,11 +46,11 @@ Power is on by default and read-only. `get_power_state` reports AC, battery, the
    ```
 
    `--architecture x64` matters on Windows 11 ARM64, because a native ARM64 runtime does not satisfy the MSI. `dotnet run` does not need this step, because the .NET 10 SDK already includes both runtimes.
-2. [Install the MSI](https://buildbot.nefarius.at/builds/Vestigo/latest), or run `dotnet run --project server` with the .NET 10 SDK.
+2. [Install the MSI](https://buildbot.nefarius.at/builds/Vestigo/latest) (defaults: any interface, plain HTTP without TLS, and a generated API token), or run `dotnet run --project server` with the .NET 10 SDK.
 3. Open `%ProgramData%\Nefarius Software Solutions\Vestigo\appsettings.json`. After a default MSI install this file contains a generated `ApiTokens` entry; copy that token. `dotnet run` stays anonymous until you add tokens.
-4. Point an MCP client at `http://127.0.0.1:5098/mcp`. When `ApiTokens` is non-empty, send `Authorization: Bearer <token>`. Opening `http://127.0.0.1:5098/` in a browser shows the same connection instructions.
+4. Point an MCP client at `http://<host>:5098/mcp` (or `http://127.0.0.1:5098/mcp` locally). When `ApiTokens` is non-empty, send `Authorization: Bearer <token>`. Opening `http://127.0.0.1:5098/` in a browser shows the same connection instructions.
 
-The default MSI listen mode is any address with a token (`[::]:5098`, dual-stack IPv4 and IPv6). Loopback still works on the same machine. Binding beyond loopback without tokens logs a startup warning. HTTPS is optional (`Vestigo:Tls`); when it is enabled, open `https://localhost:5098/config` for the SPKI pin and use `vestigo-connect`, or keep a trusted network or a TLS-terminating proxy when the server is reachable beyond the machine.
+The default and preferred MSI setup is **any network interface (`[::]:5098`, dual-stack IPv4 and IPv6), plain HTTP (no TLS), and an API token**. Loopback still works on the same machine. Binding beyond loopback without tokens logs a startup warning. Most users run Vestigo inside their own internal (V)LANs and use a VPN when crossing untrusted networks; full HTTPS (`Vestigo:Tls` with `vestigo-connect` and the SPKI pin from `https://localhost:5098/config`, or a TLS-terminating proxy) is optional and reserved for power users or environments that explicitly require TLS.
 
 Installed MSI needs Windows 10 or later (x64; Windows 11 ARM64 through x64 emulation), the x64 .NET Runtime 10.0 and the x64 ASP.NET Core Runtime 10.0 (compatible 10.0.x patches; the highest Microsoft.NETCore.App patch must be at least the highest Microsoft.AspNetCore.App patch; the ASP.NET Core 10.0 Hosting Bundle also satisfies this; on ARM64 these are the x64 runtimes under `%ProgramFiles%\dotnet\x64`), and an elevated service account for realtime ETW sessions and most mutating tools. When either runtime is missing, the installer stops and names that requirement.
 

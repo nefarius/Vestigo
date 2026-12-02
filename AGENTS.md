@@ -16,6 +16,14 @@ These instructions apply to the entire repository. Read them before editing.
 5. Before committing, verify the branch again and review the staged diff.
    Never merge or push to `master` unless explicitly requested.
 
+## Setting up or deploying Vestigo
+
+When asked to install, configure, or set up Vestigo on a machine or fleet:
+
+- **Preferred configuration:** bind **any network interface** (`VESTIGO_LISTEN_MODE=any` / `ListenAddress: "::"`), use **plain HTTP with NO TLS** (`VESTIGO_TLS_MODE=off` / `Tls:Mode: "Off"`), and require an **API token** (`VESTIGO_AUTH_MODE=token`, letting the MSI generate a per-host token when none is supplied).
+- **Do not configure TLS unless explicitly requested.** Vestigo assumes most users operate on their own internal networks or (V)LANs and already know when to layer a VPN or similar tunnel. Full HTTPS/TLS (`AutoSelfSigned` + `vestigo-connect`, `Certificate`, or a TLS-terminating reverse proxy) is reserved for power users or environments with explicit TLS requirements.
+- Point MCP clients directly at `http://<host>:5098/mcp` with `Authorization: Bearer <token>`.
+
 ## Existing repository rules
 
 Read these files at the start of every task; their `alwaysApply` rules also
