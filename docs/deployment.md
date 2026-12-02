@@ -270,7 +270,7 @@ Three important caveats for strict zero-mutation environments:
 
 ### PowerShell Remoting (WinRM) fan-out
 
-This script pushes the verified MSI over WinRM sessions (avoiding UNC double-hop failures), runs a silent install with the preferred defaults (**any interface, plain HTTP / no TLS, and a generated per-host token**), probes `/health` directly, and outputs only non-secret status (`Computer`, `ExitCode`, `Service`, `Healthy`, `SpkiPin`, `HasToken`, `VaultStored`, `LogFile`, `Error`). Power users who explicitly want `AutoSelfSigned` HTTPS can pass `-TlsMode auto` to enable TLS and harvest SPKI pins. To hand off generated bearer tokens directly into a vault without emitting them to console output or logs, pass `-StoreSecret` (for example backed by `Microsoft.PowerShell.SecretManagement`).
+This script pushes the verified MSI over WinRM sessions (avoiding UNC double-hop failures), runs a silent install with the preferred defaults (**any interface, plain HTTP / no TLS on fresh installs while preserving existing TLS on upgrades, and a generated per-host token**), probes `/health` over the host's effective scheme, and outputs only non-secret status (`Computer`, `ExitCode`, `Service`, `TlsMode`, `Healthy`, `SpkiPin`, `HasToken`, `VaultStored`, `LogFile`, `Error`). Power users who explicitly want `AutoSelfSigned` HTTPS can pass `-TlsMode auto` to enable TLS and harvest SPKI pins (or `-TlsMode off` to explicitly force plain HTTP on an existing host). To hand off generated bearer tokens directly into a vault without emitting them to console output or logs, pass `-StoreSecret` (for example backed by `Microsoft.PowerShell.SecretManagement`).
 
 ```powershell
 #Requires -Version 5.1
@@ -279,10 +279,12 @@ param(
     [Parameter(Mandatory)] [string]$MsiPath,
     [string]$Features = 'Server,Trace,Files,Environment,System,Power,Logs,EventLog,Services,ScheduledTasks,Jobs,Software,Updates',
     [int]$Port = 5098,
-    [ValidateSet('off', 'auto')] [string]$TlsMode = 'off',
+    # Leave empty (default) to use the MSI default (plain HTTP / off) on fresh installs and preserve existing TLS on upgrades.
+    # Pass 'off' or 'auto' to explicitly force plain HTTP or AutoSelfSigned HTTPS.
+    [ValidateSet('', 'off', 'auto')] [string]$TlsMode = '',
     [int]$ThrottleLimit = 10,
     # Optional callback invoked with ($computer, $spkiPin, $token) to write secrets straight to a vault.
-    # $spkiPin is $null when -TlsMode is 'off' (the preferred default).
+    # $spkiPin is $null when the host's effective TLS mode is 'Off' (the preferred fresh-install default).
     # When omitted, tokens are never retrieved from the remote hosts.
     [scriptblock]$StoreSecret
 )
@@ -303,6 +305,7 @@ foreach ($err in $connectErrors) {
         Computer    = [string]$err.TargetObject
         ExitCode    = $null
         Service     = $null
+        TlsMode     = $null
         Healthy     = $false
         SpkiPin     = $null
         HasToken    = $false
@@ -376,6 +379,7 @@ try {
                 Computer    = $s.ComputerName
                 ExitCode    = $null
                 Service     = $null
+                TlsMode     = $null
                 Healthy     = $false
                 SpkiPin     = $null
                 HasToken    = $false
@@ -406,10 +410,12 @@ try {
                     'VESTIGO_LISTEN_MODE=any',
                     "VESTIGO_PORT=$port",
                     'VESTIGO_AUTH_MODE=token',
-                    "VESTIGO_TLS_MODE=$tlsMode",
                     'VESTIGO_ROOTS_MODE=fixed',
                     'VESTIGO_ROOTS_ACCESS=rwx'
                 )
+                if (-not [string]::IsNullOrEmpty($tlsMode)) {
+                    $args += "VESTIGO_TLS_MODE=$tlsMode"
+                }
                 $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $args -Wait -PassThru
                 $exitCode = $proc.ExitCode
                 if ($exitCode -notin @(0, 3010)) {
@@ -417,6 +423,7 @@ try {
                         Computer    = $env:COMPUTERNAME
                         ExitCode    = $exitCode
                         Service     = (Get-Service -Name Vestigo -ErrorAction SilentlyContinue).Status
+                        TlsMode     = $null
                         Healthy     = $false
                         SpkiPin     = $null
                         HasToken    = $false
@@ -432,9 +439,14 @@ try {
                 $settings = Get-Content -LiteralPath (Join-Path $programData 'appsettings.json') -Raw | ConvertFrom-Json
                 $firstToken = $settings.Vestigo.ApiTokens | Select-Object -First 1
                 $hasToken = -not [string]::IsNullOrEmpty($firstToken)
+                $effectiveTlsMode = if ($settings.Vestigo.Tls -and $settings.Vestigo.Tls.Mode) {
+                    [string]$settings.Vestigo.Tls.Mode
+                } else {
+                    'Off'
+                }
 
                 $spkiPin = $null
-                if ($tlsMode -eq 'auto') {
+                if ($effectiveTlsMode -ieq 'AutoSelfSigned') {
                     $pinFile = Join-Path $programData 'tls\fingerprint.txt'
                     for ($i = 0; $i -lt 15 -and -not (Test-Path -LiteralPath $pinFile); $i++) {
                         Start-Sleep -Milliseconds 500
@@ -445,10 +457,10 @@ try {
                     }
                 }
 
-                # Probe local /health (plain HTTP by default; HTTPS when -TlsMode auto).
+                # Probe local /health using the host's effective TLS mode (plain HTTP when Off, HTTPS otherwise).
                 $healthy = $null
                 try {
-                    if ($tlsMode -eq 'off') {
+                    if ($effectiveTlsMode -ieq 'Off') {
                         $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/health" -UseBasicParsing -TimeoutSec 10
                         $healthy = ($resp.StatusCode -eq 200)
                     } elseif ($PSVersionTable.PSVersion.Major -ge 7) {
@@ -466,6 +478,7 @@ try {
                     Computer    = $env:COMPUTERNAME
                     ExitCode    = $exitCode
                     Service     = $svc.Status.ToString()
+                    TlsMode     = $effectiveTlsMode
                     Healthy     = $healthy
                     SpkiPin     = $spkiPin
                     HasToken    = $hasToken
@@ -481,6 +494,7 @@ try {
                     Computer    = $env:COMPUTERNAME
                     ExitCode    = $exitCode
                     Service     = (Get-Service -Name Vestigo -ErrorAction SilentlyContinue).Status
+                    TlsMode     = $null
                     Healthy     = $false
                     SpkiPin     = $null
                     HasToken    = $false
@@ -528,6 +542,7 @@ try {
                     Computer    = $s.ComputerName
                     ExitCode    = $null
                     Service     = $null
+                    TlsMode     = $null
                     Healthy     = $false
                     SpkiPin     = $null
                     HasToken    = $false
@@ -543,7 +558,13 @@ try {
     if ($null -ne $StoreSecret) {
         foreach ($row in $rawResults) {
             if ($row.ExitCode -in @(0, 3010) -and -not [string]::IsNullOrEmpty($row.Token)) {
-                if ($TlsMode -eq 'auto' -and [string]::IsNullOrEmpty($row.SpkiPin)) {
+                if ($row.Healthy -ne $true) {
+                    # Do not update a replacement-style vault entry until the listener passes /health in its effective mode.
+                    $row.VaultStored = $false
+                    $row.Error = 'Vault handoff skipped: listener did not pass /health probe; inspect host before updating vault'
+                    continue
+                }
+                if ($row.TlsMode -ieq 'AutoSelfSigned' -and [string]::IsNullOrEmpty($row.SpkiPin)) {
                     # Do not store an incomplete TLS vault entry without the SPKI pin; the token stays in appsettings.json so re-running once tls\fingerprint.txt appears completes the pair.
                     $row.VaultStored = $false
                     $row.Error = 'Vault handoff skipped: SPKI fingerprint unavailable; retry after tls\fingerprint.txt is written (token remains in appsettings.json)'
@@ -566,7 +587,7 @@ try {
     $allResults += $rawResults
 
     # Emit only non-secret status records; tokens are never written to the output pipeline or console.
-    $allResults | Select-Object Computer, ExitCode, Service, Healthy, SpkiPin, HasToken, VaultStored, LogFile, Error
+    $allResults | Select-Object Computer, ExitCode, Service, TlsMode, Healthy, SpkiPin, HasToken, VaultStored, LogFile, Error
 }
 finally {
     if ($sessions) { Remove-PSSession -Session $sessions }
@@ -610,7 +631,7 @@ Use `ansible.windows.win_package` with explicit `product_id` (or `creates_path` 
     vestigo_msi_dest: C:\Windows\Temp\Vestigo-v1.2.3.4.msi
     vestigo_version: "1.2.3.4"
     vestigo_port: 5098
-    vestigo_tls_mode: "off" # preferred default (plain HTTP, no TLS); set to "auto" only if power-user HTTPS is required
+    vestigo_tls_mode: "" # leave empty to use the MSI default (plain HTTP / off) on fresh installs and preserve existing TLS on upgrades; set to "off" or "auto" to force a mode
     vestigo_features: >-
       Server,Trace,Files,Environment,System,Power,Logs,EventLog,Services,ScheduledTasks,Jobs,Software
   tasks:
@@ -630,7 +651,7 @@ Use `ansible.windows.win_package` with explicit `product_id` (or `creates_path` 
           VESTIGO_LISTEN_MODE=any
           VESTIGO_PORT={{ vestigo_port }}
           VESTIGO_AUTH_MODE=token
-          VESTIGO_TLS_MODE={{ vestigo_tls_mode }}
+          {{ ('VESTIGO_TLS_MODE=' ~ vestigo_tls_mode) if (vestigo_tls_mode | default('') | length > 0) else '' }}
           VESTIGO_ROOTS_MODE=fixed
           VESTIGO_ROOTS_ACCESS=rwx
 
@@ -645,9 +666,19 @@ Use `ansible.windows.win_package` with explicit `product_id` (or `creates_path` 
       register: vestigo_svc
       failed_when: vestigo_svc.services | length == 0 or vestigo_svc.services[0].state != 'started'
 
+    - name: Read effective TLS mode from appsettings.json
+      ansible.windows.win_powershell:
+        script: |
+          $path = Join-Path $env:ProgramData 'Nefarius Software Solutions\Vestigo\appsettings.json'
+          $cfg = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+          $mode = if ($cfg.Vestigo.Tls -and $cfg.Vestigo.Tls.Mode) { [string]$cfg.Vestigo.Tls.Mode } else { 'Off' }
+          $Ansible.Result = @{ tls_mode = $mode }
+          $Ansible.Changed = $false
+      register: vestigo_effective_tls
+
     - name: Probe local /health endpoint
       ansible.windows.win_uri:
-        url: "{{ 'http' if vestigo_tls_mode == 'off' else 'https' }}://127.0.0.1:{{ vestigo_port }}/health"
+        url: "{{ 'http' if (vestigo_effective_tls.result.tls_mode | lower) == 'off' else 'https' }}://127.0.0.1:{{ vestigo_port }}/health"
         validate_certs: false
         status_code: 200
 ```

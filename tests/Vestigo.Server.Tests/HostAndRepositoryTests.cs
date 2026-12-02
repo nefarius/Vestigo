@@ -463,8 +463,8 @@ public class RepositoryBoundaryTests
             }
 
             string heading = line.TrimStart('#').Trim().Replace("`", "", StringComparison.Ordinal).Replace("*", "", StringComparison.Ordinal);
-            string slug = System.Text.RegularExpressions.Regex.Replace(heading.ToLowerInvariant(), @"[^\p{L}\p{N}\s-]", "");
-            slug = System.Text.RegularExpressions.Regex.Replace(slug, @"\s+", "-");
+            string slug = System.Text.RegularExpressions.Regex.Replace(heading.ToLowerInvariant(), @"[^\p{L}\p{N}\s_-]", "");
+            slug = System.Text.RegularExpressions.Regex.Replace(slug, @"\s", "-");
             if (slug.Length == 0)
             {
                 continue;
@@ -504,6 +504,14 @@ public class RepositoryBoundaryTests
 
         Assert.Contains("local-settings", slugs);
         Assert.Contains("devices-and-drivers", slugs);
+    }
+
+    [Fact]
+    public void HeadingSlugs_PreservesUnderscoresAndEachWhitespaceAsHyphen()
+    {
+        HashSet<string> slugs = HeadingSlugs("## Feature selection (`ADDLOCAL` / `REMOVE` vs `VESTIGO_MOD_*`)\n");
+
+        Assert.Contains("feature-selection-addlocal--remove-vs-vestigo_mod_", slugs);
     }
 
     [Fact]
