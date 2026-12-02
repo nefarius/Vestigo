@@ -477,7 +477,7 @@ try {
                             $tcp.SendTimeout = 10000
                             $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false, [System.Net.Security.RemoteCertificateValidationCallback]{ $true })
                             try {
-                                $ssl.AuthenticateAsClient('127.0.0.1', $null, [System.Security.Authentication.SslProtocols]::Tls12, $false)
+                                $ssl.AuthenticateAsClient('127.0.0.1', $null, [System.Security.Authentication.SslProtocols]::None, $false)
                                 $bytes = [System.Text.Encoding]::ASCII.GetBytes("GET /health HTTP/1.1`r`nHost: 127.0.0.1:$port`r`nConnection: close`r`n`r`n")
                                 $ssl.Write($bytes, 0, $bytes.Length)
                                 $ssl.Flush()
