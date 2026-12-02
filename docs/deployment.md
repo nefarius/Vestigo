@@ -191,7 +191,7 @@ All 50 MSI feature IDs, their required parent feature, and default state:
 
 Always include `/qn /norestart` and `/l*v <logfile>` for unattended deployments so failures can be diagnosed remotely.
 
-Unless your environment explicitly requires transport-layer TLS, prefer **any interface (`VESTIGO_LISTEN_MODE=any`), plain HTTP / no TLS (`VESTIGO_TLS_MODE=off`), and an API token (`VESTIGO_AUTH_MODE=token`)**. Full TLS profiles (`auto` or `certificate`) are optional power-user / enterprise-PKI setups.
+Unless your environment explicitly requires transport-layer TLS, prefer **any interface (`VESTIGO_LISTEN_MODE=any`), plain HTTP / no TLS (`VESTIGO_TLS_MODE=off`), and an API token (`VESTIGO_AUTH_MODE=token`)**. Full TLS profiles (`auto` or `certificate`) are optional power-user / enterprise-PKI setups. When upgrading an existing host whose TLS configuration should be preserved, omit `VESTIGO_TLS_MODE` (see [Silent major upgrades](#silent-major-upgrades)).
 
 ### Profile A: Standard managed fleet (preferred — any interface, plain HTTP / no TLS, generated token, no updater)
 
@@ -283,8 +283,8 @@ param(
     # Pass 'off' or 'auto' to explicitly force plain HTTP or AutoSelfSigned HTTPS.
     [ValidateSet('', 'off', 'auto')] [string]$TlsMode = '',
     [int]$ThrottleLimit = 10,
-    # Optional callback invoked with ($computer, $spkiPin, $token) to write secrets straight to a vault.
-    # $spkiPin is $null when the host's effective TLS mode is 'Off' (the preferred fresh-install default).
+    # Optional callback invoked with ($computer, $spkiPin, $token, $tlsMode) to write secrets straight to a vault.
+    # $spkiPin is $null when the host's effective TLS mode is 'Off' (the preferred fresh-install default) or 'Certificate'.
     # When omitted, tokens are never retrieved from the remote hosts.
     [scriptblock]$StoreSecret
 )
@@ -597,7 +597,7 @@ try {
                 }
                 try {
                     # Discard callback output so a custom callback cannot leak credentials into the output stream.
-                    & $StoreSecret $row.Computer $row.SpkiPin $row.Token | Out-Null
+                    & $StoreSecret $row.Computer $row.SpkiPin $row.Token $row.TlsMode | Out-Null
                     $row.VaultStored = $true
                 }
                 catch {
@@ -619,12 +619,15 @@ finally {
 }
 ```
 
-Example vault handoff using `Microsoft.PowerShell.SecretManagement` (pass FQDNs in `-ComputerName` so vault keys are fleet-unique; when `-TlsMode auto` is used, `$spkiPin` is populated and stored alongside the token in one atomic entry):
+Example vault handoff using `Microsoft.PowerShell.SecretManagement` (pass FQDNs in `-ComputerName` so vault keys are fleet-unique; storing `TlsMode` alongside `Token` distinguishes `Off`, `Certificate`, and `AutoSelfSigned`, and `$spkiPin` is stored in the same atomic entry for `AutoSelfSigned` hosts):
 
 ```powershell
 .\Deploy-Vestigo.ps1 -ComputerName lab01.corp.example,lab02.corp.example -MsiPath .\Vestigo-v1.2.3.4.msi -StoreSecret {
-    param($computer, $spkiPin, $token)
-    $secret = @{ Token = $token }
+    param($computer, $spkiPin, $token, $tlsMode)
+    $secret = @{
+        Token   = $token
+        TlsMode = $tlsMode
+    }
     if ($spkiPin) { $secret.SpkiPin = $spkiPin }
     Set-Secret -Vault OpsVault -Name "vestigo/$computer" -Secret $secret
 }
