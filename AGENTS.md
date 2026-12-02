@@ -16,6 +16,20 @@ These instructions apply to the entire repository. Read them before editing.
 5. Before committing, verify the branch again and review the staged diff.
    Never merge or push to `master` unless explicitly requested.
 
+## Setting up or deploying Vestigo
+
+When asked to install, configure, or set up Vestigo on a machine or fleet:
+
+- **Ask the user what they need Vestigo for before installing** so you know which default-off modules and action gates to enable on install instead of leaving them disabled for a later reconfigure/restart. Common mappings:
+  - **Driver / hardware development:** `Devices`, `DebugOutput`, `Processes`, `RemoteDebugger`, plus optional `System` gates (`BootConfigurationChanges`, `SystemReboot`).
+  - **QA / app & UI automation:** `Processes`, `Desktop` (+ `DesktopScreenshots`, `DesktopWindowPlacement`, `DesktopDisplayLayout`, `DesktopSessions`), `Input` (+ `InputInjection`), `Audio` (+ `AudioSetDefault`), `SoftwareUninstall`, and optional `System` gates (`SystemReboot`, `UacChanges`, `SystemAutoLogon`, `SystemInteractiveLogon`).
+  - **Diagnostics, performance, servicing, or registry:** `Diagnostics` (+ needed probe/dump/firewall/verifier gates), `Performance` (+ needed kernel/WPR/storage/pktmon gates), `WindowsServicing`, `Registry`.
+  - **Mutating tasks or self-update:** `ScheduledTaskChanges`, `SelfUpdate`.
+  - See [Complete MSI feature reference](docs/deployment.md#complete-msi-feature-reference) and [Windows service modules](docs/windows-service.md#modules) for the exact feature IDs, dependencies, and `ADDLOCAL` vs `VESTIGO_MOD_*` rules.
+- **Preferred configuration:** bind **any network interface** (`VESTIGO_LISTEN_MODE=any` / `ListenAddress: "::"`), use **plain HTTP with NO TLS** (`VESTIGO_TLS_MODE=off` / `Tls:Mode: "Off"`), and require an **API token** (`VESTIGO_AUTH_MODE=token`, letting the MSI generate a per-host token when none is supplied).
+- **Do not configure TLS unless explicitly requested.** Vestigo assumes most users operate on their own internal networks or (V)LANs and already know when to layer a VPN or similar tunnel. Full HTTPS/TLS (`AutoSelfSigned` + `vestigo-connect`, `Certificate`, or a TLS-terminating reverse proxy) is reserved for power users or environments with explicit TLS requirements.
+- Point MCP clients directly at `http://<host>:5098/mcp` with `Authorization: Bearer <token>`.
+
 ## Existing repository rules
 
 Read these files at the start of every task; their `alwaysApply` rules also

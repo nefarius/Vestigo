@@ -11,12 +11,12 @@ Vestigo is meant to give an agent administrator-equivalent reach on a lab PC. Th
 
 ## Tokens
 
-- A fresh MSI install binds every interface and writes a generated bearer token into `%ProgramData%\Nefarius Software Solutions\Vestigo\appsettings.json`.
+- The preferred setup for most users is **any network interface (`::`), plain HTTP (no TLS), and an API token**. A fresh MSI install applies this automatically and writes a generated bearer token into `%ProgramData%\Nefarius Software Solutions\Vestigo\appsettings.json`.
 - `dotnet run` defaults to loopback with no tokens.
 - When `ApiTokens` is non-empty, `/mcp` requires `Authorization: Bearer <token>`, while `/files` accepts that bearer token or a valid one-time ticket. Tokens are compared by SHA-256 digest and are never written to logs.
 - `/` and `/health` stay anonymous.
 - Binding beyond loopback without tokens is allowed and logs a startup `SECURITY WARNING`. Use that only on a network you trust.
-- HTTPS is optional (`Vestigo:Tls`, off by default). `AutoSelfSigned` plus `vestigo-connect --pin` encrypts LAN MCP traffic without a public CA. An unreadable persisted PFX fails startup instead of rotating the pin. `/config` still must not be proxied; `vestigo-connect --local-proxy` refuses that route.
+- Full HTTPS (`Vestigo:Tls`, off by default) is optional and reserved for power users or untrusted networks; Vestigo assumes most users operate on their own internal (V)LANs and know when they need a VPN or similar. When enabled, `AutoSelfSigned` plus `vestigo-connect --pin` encrypts LAN MCP traffic without a public CA. An unreadable persisted PFX fails startup instead of rotating the pin. `/config` still must not be proxied; `vestigo-connect --local-proxy` refuses that route.
 - An MSI upgrade or repair keeps the saved tokens, listen address and port, even from an unelevated wizard that cannot read the protected settings file, and reconciles the inbound firewall rule `Vestigo MCP Server` (removed for loopback and on uninstall). It also provisions the protected ProgramData tree, including `spool\helper`, and refuses to proceed over a link, plain file, or a directory holding anything but Vestigo scratch files.
 
 ## Roots
@@ -104,7 +104,7 @@ cancellation stops waiting and retains that slot until Windows returns.
 
 ## Plain HTTP
 
-Traffic is plain HTTP until `Vestigo:Tls` is enabled. Tokens, tickets, traces, screenshots, and Windows passwords typed on the logon consent page cross the network in the clear unless the server uses HTTPS and the client connects with an `https://` URL through `vestigo-connect`, or a TLS-terminating proxy is in front. Certificate pinning only validates TLS; it does not encrypt an `http://` connection or make it safe to send the bearer token. The consent page warns on plain HTTP from a non-loopback client and still accepts the form. Use a trusted network, HTTPS, or a TLS-terminating proxy when the server is reachable beyond the machine. One-time `/files` tickets expire, bind to one path, and are consumed on first use; treat the URL as a secret until then. A `take_screenshot` share URL is the same kind of secret for a downscaled preview: it lasts 10 minutes, works once, and does not require the API token.
+Plain HTTP (no TLS) with an API token on any network interface is the preferred setup for most users: Vestigo assumes most deployments live on private internal networks or (V)LANs and that operators use a VPN or similar when crossing untrusted links. Traffic is plain HTTP while `Vestigo:Tls` is `Off`, so tokens, tickets, traces, screenshots, and Windows passwords typed on the logon consent page cross the wire in the clear. Power users or environments on untrusted networks can opt into full HTTPS (`Vestigo:Tls` with `vestigo-connect` and an `https://` URL) or put a TLS-terminating proxy in front. Certificate pinning only validates TLS; it does not encrypt an `http://` connection or make it safe to send the bearer token. The consent page warns on plain HTTP from a non-loopback client and still accepts the form. One-time `/files` tickets expire, bind to one path, and are consumed on first use; treat the URL as a secret until then. A `take_screenshot` share URL is the same kind of secret for a downscaled preview: it lasts 10 minutes, works once, and does not require the API token.
 
 ## Trusted plugins
 

@@ -23,6 +23,8 @@ The service account needs:
 
 ## Listen mode and API token
 
+**Preferred setup (including for AI agents and automated installs):** Ask the user what they need Vestigo for before installing so the relevant default-off modules and action gates (see [Modules](#modules)) can be activated on install. Use **any network address** (`VESTIGO_LISTEN_MODE=any`, writing `::`), **plain HTTP with NO TLS** (`VESTIGO_TLS_MODE=off`, the default), and an **API token** (`VESTIGO_AUTH_MODE=token`, which generates one automatically when `VESTIGO_API_TOKEN` is omitted). Vestigo assumes most users operate on their own internal networks or (V)LANs and already know when to layer a VPN or similar tunnel; full HTTPS/TLS (`VESTIGO_TLS_MODE=auto` or `certificate`) is optional and reserved for power users or environments that explicitly require transport encryption.
+
 Installer settings are parsed with `System.Text.Json`. Comments, trailing commas and a leading BOM are accepted; malformed JSON (including invalid numbers) and nesting beyond 64 containers are rejected. The merge preserves unrelated values, property order and numeric spelling, and writes indented UTF-8 without a BOM using LF line endings. The JSON library and its runtime dependencies are embedded in the net48 custom-action package; no separate JSON-library installation is needed.
 
 After the license page the installer asks where the server listens, whether it requires an API token, and then whether the listener uses HTTPS. The combinations and their effect on `Vestigo:ListenAddress`, `ApiTokens`, and the firewall:
@@ -60,8 +62,13 @@ Silent installs set the same choices as public MSI properties (`VESTIGO_API_TOKE
 | `VESTIGO_TLS_SANS` | comma-separated DNS names or IPs for `auto` | empty |
 
 ```powershell
+# Preferred setup: any interface, plain HTTP (no TLS), generated API token
+msiexec /i Vestigo-v1.2.3.4.msi /qn VESTIGO_LISTEN_MODE=any VESTIGO_AUTH_MODE=token VESTIGO_TLS_MODE=off
+# Any interface, plain HTTP (no TLS), explicit API token
+msiexec /i Vestigo-v1.2.3.4.msi /qn VESTIGO_LISTEN_MODE=any VESTIGO_AUTH_MODE=token VESTIGO_TLS_MODE=off VESTIGO_API_TOKEN=<your-token>
+# Localhost only, no token
 msiexec /i Vestigo-v1.2.3.4.msi /qn VESTIGO_LISTEN_MODE=localhost VESTIGO_AUTH_MODE=none VESTIGO_PORT=5098
-msiexec /i Vestigo-v1.2.3.4.msi /qn VESTIGO_LISTEN_MODE=any VESTIGO_AUTH_MODE=token VESTIGO_API_TOKEN=<your-token>
+# Optional power-user HTTPS setups (only when transport TLS is explicitly required)
 msiexec /i Vestigo-v1.2.3.4.msi /qn VESTIGO_TLS_MODE=auto
 msiexec /i Vestigo-v1.2.3.4.msi /qn VESTIGO_TLS_MODE=certificate VESTIGO_TLS_CERT_PATH=C:\certs\server.pfx VESTIGO_TLS_CERT_PASSWORD=-
 ```

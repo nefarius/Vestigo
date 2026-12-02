@@ -4,6 +4,8 @@ This guide is for IT operations, lab administrators, and infrastructure engineer
 
 For single-machine installer details and the interactive wizard, see [Windows service](windows-service.md). For the full host schema and security boundaries, see [configuration](configuration.md) and [security](security.md).
 
+> **Preferred setup (including for AI agents and automated rollouts):** First **ask the user what they need Vestigo for** so you can select the needed default-off modules and action gates on install (see [Feature selection](#feature-selection-addlocal--remove-vs-vestigo_mod_) and the [ready-to-use profiles](#ready-to-use-silent-install-profiles)). Bind **any network interface** (`VESTIGO_LISTEN_MODE=any`), use **plain HTTP with NO TLS** (`VESTIGO_TLS_MODE=off`, the MSI default), and require a **generated per-host API token** (`VESTIGO_AUTH_MODE=token`). Vestigo assumes most users operate inside their own internal networks or (V)LANs and already know when to layer a VPN or similar tunnel. Reserve full TLS (`VESTIGO_TLS_MODE=auto` + `vestigo-connect`, or `VESTIGO_TLS_MODE=certificate`) for power users or enterprise PKI policies that explicitly require transport encryption.
+
 ## Package identity and layout
 
 | Item | Value |
@@ -96,7 +98,7 @@ All deployment-time settings are passed as public `msiexec` properties. Invalid 
 To avoid putting secrets on command lines across a fleet:
 
 1. **Let Vestigo generate per-host API tokens** by setting `VESTIGO_AUTH_MODE=token` and omitting `VESTIGO_API_TOKEN`. After installation, read the generated token from `%ProgramData%\Nefarius Software Solutions\Vestigo\appsettings.json` over an encrypted administrative channel (for example WinRM or your configuration manager) and store it directly in your secret vault or MCP inventory.
-2. **Avoid `VESTIGO_TLS_CERT_PASSWORD` on the command line.** Prefer either:
+2. **If using optional power-user TLS (`VESTIGO_TLS_MODE=certificate`), avoid `VESTIGO_TLS_CERT_PASSWORD` on the command line.** Prefer either:
    - `VESTIGO_TLS_MODE=certificate` with `VESTIGO_TLS_STORE_THUMBPRINT=<sha1-thumbprint>` and `VESTIGO_TLS_STORE_LOCATION=LocalMachine` (ideal for AD CS auto-enrolled machine certificates), or
    - `VESTIGO_TLS_CERT_PASSWORD_FILE` pointing to a `SYSTEM` + `Administrators`-only file provisioned beforehand, or
    - `VESTIGO_TLS_MODE=auto` (generates a persisted ECDSA P-256 certificate under `%ProgramData%\Nefarius Software Solutions\Vestigo\tls` with a stable SPKI SHA-256 pin).
@@ -189,9 +191,11 @@ All 50 MSI feature IDs, their required parent feature, and default state:
 
 Always include `/qn /norestart` and `/l*v <logfile>` for unattended deployments so failures can be diagnosed remotely.
 
-### Profile A: Standard managed fleet (HTTPS auto self-signed, generated token, no updater)
+Unless your environment explicitly requires transport-layer TLS, prefer **any interface (`VESTIGO_LISTEN_MODE=any`), plain HTTP / no TLS (`VESTIGO_TLS_MODE=off`), and an API token (`VESTIGO_AUTH_MODE=token`)**. Full TLS profiles (`auto` or `certificate`) are optional power-user / enterprise-PKI setups. When upgrading an existing host whose TLS configuration should be preserved, omit `VESTIGO_TLS_MODE` (see [Silent major upgrades](#silent-major-upgrades)).
 
-Installs the default module set without Vicius, enables HTTPS with an auto-generated per-host ECDSA certificate, binds dual-stack `::` on port `5098`, generates a unique per-host bearer token, and grants `Read, Write, Execute` on fixed volumes:
+### Profile A: Standard managed fleet (preferred — any interface, plain HTTP / no TLS, generated token, no updater)
+
+Installs the default module set without Vicius, keeps plain HTTP (no TLS), binds dual-stack `::` on port `5098`, generates a unique per-host bearer token, and grants `Read, Write, Execute` on fixed volumes:
 
 ```powershell
 msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-install.log `
@@ -200,16 +204,16 @@ msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-inst
   VESTIGO_LISTEN_MODE=any `
   VESTIGO_PORT=5098 `
   VESTIGO_AUTH_MODE=token `
-  VESTIGO_TLS_MODE=auto `
+  VESTIGO_TLS_MODE=off `
   VESTIGO_ROOTS_MODE=fixed `
   VESTIGO_ROOTS_ACCESS=rwx
 ```
 
-Pass `VESTIGO_TLS_SANS=lab01.corp.example,10.20.30.11` when clients connect by an alias or DNS name that is not the machine's local hostname. Omit `Updates` from `ADDLOCAL` on air-gapped hosts that must not query `buildbot.nefarius.at`.
+Connect MCP clients directly to `http://<host>:5098/mcp` with `Authorization: Bearer <token>`. Omit `Updates` from `ADDLOCAL` on air-gapped hosts that must not query `buildbot.nefarius.at`. Power users who explicitly require HTTPS without an internal CA can switch `VESTIGO_TLS_MODE=off` to `VESTIGO_TLS_MODE=auto` (and pass `VESTIGO_TLS_SANS=lab01.corp.example,10.20.30.11` for extra DNS names or IPs).
 
-### Profile B: Enterprise PKI / AD CS certificate store (HTTPS via `LocalMachine\My`, custom roots)
+### Profile B: Power-user / Enterprise PKI HTTPS (`LocalMachine\My`, custom roots)
 
-Uses an auto-enrolled machine certificate from `LocalMachine\My` (no PFX password needed anywhere) and disables automatic whole-volume roots so only explicit `Vestigo:Roots` entries in `appsettings.json` are exposed:
+Optional TLS profile for power users or domain-joined fleets whose policy requires HTTPS: uses an auto-enrolled machine certificate from `LocalMachine\My` (no PFX password needed anywhere) and disables automatic whole-volume roots so only explicit `Vestigo:Roots` entries in `appsettings.json` are exposed:
 
 ```powershell
 msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-install.log `
@@ -226,7 +230,7 @@ msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-inst
 
 ### Profile C: Driver and QA test-rig fleet
 
-Enables the common driver/QA modules and gates (`Devices`, `Processes`, `RemoteDebugger`, `Desktop`, `DesktopScreenshots`, `Input`, `InputInjection`, `DebugOutput`, `Diagnostics`, `Performance`, `WindowsServicing`, `SystemReboot`, `SoftwareUninstall`) while omitting the interactive updater:
+Enables the common driver/QA modules and gates (`Devices`, `Processes`, `RemoteDebugger`, `Desktop`, `DesktopScreenshots`, `Input`, `InputInjection`, `DebugOutput`, `Diagnostics`, `Performance`, `WindowsServicing`, `SystemReboot`, `SoftwareUninstall`) on any interface with plain HTTP (no TLS) and a generated token, while omitting the interactive updater:
 
 ```powershell
 msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-install.log `
@@ -235,14 +239,14 @@ msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-inst
   VESTIGO_LISTEN_MODE=any `
   VESTIGO_PORT=5098 `
   VESTIGO_AUTH_MODE=token `
-  VESTIGO_TLS_MODE=auto `
+  VESTIGO_TLS_MODE=off `
   VESTIGO_ROOTS_MODE=fixed `
   VESTIGO_ROOTS_ACCESS=rwx
 ```
 
 ### Profile D: Diagnostics and log collection fleet (read-only volumes)
 
-Exposes read-only inventory, event logs, file reads, servicing diagnostics, and diagnostics/performance telemetry with read-only fixed-volume roots and no `Services`, `Environment`, `Processes`, `Devices`, or `Trace`:
+Exposes read-only inventory, event logs, file reads, servicing diagnostics, and diagnostics/performance telemetry over plain HTTP (no TLS) with an API token, read-only fixed-volume roots, and no `Services`, `Environment`, `Processes`, `Devices`, or `Trace`:
 
 ```powershell
 msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-install.log `
@@ -251,7 +255,7 @@ msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-inst
   VESTIGO_LISTEN_MODE=any `
   VESTIGO_PORT=5098 `
   VESTIGO_AUTH_MODE=token `
-  VESTIGO_TLS_MODE=auto `
+  VESTIGO_TLS_MODE=off `
   VESTIGO_ROOTS_MODE=fixed `
   VESTIGO_ROOTS_ACCESS=r
 ```
@@ -266,7 +270,7 @@ Three important caveats for strict zero-mutation environments:
 
 ### PowerShell Remoting (WinRM) fan-out
 
-This script pushes the verified MSI over WinRM sessions (avoiding UNC double-hop failures), runs a silent install with `AutoSelfSigned` HTTPS and a generated per-host token, probes `/health` directly, and outputs only non-secret status (`Computer`, `ExitCode`, `Service`, `Healthy`, `SpkiPin`, `HasToken`, `VaultStored`, `LogFile`, `Error`). To hand off generated bearer tokens directly into a vault without emitting them to console output or logs, pass `-StoreSecret` (for example backed by `Microsoft.PowerShell.SecretManagement`).
+This script pushes the verified MSI over WinRM sessions (avoiding UNC double-hop failures), runs a silent install with the preferred defaults (**any interface, plain HTTP / no TLS on fresh installs while preserving existing TLS on upgrades, and a generated per-host token**), probes `/health` over the host's effective scheme, and outputs only non-secret status (`Computer`, `ExitCode`, `Service`, `TlsMode`, `Healthy`, `SpkiPin`, `HasToken`, `VaultStored`, `LogFile`, `Error`). Power users who explicitly want `AutoSelfSigned` HTTPS can pass `-TlsMode auto` to enable TLS and harvest SPKI pins (or `-TlsMode off` to explicitly force plain HTTP on an existing host). To hand off generated bearer tokens directly into a vault without emitting them to console output or logs, pass `-StoreSecret` (for example backed by `Microsoft.PowerShell.SecretManagement`).
 
 ```powershell
 #Requires -Version 5.1
@@ -275,8 +279,12 @@ param(
     [Parameter(Mandatory)] [string]$MsiPath,
     [string]$Features = 'Server,Trace,Files,Environment,System,Power,Logs,EventLog,Services,ScheduledTasks,Jobs,Software,Updates',
     [int]$Port = 5098,
+    # Leave empty (default) to use the MSI default (plain HTTP / off) on fresh installs and preserve existing TLS on upgrades.
+    # Pass 'off' or 'auto' to explicitly force plain HTTP or AutoSelfSigned HTTPS.
+    [ValidateSet('', 'off', 'auto')] [string]$TlsMode = '',
     [int]$ThrottleLimit = 10,
-    # Optional callback invoked with ($computer, $spkiPin, $token) to write secrets straight to a vault.
+    # Optional callback invoked with ($computer, $spkiPin, $token, $tlsMode) to write secrets straight to a vault.
+    # $spkiPin is $null when the host's effective TLS mode is 'Off' (the preferred fresh-install default) or 'Certificate'.
     # When omitted, tokens are never retrieved from the remote hosts.
     [scriptblock]$StoreSecret
 )
@@ -297,6 +305,7 @@ foreach ($err in $connectErrors) {
         Computer    = [string]$err.TargetObject
         ExitCode    = $null
         Service     = $null
+        TlsMode     = $null
         Healthy     = $false
         SpkiPin     = $null
         HasToken    = $false
@@ -370,6 +379,7 @@ try {
                 Computer    = $s.ComputerName
                 ExitCode    = $null
                 Service     = $null
+                TlsMode     = $null
                 Healthy     = $false
                 SpkiPin     = $null
                 HasToken    = $false
@@ -385,7 +395,7 @@ try {
     $invokeErrors = @()
     if ($stagedSessions.Count -gt 0) {
         $rawResults = @(Invoke-Command -Session $stagedSessions -ThrottleLimit $ThrottleLimit -ErrorAction Continue -ErrorVariable invokeErrors -ScriptBlock {
-            param($stageDir, $msiName, $features, $port, $collectToken)
+            param($stageDir, $msiName, $features, $port, $tlsMode, $collectToken)
             $ErrorActionPreference = 'Stop'
             $msiFile = Join-Path $stageDir $msiName
             $logFile = Join-Path $stageDir 'install.log'
@@ -400,10 +410,12 @@ try {
                     'VESTIGO_LISTEN_MODE=any',
                     "VESTIGO_PORT=$port",
                     'VESTIGO_AUTH_MODE=token',
-                    'VESTIGO_TLS_MODE=auto',
                     'VESTIGO_ROOTS_MODE=fixed',
                     'VESTIGO_ROOTS_ACCESS=rwx'
                 )
+                if (-not [string]::IsNullOrEmpty($tlsMode)) {
+                    $args += "VESTIGO_TLS_MODE=$tlsMode"
+                }
                 $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $args -Wait -PassThru
                 $exitCode = $proc.ExitCode
                 if ($exitCode -notin @(0, 3010)) {
@@ -411,6 +423,7 @@ try {
                         Computer    = $env:COMPUTERNAME
                         ExitCode    = $exitCode
                         Service     = (Get-Service -Name Vestigo -ErrorAction SilentlyContinue).Status
+                        TlsMode     = $null
                         Healthy     = $false
                         SpkiPin     = $null
                         HasToken    = $false
@@ -426,27 +439,61 @@ try {
                 $settings = Get-Content -LiteralPath (Join-Path $programData 'appsettings.json') -Raw | ConvertFrom-Json
                 $firstToken = $settings.Vestigo.ApiTokens | Select-Object -First 1
                 $hasToken = -not [string]::IsNullOrEmpty($firstToken)
+                $effectiveTlsMode = if ($settings.Vestigo.Tls -and $settings.Vestigo.Tls.Mode) {
+                    [string]$settings.Vestigo.Tls.Mode
+                } else {
+                    'Off'
+                }
 
-                $pinFile = Join-Path $programData 'tls\fingerprint.txt'
                 $spkiPin = $null
-                for ($i = 0; $i -lt 15 -and -not (Test-Path -LiteralPath $pinFile); $i++) {
-                    Start-Sleep -Milliseconds 500
-                }
-                if (Test-Path -LiteralPath $pinFile) {
-                    $line = Get-Content -LiteralPath $pinFile | Where-Object { $_ -like 'spki-sha256=*' } | Select-Object -First 1
-                    if ($line) { $spkiPin = $line.Substring('spki-sha256='.Length).Trim() }
+                if ($effectiveTlsMode -ieq 'AutoSelfSigned') {
+                    $pinFile = Join-Path $programData 'tls\fingerprint.txt'
+                    for ($i = 0; $i -lt 15 -and -not (Test-Path -LiteralPath $pinFile); $i++) {
+                        Start-Sleep -Milliseconds 500
+                    }
+                    if (Test-Path -LiteralPath $pinFile) {
+                        $line = Get-Content -LiteralPath $pinFile | Where-Object { $_ -like 'spki-sha256=*' } | Select-Object -First 1
+                        if ($line) { $spkiPin = $line.Substring('spki-sha256='.Length).Trim() }
+                    }
                 }
 
-                # Probe local HTTPS /health on both PowerShell 7+ and Windows PowerShell 5.1;
-                # leave $healthy as $null (unknown) if no HTTPS client is available rather than assuming service state == health.
-                $healthy = $null
+                # Probe local /health using the host's effective TLS mode (plain HTTP when Off, HTTPS otherwise).
+                $healthy = $false
                 try {
-                    if ($PSVersionTable.PSVersion.Major -ge 7) {
+                    if ($effectiveTlsMode -ieq 'Off') {
+                        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/health" -UseBasicParsing -TimeoutSec 10
+                        $healthy = ($resp.StatusCode -eq 200)
+                    } elseif ($PSVersionTable.PSVersion.Major -ge 7) {
                         $resp = Invoke-WebRequest -Uri "https://127.0.0.1:$port/health" -SkipCertificateCheck -UseBasicParsing -TimeoutSec 10
                         $healthy = ($resp.StatusCode -eq 200)
                     } elseif (Get-Command curl.exe -ErrorAction SilentlyContinue) {
                         $status = & curl.exe -k -s -o NUL -w '%{http_code}' --max-time 10 "https://127.0.0.1:$port/health"
                         $healthy = ($LASTEXITCODE -eq 0 -and $status -eq '200')
+                    } else {
+                        # Windows PowerShell 5.1 fallback when curl.exe is unavailable (avoids global ServicePointManager changes).
+                        $tcp = New-Object System.Net.Sockets.TcpClient('127.0.0.1', $port)
+                        try {
+                            $tcp.ReceiveTimeout = 10000
+                            $tcp.SendTimeout = 10000
+                            $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false, [System.Net.Security.RemoteCertificateValidationCallback]{ $true })
+                            try {
+                                $ssl.AuthenticateAsClient('127.0.0.1', $null, [System.Security.Authentication.SslProtocols]::None, $false)
+                                $bytes = [System.Text.Encoding]::ASCII.GetBytes("GET /health HTTP/1.1`r`nHost: 127.0.0.1:$port`r`nConnection: close`r`n`r`n")
+                                $ssl.Write($bytes, 0, $bytes.Length)
+                                $ssl.Flush()
+                                $reader = New-Object System.IO.StreamReader($ssl, [System.Text.Encoding]::ASCII)
+                                try {
+                                    $statusLine = $reader.ReadLine()
+                                    $healthy = ($statusLine -match '^HTTP/1\.[01]\s+200\b')
+                                } finally {
+                                    $reader.Dispose()
+                                }
+                            } finally {
+                                $ssl.Dispose()
+                            }
+                        } finally {
+                            $tcp.Dispose()
+                        }
                     }
                 } catch {
                     $healthy = $false
@@ -456,6 +503,7 @@ try {
                     Computer    = $env:COMPUTERNAME
                     ExitCode    = $exitCode
                     Service     = $svc.Status.ToString()
+                    TlsMode     = $effectiveTlsMode
                     Healthy     = $healthy
                     SpkiPin     = $spkiPin
                     HasToken    = $hasToken
@@ -471,6 +519,7 @@ try {
                     Computer    = $env:COMPUTERNAME
                     ExitCode    = $exitCode
                     Service     = (Get-Service -Name Vestigo -ErrorAction SilentlyContinue).Status
+                    TlsMode     = $null
                     Healthy     = $false
                     SpkiPin     = $null
                     HasToken    = $false
@@ -483,7 +532,7 @@ try {
             finally {
                 Remove-Item -LiteralPath $msiFile -Force -ErrorAction SilentlyContinue
             }
-        } -ArgumentList $remoteStage, $msiItem.Name, $Features, $Port, $collectToken)
+        } -ArgumentList $remoteStage, $msiItem.Name, $Features, $Port, $TlsMode, $collectToken)
 
         # Reconcile staged sessions against returned results so dropped/failed WinRM dispatches appear in status output.
         $returnedHosts = @{}
@@ -518,6 +567,7 @@ try {
                     Computer    = $s.ComputerName
                     ExitCode    = $null
                     Service     = $null
+                    TlsMode     = $null
                     Healthy     = $false
                     SpkiPin     = $null
                     HasToken    = $false
@@ -533,15 +583,21 @@ try {
     if ($null -ne $StoreSecret) {
         foreach ($row in $rawResults) {
             if ($row.ExitCode -in @(0, 3010) -and -not [string]::IsNullOrEmpty($row.Token)) {
-                if ([string]::IsNullOrEmpty($row.SpkiPin)) {
-                    # Do not store an incomplete vault entry without the SPKI pin; the token stays in appsettings.json so re-running once tls\fingerprint.txt appears completes the pair.
+                if ($row.Healthy -ne $true) {
+                    # Do not update a replacement-style vault entry until the listener passes /health in its effective mode.
+                    $row.VaultStored = $false
+                    $row.Error = 'Vault handoff skipped: listener did not pass /health probe; inspect host before updating vault'
+                    continue
+                }
+                if ($row.TlsMode -ieq 'AutoSelfSigned' -and [string]::IsNullOrEmpty($row.SpkiPin)) {
+                    # Do not store an incomplete TLS vault entry without the SPKI pin; the token stays in appsettings.json so re-running once tls\fingerprint.txt appears completes the pair.
                     $row.VaultStored = $false
                     $row.Error = 'Vault handoff skipped: SPKI fingerprint unavailable; retry after tls\fingerprint.txt is written (token remains in appsettings.json)'
                     continue
                 }
                 try {
                     # Discard callback output so a custom callback cannot leak credentials into the output stream.
-                    & $StoreSecret $row.Computer $row.SpkiPin $row.Token | Out-Null
+                    & $StoreSecret $row.Computer $row.SpkiPin $row.Token $row.TlsMode | Out-Null
                     $row.VaultStored = $true
                 }
                 catch {
@@ -556,22 +612,24 @@ try {
     $allResults += $rawResults
 
     # Emit only non-secret status records; tokens are never written to the output pipeline or console.
-    $allResults | Select-Object Computer, ExitCode, Service, Healthy, SpkiPin, HasToken, VaultStored, LogFile, Error
+    $allResults | Select-Object Computer, ExitCode, Service, TlsMode, Healthy, SpkiPin, HasToken, VaultStored, LogFile, Error
 }
 finally {
     if ($sessions) { Remove-PSSession -Session $sessions }
 }
 ```
 
-Example atomic vault handoff using `Microsoft.PowerShell.SecretManagement` (pass FQDNs in `-ComputerName` so vault keys are fleet-unique, and store the host's token and SPKI pin together as one secret entry so a partial write cannot leave a stale pin):
+Example vault handoff using `Microsoft.PowerShell.SecretManagement` (pass FQDNs in `-ComputerName` so vault keys are fleet-unique; storing `TlsMode` alongside `Token` distinguishes `Off`, `Certificate`, and `AutoSelfSigned`, and `$spkiPin` is stored in the same atomic entry for `AutoSelfSigned` hosts):
 
 ```powershell
 .\Deploy-Vestigo.ps1 -ComputerName lab01.corp.example,lab02.corp.example -MsiPath .\Vestigo-v1.2.3.4.msi -StoreSecret {
-    param($computer, $spkiPin, $token)
-    Set-Secret -Vault OpsVault -Name "vestigo/$computer" -Secret @{
+    param($computer, $spkiPin, $token, $tlsMode)
+    $secret = @{
         Token   = $token
-        SpkiPin = $spkiPin
+        TlsMode = $tlsMode
     }
+    if ($spkiPin) { $secret.SpkiPin = $spkiPin }
+    Set-Secret -Vault OpsVault -Name "vestigo/$computer" -Secret $secret
 }
 ```
 
@@ -601,6 +659,7 @@ Use `ansible.windows.win_package` with explicit `product_id` (or `creates_path` 
     vestigo_msi_dest: C:\Windows\Temp\Vestigo-v1.2.3.4.msi
     vestigo_version: "1.2.3.4"
     vestigo_port: 5098
+    vestigo_tls_mode: "" # leave empty to use the MSI default (plain HTTP / off) on fresh installs and preserve existing TLS on upgrades; set to "off" or "auto" to force a mode
     vestigo_features: >-
       Server,Trace,Files,Environment,System,Power,Logs,EventLog,Services,ScheduledTasks,Jobs,Software
   tasks:
@@ -620,7 +679,7 @@ Use `ansible.windows.win_package` with explicit `product_id` (or `creates_path` 
           VESTIGO_LISTEN_MODE=any
           VESTIGO_PORT={{ vestigo_port }}
           VESTIGO_AUTH_MODE=token
-          VESTIGO_TLS_MODE=auto
+          {{ ('VESTIGO_TLS_MODE=' ~ vestigo_tls_mode) if (vestigo_tls_mode | default('') | length > 0) else '' }}
           VESTIGO_ROOTS_MODE=fixed
           VESTIGO_ROOTS_ACCESS=rwx
 
@@ -635,9 +694,19 @@ Use `ansible.windows.win_package` with explicit `product_id` (or `creates_path` 
       register: vestigo_svc
       failed_when: vestigo_svc.services | length == 0 or vestigo_svc.services[0].state != 'started'
 
+    - name: Read effective TLS mode from appsettings.json
+      ansible.windows.win_powershell:
+        script: |
+          $path = Join-Path $env:ProgramData 'Nefarius Software Solutions\Vestigo\appsettings.json'
+          $cfg = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+          $mode = if ($cfg.Vestigo.Tls -and $cfg.Vestigo.Tls.Mode) { [string]$cfg.Vestigo.Tls.Mode } else { 'Off' }
+          $Ansible.Result = @{ tls_mode = $mode }
+          $Ansible.Changed = $false
+      register: vestigo_effective_tls
+
     - name: Probe local /health endpoint
       ansible.windows.win_uri:
-        url: "https://127.0.0.1:{{ vestigo_port }}/health"
+        url: "{{ 'http' if (vestigo_effective_tls.result.tls_mode | lower) == 'off' else 'https' }}://127.0.0.1:{{ vestigo_port }}/health"
         validate_certs: false
         status_code: 200
 ```
@@ -651,14 +720,14 @@ GPO Software Installation does not let you pass custom `msiexec` command-line pr
 
 ### Golden images, Sysprep, and VM templates
 
-> **Do not clone a VM or OS image containing an already-generated `appsettings.json` token or `tls\server.pfx` without re-keying.** Every clone would share the exact same bearer token and TLS private key/SPKI pin.
+> **Do not clone a VM or OS image containing an already-generated `appsettings.json` token (or `tls\server.pfx` when optional TLS is enabled) without re-keying.** Every clone would share the exact same bearer token (and TLS private key/SPKI pin, if TLS is used).
 
 For VM templates and golden images, use one of these patterns:
 
 1. **Install during first-boot specialization** (recommended): bake only the x64 .NET 10 / ASP.NET Core 10 runtimes into the template, and run the silent Vestigo MSI during `SetupComplete.cmd`, cloudbase-init, or your provisioning step.
 2. **Re-key on specialization** if Vestigo is pre-installed in the image:
    - Stop `Vestigo`.
-   - Delete `%ProgramData%\Nefarius Software Solutions\Vestigo\tls\server.pfx` and `tls\fingerprint.txt` so the clone mints its own ECDSA keypair on first start.
+   - If optional TLS was enabled, delete `%ProgramData%\Nefarius Software Solutions\Vestigo\tls\server.pfx` and `tls\fingerprint.txt` so the clone mints its own ECDSA keypair on first start.
    - Replace `Vestigo:ApiTokens` in `%ProgramData%\Nefarius Software Solutions\Vestigo\appsettings.json` with a freshly generated 32-byte base64url token (or clear `ApiTokens` and re-run a repair/script to generate one), keeping UTF-8 without BOM and the protected ACL.
    - Start `Vestigo`.
 
@@ -708,13 +777,16 @@ External `.NET 10` plugins are never part of the public MSI feature tree. To rol
 
 See [External plugins](plugins.md) for the exact ACL commands, SHA-256 package hashing script, and trust rules.
 
-## TLS, pinning, and client onboarding at scale
+## Client onboarding and optional TLS (power users)
 
-| TLS strategy | Best for | Client configuration |
+For most deployments on internal networks, lab (V)LANs, or behind a VPN, keep `VESTIGO_TLS_MODE=off` (plain HTTP, no TLS) and authenticate with an API token. Reserve full TLS (`auto`, `certificate`, or a reverse proxy) for power users and environments with explicit transport-encryption requirements.
+
+| Transport strategy | Best for | Client configuration |
 | --- | --- | --- |
-| `VESTIGO_TLS_MODE=auto` | Lab networks without an internal CA | Run `vestigo-connect --url https://<host>:5098/mcp --pin <spki-pin>` with `VESTIGO_TOKEN` in the environment. |
-| `VESTIGO_TLS_MODE=certificate` + `VESTIGO_TLS_STORE_THUMBPRINT` | Domain-joined fleets with AD CS / enterprise PKI | Clients trusting the enterprise CA (or `vestigo-connect --ca-cert <ca.pem>`) need no per-host pins. |
-| `VESTIGO_TLS_MODE=off` behind a TLS-terminating reverse proxy | Existing reverse-proxy infrastructure | Proxy `/mcp`, `/files`, `/desktop/shares`, `/system/logon/consent`, and `/_content/MudBlazor/` (CSS/fonts only). **Never proxy `/config`, `/_blazor`, `/_framework`, or `/_content` scripts** — see [Security](security.md#local-configuration). |
+| `VESTIGO_TLS_MODE=off` (**preferred default**) | Internal networks, lab (V)LANs, or behind a VPN | Connect directly to `http://<host>:5098/mcp` with `Authorization: Bearer <token>`. No `vestigo-connect` bridge or SPKI pin required. |
+| `VESTIGO_TLS_MODE=auto` *(power users)* | Untrusted networks without an internal CA where HTTPS is explicitly required | Run `vestigo-connect --url https://<host>:5098/mcp --pin <spki-pin>` with `VESTIGO_TOKEN` in the environment. |
+| `VESTIGO_TLS_MODE=certificate` + `VESTIGO_TLS_STORE_THUMBPRINT` *(power users / enterprise PKI)* | Domain-joined fleets with AD CS / enterprise PKI requiring HTTPS | Clients trusting the enterprise CA (or `vestigo-connect --ca-cert <ca.pem>`) need no per-host pins. |
+| `VESTIGO_TLS_MODE=off` behind a TLS-terminating reverse proxy *(power users)* | Existing reverse-proxy infrastructure | Proxy `/mcp`, `/files`, `/desktop/shares`, `/system/logon/consent`, and `/_content/MudBlazor/` (CSS/fonts only). **Never proxy `/config`, `/_blazor`, `/_framework`, or `/_content` scripts** — see [Security](security.md#local-configuration). |
 
 ### Harvesting SPKI pins in `AutoSelfSigned` mode
 
@@ -756,10 +828,10 @@ To repair files, re-apply protected ProgramData ACLs, and reconcile the firewall
 msiexec /fa Vestigo-v1.2.3.4.msi /qn /norestart /l*v C:\Windows\Temp\vestigo-repair.log
 ```
 
-To change a specific installer-owned setting silently on an already-installed host (for example enabling `AutoSelfSigned` TLS or changing the port), invoke the installed MSI with `REINSTALL=ALL REINSTALLMODE=vomus` and the property to update:
+To change a specific installer-owned setting silently on an already-installed host (for example changing the port, or enabling optional TLS on a power-user host), invoke the installed MSI with `REINSTALL=ALL REINSTALLMODE=vomus` and the property to update:
 
 ```powershell
-msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart REINSTALL=ALL REINSTALLMODE=vomus VESTIGO_TLS_MODE=auto
+msiexec /i Vestigo-v1.2.3.4.msi /qn /norestart REINSTALL=ALL REINSTALLMODE=vomus VESTIGO_PORT=5099
 ```
 
 ### Silent uninstall and full decommission

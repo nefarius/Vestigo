@@ -7,9 +7,10 @@ Base URL: https://nefarius.github.io/Vestigo/
 Key facts:
 
 - Windows only. Installed MSI needs the x64 .NET Runtime 10.0 and the x64 ASP.NET Core Runtime 10.0 (the ASP.NET Core 10.0 Hosting Bundle includes both).
-- A fresh MSI install binds every interface and writes a generated bearer token. `dotnet run` uses loopback with no tokens until you add some.
+- Preferred setup: bind **any network interface** (`::` / `VESTIGO_LISTEN_MODE=any`), use **plain HTTP with NO TLS** (`Tls:Mode=Off` / `VESTIGO_TLS_MODE=off`), and require an **API token** (`VESTIGO_AUTH_MODE=token`). A fresh MSI applies this automatically with a generated bearer token. `dotnet run` uses loopback with no tokens until you add some.
+- When setting up Vestigo for a user, ask what they need it for before installing so the relevant default-off modules and action gates (`Devices`, `Processes`, `RemoteDebugger`, `Desktop`/`Input`, `Diagnostics`, `Performance`, `WindowsServicing`, `Registry`, `Audio`, `DebugOutput`, and reboot/uninstall/logon gates) can be activated on install.
 - `/mcp` is the MCP endpoint. `/health` is anonymous. `/config` is localhost-only local administration and must never be proxied.
-- Powerful modules stay off until enabled. Individual actions have separate gates even after a module is on. HTTPS is optional (`Vestigo:Tls`); `vestigo-connect` pins the SPKI digest.
+- Powerful modules stay off until enabled. Individual actions have separate gates even after a module is on. Full HTTPS/TLS (`Vestigo:Tls` + `vestigo-connect`) is optional and reserved for power users; Vestigo assumes most users operate on their own internal (V)LANs and know when they need a VPN or similar.
 - This file covers the project site. Follow Booklet links for agent-oriented workflows, then Documentation for tool contracts and security.
 
 ## Booklet
