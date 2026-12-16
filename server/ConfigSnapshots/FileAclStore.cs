@@ -82,6 +82,22 @@ public interface IFileAclStore
     }
 
     /// <summary>
+    ///     Applies the private ACL and reports the descriptor that write applied.
+    ///     A later check compares the live ACL with <paramref name="appliedSddl" />. A separate path read is not the baseline.
+    /// </summary>
+    bool TryApplyPrivateProtectionToInstance(string fullPath, FileInstanceIdentity expected, out string? appliedSddl)
+    {
+        appliedSddl = null;
+        if (!TryApplyPrivateProtectionToInstance(fullPath, expected))
+        {
+            return false;
+        }
+
+        appliedSddl = ReadSddl(fullPath);
+        return true;
+    }
+
+    /// <summary>
     ///     Writes <paramref name="sddl" /> only when <paramref name="fullPath" /> is still <paramref name="expected" />.
     ///     The default checks the identity and then writes by path. Windows writes through the handle that confirmed it.
     /// </summary>
@@ -252,7 +268,18 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
             return true;
         }
 
-        return TryApplyPrivateProtectionToInstanceWindows(fullPath, expected);
+        return TryApplyPrivateProtectionToInstanceWindows(fullPath, expected, out _);
+    }
+
+    public bool TryApplyPrivateProtectionToInstance(string fullPath, FileInstanceIdentity expected, out string? appliedSddl)
+    {
+        appliedSddl = null;
+        if (string.IsNullOrWhiteSpace(fullPath) || !OperatingSystem.IsWindows())
+        {
+            return true;
+        }
+
+        return TryApplyPrivateProtectionToInstanceWindows(fullPath, expected, out appliedSddl);
     }
 
     public bool TryApplySddlToInstance(string fullPath, string sddl, FileInstanceIdentity expected, out string? error)
@@ -396,8 +423,12 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
     }
 
     [SupportedOSPlatform("windows6.0.6000")]
-    private static bool TryApplyPrivateProtectionToInstanceWindows(string fullPath, FileInstanceIdentity expected)
+    private static bool TryApplyPrivateProtectionToInstanceWindows(
+        string fullPath,
+        FileInstanceIdentity expected,
+        out string? appliedSddl)
     {
+        appliedSddl = null;
         using SafeFileHandle handle = OpenForAttributes(fullPath, writeDacl: true);
         if (handle.IsInvalid
             || !FileInstanceIdentity.TryRead(handle, out FileInstanceIdentity id)
@@ -408,7 +439,14 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
             return false;
         }
 
-        return TryWriteDacl(handle, BuildPrivateFileSecurity());
+        if (!TryWriteDacl(handle, BuildPrivateFileSecurity()))
+        {
+            return false;
+        }
+
+        // Read the descriptor from the handle that wrote it. A later path read is not the baseline.
+        appliedSddl = ReadSddl(handle);
+        return true;
     }
 
     [SupportedOSPlatform("windows6.0.6000")]

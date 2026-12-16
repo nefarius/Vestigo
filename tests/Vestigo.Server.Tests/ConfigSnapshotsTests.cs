@@ -830,6 +830,49 @@ public sealed class ConfigSnapshotsTests : IDisposable
     }
 
     [Fact]
+    public async Task PurgeExpired_RetiresBackupsWhoseNamesDifferByATrailingPeriod()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Windows removes trailing periods from directory names.");
+        }
+
+        Write("app.json", "v1"u8.ToArray());
+        using ConfigSnapshotManager manager = Manager();
+        Ok(await manager.CreateAsync(
+            "cfg",
+            [Alias("app.json")],
+            ttlMinutes: 120,
+            overwrite: false,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        _clock.Advance(TimeSpan.FromMinutes(10));
+        Write("app.json", "v2"u8.ToArray());
+        Ok(await manager.CreateAsync(
+            "cfg.",
+            [Alias("app.json")],
+            ttlMinutes: 120,
+            overwrite: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Single(Directory.GetDirectories(_store, ".replacing-cfg.-*"));
+
+        _clock.Advance(TimeSpan.FromMinutes(10));
+        Write("app.json", "v3"u8.ToArray());
+        Ok(await manager.CreateAsync(
+            "cfg",
+            [Alias("app.json")],
+            ttlMinutes: 5,
+            overwrite: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Empty(Directory.GetDirectories(_store, ".replacing-cfg.-*"));
+
+        _clock.Advance(TimeSpan.FromMinutes(10));
+        Assert.Equal(1, manager.PurgeExpired());
+        Assert.Empty(Directory.GetDirectories(_store, ".replacing-*"));
+        Assert.Empty(Ok(manager.List()));
+    }
+
+    [Fact]
     public async Task Restore_WithRestorePermissions_AppliesSddlToProtectedStageBeforeCommit()
     {
         string file = Write("secret.txt", "top-secret"u8.ToArray());
@@ -1983,8 +2026,49 @@ public sealed class ConfigSnapshotsTests : IDisposable
         ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
         Assert.Equal("conflict", item.Status);
         Assert.Contains("permissions changed after they were prepared", item.Error);
+        Assert.Contains("no longer the temporary restriction", item.Error);
+        Assert.Equal("modified-secret", File.ReadAllText(file));
+        Assert.Equal(widenedAgainSddl, _acl.ReadSddl(file));
+    }
+
+    [Fact]
+    public async Task Restore_WithRestorePermissions_RestoresAclWhenRestrictedDescriptorCannotBeRead()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-acl-blank",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        byte[] modified = "modified-secret"u8.ToArray();
+        File.WriteAllBytes(file, modified);
+        _acl.Set("secret.txt", widenedSddl);
+        _acl.ReturnBlankPrivateDescriptor = true;
+
+        ConfigSnapshotRestoreResult restored = Ok(await Manager().RestoreAsync(
+            "sec-acl-blank",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string> { [Alias("secret.txt")] = Sha(modified) },
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("failed", item.Status);
+        Assert.Contains("could not be read after they were restricted", item.Error);
         Assert.Equal("modified-secret", File.ReadAllText(file));
         Assert.Equal(widenedSddl, _acl.ReadSddl(file));
+        Assert.Contains(file, _acl.PrivateProtectedPaths);
     }
 
     [Fact]
@@ -2008,10 +2092,25 @@ public sealed class ConfigSnapshotsTests : IDisposable
 
         File.WriteAllBytes(path, "appeared"u8.ToArray());
         File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
+        string probe = Path.Combine(_root, "probe-delete.txt");
+        File.WriteAllBytes(probe, "probe"u8.ToArray());
         UnixFileMode mode = File.GetUnixFileMode(_root);
         File.SetUnixFileMode(_root, mode & ~UnixFileMode.UserWrite);
         try
         {
+            try
+            {
+                File.Delete(probe);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+
+            if (!File.Exists(probe))
+            {
+                Assert.Skip("This process can delete a file in a directory without write permission.");
+            }
+
             ConfigSnapshotRestoreResult restored = Ok(await Manager().RestoreAsync(
                 "absent-ro",
                 paths: null,
@@ -2032,6 +2131,11 @@ public sealed class ConfigSnapshotsTests : IDisposable
             if (File.Exists(path))
             {
                 File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
+            }
+
+            if (File.Exists(probe))
+            {
+                File.Delete(probe);
             }
         }
     }
@@ -2361,6 +2465,8 @@ public sealed class ConfigSnapshotsTests : IDisposable
 
         public Action<string>? OnPrivateProtection { get; set; }
 
+        public bool ReturnBlankPrivateDescriptor { get; set; }
+
         public void Set(string fileName, string? sddl) => _sddl[fileName] = sddl;
 
         public string? ReadSddl(string fullPath)
@@ -2406,6 +2512,24 @@ public sealed class ConfigSnapshotsTests : IDisposable
                 _sddl[Path.GetFileName(fullPath)] = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
             }
 
+            return true;
+        }
+
+        public bool TryApplyPrivateProtectionToInstance(string fullPath, FileInstanceIdentity expected, out string? appliedSddl)
+        {
+            appliedSddl = null;
+            if (!((IFileAclStore)this).TryApplyPrivateProtectionToInstance(fullPath, expected))
+            {
+                return false;
+            }
+
+            if (ReturnBlankPrivateDescriptor &&
+                !Path.GetFileName(fullPath).StartsWith(".vestigo-upload-", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            appliedSddl = _sddl.TryGetValue(Path.GetFileName(fullPath), out string? sddl) ? sddl : null;
             return true;
         }
     }

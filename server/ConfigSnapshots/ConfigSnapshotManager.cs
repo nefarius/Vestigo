@@ -1080,22 +1080,26 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                             "The existing file has another name, so its permissions were not changed.");
                                     }
 
-                                    if (!_acl.TryApplyPrivateProtectionToInstance(entry.FullPath, observedIdentity))
+                                    if (!_acl.TryApplyPrivateProtectionToInstance(
+                                            entry.FullPath,
+                                            observedIdentity,
+                                            out string? appliedSddl))
                                     {
                                         return Task.FromResult<string?>(
                                             "The existing file could not be restricted before replacement.");
                                     }
 
-                                    preparedSddl = _acl.ReadSddl(entry.FullPath);
+                                    // The write succeeded. Record rollback before using the returned descriptor,
+                                    // so a blank descriptor still restores the ACL observed before the restriction.
+                                    restrictedSddl = currentSddl;
+                                    restrictedIdentity = observedIdentity;
+                                    targetRestricted = true;
+                                    preparedSddl = appliedSddl;
                                     if (string.IsNullOrWhiteSpace(preparedSddl))
                                     {
                                         return Task.FromResult<string?>(
                                             "The existing file's permissions could not be read after they were restricted.");
                                     }
-
-                                    restrictedSddl = currentSddl;
-                                    restrictedIdentity = observedIdentity;
-                                    targetRestricted = true;
                                 }
                             }
                             else
@@ -1142,7 +1146,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 }
                 catch (OperationCanceledException)
                 {
-                    if (targetRestricted)
+                    if (targetRestricted && TemporaryRestrictionStillCurrent(entry.FullPath, preparedSddl))
                     {
                         TryRestoreObservedSddl(entry.FullPath, restrictedSddl, restrictedIdentity);
                     }
@@ -1154,7 +1158,13 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     string? error = deployed.Error;
                     if (targetRestricted)
                     {
-                        error = DescribeRestrictedFailure(entry, restrictedSddl, restrictedIdentity, error, commitFailure);
+                        error = DescribeRestrictedFailure(
+                            entry,
+                            restrictedSddl,
+                            restrictedIdentity,
+                            preparedSddl,
+                            error,
+                            commitFailure);
                     }
                     else if (protectStage && commitFailure?.Disposition == DeployCommitDisposition.SnapshotPublished)
                     {
@@ -2327,6 +2337,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         SnapshotFileEntry entry,
         string? restrictedSddl,
         FileInstanceIdentity? restrictedIdentity,
+        string? preparedSddl,
         string? error,
         DeployCommitReport? report)
     {
@@ -2350,6 +2361,15 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             string? noted = string.Equals(rollbackPath, entry.FullPath, StringComparison.OrdinalIgnoreCase)
                 ? error
                 : AppendNote(error, $"The original file remains at '{rollbackPath}'.");
+            // An owner can tighten the ACL after the temporary restriction. Writing the saved ACL back
+            // would undo that decision, so roll back only while the temporary restriction is still current.
+            if (!TemporaryRestrictionStillCurrent(rollbackPath, preparedSddl))
+            {
+                return AppendNote(
+                    noted,
+                    "The previous permissions were not restored because the file's permissions are no longer the temporary restriction.");
+            }
+
             return TryRestoreObservedSddl(rollbackPath, restrictedSddl, restrictedIdentity)
                 ? noted
                 : AppendNote(noted, "The existing file's permissions were narrowed and could not be restored.");
@@ -2507,6 +2527,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             return false;
         }
     }
+
+    private bool TemporaryRestrictionStillCurrent(string path, string? preparedSddl) =>
+        string.IsNullOrWhiteSpace(preparedSddl) || SddlEqual(preparedSddl, _acl.ReadSddl(path));
 
     private static bool SddlEqual(string? left, string? right) =>
         string.Equals(left?.Trim(), right?.Trim(), StringComparison.OrdinalIgnoreCase);
@@ -2835,10 +2858,11 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 continue;
             }
 
-            if (!groups.TryGetValue(parsed!, out List<string>? list))
+            string key = SnapshotNameKey(parsed!);
+            if (!groups.TryGetValue(key, out List<string>? list))
             {
                 list = [];
-                groups[parsed!] = list;
+                groups[key] = list;
             }
 
             list.Add(backup);
@@ -2952,10 +2976,13 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         return newest is not null;
     }
 
+    private static string SnapshotNameKey(string name) =>
+        OperatingSystem.IsWindows() ? name.TrimEnd('.') : name;
+
     private static bool SameSnapshotName(string left, string right) =>
         string.Equals(
-            left,
-            right,
+            SnapshotNameKey(left),
+            SnapshotNameKey(right),
             OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     private string ReplacingBackupDirectory(string name) =>
