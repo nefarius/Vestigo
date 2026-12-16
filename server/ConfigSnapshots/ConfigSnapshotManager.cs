@@ -890,7 +890,24 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
 
         bool clearedReadOnly = false;
+        FileInstanceIdentity? clearedReadOnlyInstance = null;
         bool committed = false;
+        bool ClearTrackedReadOnly(string path)
+        {
+            if (!ClearReadOnly(path))
+            {
+                return false;
+            }
+
+            clearedReadOnly = true;
+            if (FileInstanceIdentity.TryRead(path, out FileInstanceIdentity cleared))
+            {
+                clearedReadOnlyInstance = cleared;
+            }
+
+            return true;
+        }
+
         try
         {
             if (!entry.Existed)
@@ -912,7 +929,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     }
                 }
 
-                clearedReadOnly = ClearReadOnly(entry.FullPath);
+                ClearTrackedReadOnly(entry.FullPath);
                 File.Delete(entry.FullPath);
                 committed = true;
                 return await FinishAsync(entry, "deleted", false, null, verify, cancellationToken).ConfigureAwait(false);
@@ -927,6 +944,25 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 return await FinishAsync(entry, "unchanged", false, live.Sha256, verify, cancellationToken).ConfigureAwait(false);
             }
 
+            bool stagedPermissionsApplied = false;
+            bool replacedExisting = false;
+            FileInstanceIdentity? publishedInstance = null;
+            if (contentMatches
+                && restorePermissions
+                && !string.IsNullOrEmpty(entry.Sddl)
+                && !SddlEqual(entry.Sddl, live.Sddl)
+                && !SoleName(entry.FullPath))
+            {
+                return Item(
+                    entry,
+                    "failed",
+                    false,
+                    false,
+                    live.Sha256,
+                    "The existing file has another name, so its permissions were not changed.",
+                    []);
+            }
+
             if (!contentMatches)
             {
                 OperationResult<string> blob = await ValidateBlobAsync(snapshotDirectory, entry, cancellationToken)
@@ -938,13 +974,30 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
                 if (live.Exists)
                 {
-                    clearedReadOnly = ClearReadOnly(entry.FullPath);
+                    ClearTrackedReadOnly(entry.FullPath);
                 }
 
+                bool protectStage = restorePermissions && !string.IsNullOrEmpty(entry.Sddl);
+                bool targetRestricted = false;
+                string? restrictedSddl = null;
+                FileInstanceIdentity? restrictedIdentity = null;
+                FileInstanceIdentity? preparedIdentity = null;
+                string? preparedSddl = null;
+                bool preparedAbsent = false;
+                DeployCommitReport? commitFailure = null;
                 await using FileStream stream = OpenRead(blob.Value!);
-                OperationResult<DeployResult> deployed = await _deployer.DeployAsync(
+                string? expectedToken = guard ? LookupExpected(expectedCurrentHashes!, entry)?.Trim() : null;
+                bool rejectIfPresent = string.Equals(expectedToken, AbsentToken, StringComparison.OrdinalIgnoreCase);
+                OperationResult<DeployResult> deployed;
+                try
+                {
+                    deployed = await _deployer.DeployAsync(
                     stream,
-                    new DeployRequest(entry.FullPath, Overwrite: true, ExpectedSha256: entry.Sha256),
+                    new DeployRequest(
+                        entry.FullPath,
+                        Overwrite: true,
+                        ExpectedSha256: entry.Sha256,
+                        RejectIfPresent: rejectIfPresent),
                     cancellationToken,
                     guard
                         ? async token =>
@@ -966,14 +1019,184 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                 ? null
                                 : "Current content does not match expectedCurrentHashes.";
                         }
+                        : null,
+                    createStagedFile: protectStage ? _acl.CreateProtectedStageFile : null,
+                    prepareStagedBeforeCommit: protectStage
+                        ? (stagedPath, _) =>
+                        {
+                            TryApplyLastWriteUtc(stagedPath, entry.LastWriteUtc);
+                            // Prove the captured SDDL on an empty file. The populated stage keeps the
+                            // private DACL, so captured readers cannot open the snapshot bytes early.
+                            string? proved = ProveCapturedSddl(stagedPath, entry.Sddl!);
+                            if (proved is not null)
+                            {
+                                return Task.FromResult<string?>(proved);
+                            }
+
+                            if (rejectIfPresent)
+                            {
+                                // This restore has no authority to replace a file that was absent at
+                                // confirmation, so it does not change that file's permissions either.
+                                stagedPermissionsApplied = true;
+                                return Task.FromResult<string?>(null);
+                            }
+
+                            if (File.Exists(entry.FullPath))
+                            {
+                                OperationResult<TargetFile> authorized = ResolveTarget(entry.RequestedPath);
+                                if (!authorized.Success
+                                    || !SamePath(authorized.Value!.FullPath, entry.FullPath)
+                                    || IsReparse(entry.FullPath))
+                                {
+                                    return Task.FromResult<string?>(
+                                        "The existing file is no longer the captured path, so its permissions were not changed.");
+                                }
+
+                                // Read the ACL and the file identity together, immediately before the
+                                // restriction. The ACL from the start of the restore may already have changed.
+                                _acl.TryReadSddlAndIdentity(
+                                    entry.FullPath,
+                                    out string? currentSddl,
+                                    out FileInstanceIdentity? currentIdentity);
+                                if (string.IsNullOrWhiteSpace(currentSddl))
+                                {
+                                    return Task.FromResult<string?>(
+                                        "The existing file's permissions could not be read before replacement.");
+                                }
+
+                                if (currentIdentity is not { } observedIdentity)
+                                {
+                                    return Task.FromResult<string?>(
+                                        "The existing file could not be identified before replacement.");
+                                }
+
+                                preparedIdentity = observedIdentity;
+                                preparedSddl = currentSddl;
+                                if (!SddlEqual(entry.Sddl, currentSddl))
+                                {
+                                    if (!FileInstanceIdentity.TryGetLinkCount(entry.FullPath, out int links) || links != 1)
+                                    {
+                                        return Task.FromResult<string?>(
+                                            "The existing file has another name, so its permissions were not changed.");
+                                    }
+
+                                    if (!_acl.TryApplyPrivateProtectionToInstance(
+                                            entry.FullPath,
+                                            observedIdentity,
+                                            currentSddl,
+                                            out string? appliedSddl))
+                                    {
+                                        return Task.FromResult<string?>(
+                                            "The existing file could not be restricted before replacement.");
+                                    }
+
+                                    // The write succeeded. Record rollback before using the returned descriptor.
+                                    // A blank descriptor cannot prove the temporary ACL, so it is not written back.
+                                    restrictedSddl = currentSddl;
+                                    restrictedIdentity = observedIdentity;
+                                    targetRestricted = true;
+                                    preparedSddl = appliedSddl;
+                                    if (string.IsNullOrWhiteSpace(preparedSddl))
+                                    {
+                                        return Task.FromResult<string?>(
+                                            "The existing file's permissions could not be read after they were restricted.");
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                preparedAbsent = true;
+                            }
+
+                            stagedPermissionsApplied = true;
+                            return Task.FromResult<string?>(null);
+                        }
+                        : null,
+                    beforeCleanupStagedFile: protectStage
+                        ? (path, id) =>
+                        {
+                            if (id is { } expected)
+                            {
+                                _acl.TryApplyPrivateProtectionToInstance(path, expected);
+                            }
+                        }
+                        : null,
+                    reportCommitFailure: report => commitFailure = report,
+                    confirmPreparedTarget: protectStage
+                        ? () =>
+                        {
+                            if (preparedIdentity is { } expected)
+                            {
+                                if (!File.Exists(entry.FullPath)
+                                    || !FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity now)
+                                    || now != expected)
+                                {
+                                    return "The existing file changed after its permissions were prepared, so it was left unchanged.";
+                                }
+
+                                return SddlEqual(preparedSddl, _acl.ReadSddl(entry.FullPath))
+                                    ? null
+                                    : "The existing file's permissions changed after they were prepared, so it was left unchanged.";
+                            }
+
+                            return preparedAbsent && File.Exists(entry.FullPath)
+                                ? "The target appeared after its permissions were prepared and was left unchanged."
+                                : null;
+                        }
                         : null).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    if (targetRestricted
+                        && TemporaryRestrictionStillCurrent(entry.FullPath, preparedSddl))
+                    {
+                        TryRestoreObservedSddl(entry.FullPath, restrictedSddl, restrictedIdentity, preparedSddl);
+                    }
+
+                    throw;
+                }
                 if (!deployed.Success)
                 {
+                    string? error = deployed.Error;
+                    if (targetRestricted)
+                    {
+                        error = DescribeRestrictedFailure(
+                            entry,
+                            restrictedSddl,
+                            restrictedIdentity,
+                            preparedSddl,
+                            error,
+                            commitFailure);
+                    }
+                    else if (protectStage && commitFailure?.Disposition == DeployCommitDisposition.SnapshotPublished)
+                    {
+                        // The live ACL already matched, so the file was not narrowed, but the staged
+                        // bytes were published with the private ACL. Put the captured ACL on that file.
+                        error = DescribePublishedPermissions(entry, error, commitFailure);
+                    }
+
                     string status = deployed.ErrorCode == "conflict" ? "conflict" : "failed";
-                    return Item(entry, status, false, false, live.Sha256, deployed.Error, []);
+                    return Item(entry, status, false, false, live.Sha256, error, []);
                 }
 
+                replacedExisting = deployed.Value!.ReplacedExisting;
+                publishedInstance = deployed.Value.PublishedInstance;
+                // The deployer already finished. Leave read-only cleanup off this path until the
+                // published instance is confirmed, including when permissions are not being restored.
                 committed = true;
+                if (publishedInstance is { } expected
+                    && (!FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity publishedNow)
+                        || publishedNow != expected))
+                {
+                    return Item(
+                        entry,
+                        "failed",
+                        false,
+                        false,
+                        null,
+                        "The deployment finished, but the file at the path is not the staged file. Its permissions were not changed, and the path was not rolled back.",
+                        []);
+                }
             }
             else
             {
@@ -989,31 +1212,42 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     }
                 }
 
-                clearedReadOnly = ClearReadOnly(entry.FullPath);
+                ClearTrackedReadOnly(entry.FullPath);
                 committed = true;
             }
 
             // Last-write time is applied before read-only attributes. Setting it on a read-only file fails.
-            bool timestampOk = TryApplyLastWriteUtc(entry.FullPath, entry.LastWriteUtc);
+            bool timestampOk = stagedPermissionsApplied && LastWriteMatches(entry.LastWriteUtc, File.GetLastWriteTimeUtc(entry.FullPath))
+                ? true
+                : TryApplyLastWriteUtc(entry.FullPath, entry.LastWriteUtc);
             bool attributesOk = TryApplyAttributes(entry.FullPath, entry.Attributes);
             bool permissionsRestored = false;
             string? permissionNote = null;
             if (restorePermissions && !string.IsNullOrEmpty(entry.Sddl))
             {
-                try
+                if (stagedPermissionsApplied && !SoleName(entry.FullPath))
                 {
-                    permissionsRestored = _acl.TryApplySddl(entry.FullPath, entry.Sddl, out string? aclError);
-                    if (!permissionsRestored)
-                    {
-                        permissionNote = string.IsNullOrWhiteSpace(aclError)
-                            ? "Captured permissions could not be restored."
-                            : aclError;
-                    }
+                    permissionNote = "The published file has another name, so its permissions were not changed.";
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                else if (stagedPermissionsApplied && !replacedExisting
+                    && publishedInstance is { } created
+                    && FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity stillCreated)
+                    && stillCreated == created
+                    && SddlEqual(entry.Sddl, _acl.ReadSddl(entry.FullPath)))
                 {
-                    permissionsRestored = false;
-                    permissionNote = "Captured permissions could not be restored.";
+                    permissionsRestored = true;
+                }
+                else if (stagedPermissionsApplied)
+                {
+                    permissionNote = ApplyPublishedSddl(entry, publishedInstance, privateFallback: true, out permissionsRestored);
+                }
+                else if (!FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity current))
+                {
+                    permissionNote = "The published file could not be identified, so its permissions were not changed.";
+                }
+                else
+                {
+                    permissionNote = ApplyPublishedSddl(entry, current, privateFallback: false, out permissionsRestored);
                 }
             }
 
@@ -1034,9 +1268,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
         finally
         {
-            if (clearedReadOnly && !committed && File.Exists(entry.FullPath))
+            if (clearedReadOnly && !committed)
             {
-                RestoreReadOnly(entry.FullPath);
+                RestoreReadOnlyIfSameInstance(entry.FullPath, clearedReadOnlyInstance);
             }
         }
     }
@@ -1156,6 +1390,13 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             }
 
             if (manifest.ExpiresUtc > now)
+            {
+                continue;
+            }
+
+            string directoryName = Path.GetFileName(directory);
+            if (!TryRetireReplacingBackups(manifest.Name) ||
+                (!SameSnapshotName(manifest.Name, directoryName) && !TryRetireReplacingBackups(directoryName)))
             {
                 continue;
             }
@@ -1526,6 +1767,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                full.StartsWith(root + Path.DirectorySeparatorChar, PathComparison);
     }
 
+    /// <summary>Optional test hook overriding directory deletion to simulate locked backup retirement failures.</summary>
+    internal Func<string, bool>? DeleteTreeOverride { get; init; }
+
     private bool TryDeleteTree(string directory)
     {
         try
@@ -1535,6 +1779,11 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             {
                 _logger?.LogWarning("Refusing to delete snapshot directory that is not a real child of the store");
                 return false;
+            }
+
+            if (DeleteTreeOverride is not null)
+            {
+                return DeleteTreeOverride(full);
             }
 
             Directory.Delete(full, recursive: true);
@@ -2086,8 +2335,214 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                (leftFlags & RestoredAttributes) == (rightFlags & RestoredAttributes);
     }
 
-    private static bool SddlEqual(string? left, string? right) =>
-        string.Equals(left?.Trim(), right?.Trim(), StringComparison.OrdinalIgnoreCase);
+    private string? DescribeRestrictedFailure(
+        SnapshotFileEntry entry,
+        string? restrictedSddl,
+        FileInstanceIdentity? restrictedIdentity,
+        string? preparedSddl,
+        string? error,
+        DeployCommitReport? report)
+    {
+        // Identity, not the path or a change in length or timestamp, decides which ACL is safe to write.
+        // A locked original cannot be opened again; that case still rolls back when the deployer did not
+        // observe a different file.
+        DeployCommitDisposition? disposition = report?.Disposition;
+        FileInstanceIdentity? reported = report?.Instance;
+        if (disposition is null || disposition == DeployCommitDisposition.OriginalRemains)
+        {
+            string rollbackPath = report?.Location is { Length: > 0 } retained ? retained : entry.FullPath;
+            if (!OriginalInstanceRemains(rollbackPath, restrictedIdentity, reported))
+            {
+                return AppendNote(
+                    error,
+                    string.Equals(rollbackPath, entry.FullPath, StringComparison.OrdinalIgnoreCase)
+                        ? "The previous permissions were not restored because the original file is no longer the one at that path."
+                        : $"The previous permissions were not restored. The original file was not confirmed at '{rollbackPath}'.");
+            }
+
+            string? noted = string.Equals(rollbackPath, entry.FullPath, StringComparison.OrdinalIgnoreCase)
+                ? error
+                : AppendNote(error, $"The original file remains at '{rollbackPath}'.");
+            // An owner can tighten the ACL after the temporary restriction. Writing the saved ACL back
+            // would undo that decision, so the write itself requires the temporary restriction to still
+            // be current on the handle that writes.
+            if (!TemporaryRestrictionStillCurrent(rollbackPath, preparedSddl))
+            {
+                return AppendNote(
+                    noted,
+                    "The previous permissions were not restored because the file's permissions are no longer the temporary restriction.");
+            }
+
+            return TryRestoreObservedSddl(rollbackPath, restrictedSddl, restrictedIdentity, preparedSddl)
+                ? noted
+                : AppendNote(
+                    noted,
+                    "The previous permissions were not restored because the file's permissions are no longer the temporary restriction.");
+        }
+
+        if (disposition == DeployCommitDisposition.SnapshotPublished)
+        {
+            if (reported is not { } published || !PublishedInstanceRemains(entry.FullPath, restrictedIdentity, published))
+            {
+                return AppendNote(
+                    error,
+                    "The published file could not be confirmed, so its permissions were not changed.");
+            }
+
+            bool captured = TryRestoreObservedSddl(entry.FullPath, entry.Sddl, published);
+            return AppendNote(
+                error,
+                captured
+                    ? "The snapshot bytes are in place. The previous widened permissions were not restored."
+                    : "The snapshot bytes are in place with restricted permissions; the captured permissions could not be applied.");
+        }
+
+        return AppendNote(
+            error,
+            "The previous permissions were not restored because the original file is no longer the one at that path.");
+    }
+
+    private string DescribePublishedPermissions(
+        SnapshotFileEntry entry,
+        string? error,
+        DeployCommitReport? report)
+    {
+        if (report?.Instance is not { } published || !PublishedInstanceRemains(entry.FullPath, previous: null, published))
+        {
+            return AppendNote(error, "The published file could not be confirmed, so its permissions were not changed.");
+        }
+
+        bool captured = TryRestoreObservedSddl(entry.FullPath, entry.Sddl, published);
+        return AppendNote(
+            error,
+            captured
+                ? "The snapshot bytes are in place with the captured permissions."
+                : "The snapshot bytes are in place with restricted permissions; the captured permissions could not be applied.");
+    }
+
+    private static bool OriginalInstanceRemains(
+        string path,
+        FileInstanceIdentity? expected,
+        FileInstanceIdentity? reported)
+    {
+        if (expected is not { } pinned)
+        {
+            return false;
+        }
+
+        if (FileInstanceIdentity.TryRead(path, out FileInstanceIdentity now))
+        {
+            return now == pinned && (reported is null || reported == pinned);
+        }
+
+        return reported is null || reported == pinned;
+    }
+
+    private static bool PublishedInstanceRemains(
+        string path,
+        FileInstanceIdentity? previous,
+        FileInstanceIdentity? published)
+    {
+        if (published is not { } staged || (previous is { } prior && prior == staged))
+        {
+            return false;
+        }
+
+        return FileInstanceIdentity.TryRead(path, out FileInstanceIdentity now) && now == staged;
+    }
+
+    private static string AppendNote(string? error, string note) =>
+        string.IsNullOrWhiteSpace(error) ? note : error + " " + note;
+
+    private static bool SoleName(string path) =>
+        FileInstanceIdentity.TryGetLinkCount(path, out int links) && links == 1;
+
+    private string? ApplyPublishedSddl(
+        SnapshotFileEntry entry,
+        FileInstanceIdentity? published,
+        bool privateFallback,
+        out bool restored)
+    {
+        restored = false;
+        if (published is not { } expected)
+        {
+            return "The published file could not be identified, so its permissions were not changed.";
+        }
+
+        try
+        {
+            restored = _acl.TryApplySddlToInstance(entry.FullPath, entry.Sddl!, expected, out string? aclError);
+            if (restored)
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(aclError)
+                && aclError.Contains("another name", StringComparison.Ordinal))
+            {
+                return aclError;
+            }
+
+            if (!privateFallback)
+            {
+                return string.IsNullOrWhiteSpace(aclError)
+                    ? "Captured permissions could not be restored."
+                    : aclError;
+            }
+
+            return _acl.TryApplyPrivateProtectionToInstance(entry.FullPath, expected)
+                ? "Captured permissions could not be restored. The private permissions remain."
+                : "Captured permissions could not be restored, and the private permissions could not be applied.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            restored = false;
+            return "Captured permissions could not be restored.";
+        }
+    }
+
+    private string? ProveCapturedSddl(string stagedPath, string sddl)
+    {
+        string? directory = Path.GetDirectoryName(stagedPath);
+        if (directory is null)
+        {
+            return "Captured permissions could not be restored.";
+        }
+
+        return _acl.TryProveCapturedSddl(directory, sddl, out string? error)
+            ? null
+            : string.IsNullOrWhiteSpace(error)
+                ? "Captured permissions could not be restored."
+                : error;
+    }
+
+    private bool TryRestoreObservedSddl(
+        string fullPath,
+        string? sddl,
+        FileInstanceIdentity? expected,
+        string? onlyIfCurrentSddl = null)
+    {
+        if (string.IsNullOrWhiteSpace(sddl) || expected is not { } pinned)
+        {
+            return false;
+        }
+
+        try
+        {
+            return onlyIfCurrentSddl is null
+                ? _acl.TryApplySddlToInstance(fullPath, sddl, pinned, out _)
+                : _acl.TryApplySddlToInstance(fullPath, sddl, pinned, onlyIfCurrentSddl, out _);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private bool TemporaryRestrictionStillCurrent(string path, string? preparedSddl) =>
+        !string.IsNullOrWhiteSpace(preparedSddl) && SddlEqual(preparedSddl, _acl.ReadSddl(path));
+
+    private bool SddlEqual(string? left, string? right) => _acl.SameDiscretionaryAcl(left, right);
 
     private static bool TryApplyAttributes(string path, string? stored)
     {
@@ -2127,6 +2582,19 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             // The deployer reports a locked or read-only target itself.
             return false;
         }
+    }
+
+    private static void RestoreReadOnlyIfSameInstance(string path, FileInstanceIdentity? expected)
+    {
+        if (expected is not { } pinned
+            || !File.Exists(path)
+            || !FileInstanceIdentity.TryRead(path, out FileInstanceIdentity now)
+            || now != pinned)
+        {
+            return;
+        }
+
+        RestoreReadOnly(path);
     }
 
     private static void RestoreReadOnly(string path)
@@ -2400,10 +2868,11 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 continue;
             }
 
-            if (!groups.TryGetValue(parsed!, out List<string>? list))
+            string key = SnapshotNameKey(parsed!);
+            if (!groups.TryGetValue(key, out List<string>? list))
             {
                 list = [];
-                groups[parsed!] = list;
+                groups[key] = list;
             }
 
             list.Add(backup);
@@ -2517,10 +2986,13 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         return newest is not null;
     }
 
+    private static string SnapshotNameKey(string name) =>
+        OperatingSystem.IsWindows() ? name.TrimEnd('.') : name;
+
     private static bool SameSnapshotName(string left, string right) =>
         string.Equals(
-            left,
-            right,
+            SnapshotNameKey(left),
+            SnapshotNameKey(right),
             OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     private string ReplacingBackupDirectory(string name) =>
