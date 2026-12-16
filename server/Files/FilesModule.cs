@@ -137,7 +137,7 @@ public sealed class FilesModule : VestigoModule
             new DeployRequest(check.FullPath!, overwrite, deferToReboot, max, expected),
             context.RequestAborted);
         return result.Success
-            ? (Results.Json(result.Value), true)
+            ? (Results.Json(UploadCommitResponse.From(result.Value!)), true)
             : (Problem(result.ErrorCode!, result.Error!), false);
     }
 
@@ -243,6 +243,20 @@ public sealed class FilesModule : VestigoModule
 
         PathCheck check = roots.Resolve($"{root}:{path}", access);
         return check.Success ? FileAccessGuard.Validate(check) : check;
+    }
+
+    /// <summary>Documented PUT /files body. Publication identity stays inside the deployer.</summary>
+    private sealed record UploadCommitResponse(
+        string FullPath,
+        long Size,
+        string Sha256,
+        bool ReplacedExisting,
+        bool RebootRequired,
+        string? AsideFile,
+        string? AsideCleanup)
+    {
+        public static UploadCommitResponse From(DeployResult result) =>
+            new(result.FullPath, result.Size, result.Sha256, result.ReplacedExisting, result.RebootRequired, result.AsideFile, result.AsideCleanup);
     }
 
     private static IResult Problem(string code, string message)

@@ -832,6 +832,7 @@ public class FilesEndpointTests : IDisposable
         Assert.Equal(Convert.ToHexString(SHA256.HashData("hello world"u8)), json.RootElement.GetProperty("sha256").GetString());
         Assert.False(json.RootElement.GetProperty("replacedExisting").GetBoolean());
         Assert.False(json.RootElement.GetProperty("rebootRequired").GetBoolean());
+        Assert.False(json.RootElement.TryGetProperty("publishedInstance", out _));
         Assert.Equal("hello world", File.ReadAllText(Path.Combine(_work, "bin", "x.sys")));
     }
 

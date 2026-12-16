@@ -964,11 +964,16 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 bool targetRestricted = false;
                 string? restrictedSddl = null;
                 FileInstanceIdentity? restrictedIdentity = null;
+                FileInstanceIdentity? preparedIdentity = null;
+                bool preparedAbsent = false;
                 DeployCommitReport? commitFailure = null;
                 await using FileStream stream = OpenRead(blob.Value!);
                 string? expectedToken = guard ? LookupExpected(expectedCurrentHashes!, entry)?.Trim() : null;
                 bool rejectIfPresent = string.Equals(expectedToken, AbsentToken, StringComparison.OrdinalIgnoreCase);
-                OperationResult<DeployResult> deployed = await _deployer.DeployAsync(
+                OperationResult<DeployResult> deployed;
+                try
+                {
+                    deployed = await _deployer.DeployAsync(
                     stream,
                     new DeployRequest(
                         entry.FullPath,
@@ -1035,20 +1040,21 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                     entry.FullPath,
                                     out string? currentSddl,
                                     out FileInstanceIdentity? currentIdentity);
+                                if (string.IsNullOrWhiteSpace(currentSddl))
+                                {
+                                    return Task.FromResult<string?>(
+                                        "The existing file's permissions could not be read before replacement.");
+                                }
+
+                                if (currentIdentity is not { } observedIdentity)
+                                {
+                                    return Task.FromResult<string?>(
+                                        "The existing file could not be identified before replacement.");
+                                }
+
+                                preparedIdentity = observedIdentity;
                                 if (!SddlEqual(entry.Sddl, currentSddl))
                                 {
-                                    if (string.IsNullOrWhiteSpace(currentSddl))
-                                    {
-                                        return Task.FromResult<string?>(
-                                            "The existing file's permissions could not be read before replacement.");
-                                    }
-
-                                    if (currentIdentity is not { } observedIdentity)
-                                    {
-                                        return Task.FromResult<string?>(
-                                            "The existing file could not be identified before replacement.");
-                                    }
-
                                     if (!FileInstanceIdentity.TryGetLinkCount(entry.FullPath, out int links) || links != 1)
                                     {
                                         return Task.FromResult<string?>(
@@ -1066,6 +1072,10 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                     targetRestricted = true;
                                 }
                             }
+                            else
+                            {
+                                preparedAbsent = true;
+                            }
 
                             stagedPermissionsApplied = true;
                             return Task.FromResult<string?>(null);
@@ -1080,7 +1090,34 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                             }
                         }
                         : null,
-                    reportCommitFailure: report => commitFailure = report).ConfigureAwait(false);
+                    reportCommitFailure: report => commitFailure = report,
+                    confirmPreparedTarget: protectStage
+                        ? () =>
+                        {
+                            if (preparedIdentity is { } expected)
+                            {
+                                return File.Exists(entry.FullPath)
+                                    && FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity now)
+                                    && now == expected
+                                    ? null
+                                    : "The existing file changed after its permissions were prepared, so it was left unchanged.";
+                            }
+
+                            return preparedAbsent && File.Exists(entry.FullPath)
+                                ? "The target appeared after its permissions were prepared and was left unchanged."
+                                : null;
+                        }
+                        : null).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    if (targetRestricted)
+                    {
+                        TryRestoreObservedSddl(entry.FullPath, restrictedSddl, restrictedIdentity);
+                    }
+
+                    throw;
+                }
                 if (!deployed.Success)
                 {
                     string? error = deployed.Error;

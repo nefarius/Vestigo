@@ -73,6 +73,9 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
     /// <summary>Runs after staging and before the target is replaced. Tests use it to fail a prepared restore.</summary>
     internal Action? BeforeReplaceAttempt { get; init; }
 
+    /// <summary>Runs after preparation and before the commit chooses a new file or a replacement.</summary>
+    internal Action? BeforeCommit { get; init; }
+
     /// <summary>Runs after the original was renamed aside and before the staged file takes its place.</summary>
     internal Action? BeforeStagedMove { get; init; }
 
@@ -86,7 +89,8 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         Func<string, FileStream>? createStagedFile = null,
         Func<string, CancellationToken, Task<string?>>? prepareStagedBeforeCommit = null,
         Action<string, FileInstanceIdentity?>? beforeCleanupStagedFile = null,
-        Action<DeployCommitReport>? reportCommitFailure = null)
+        Action<DeployCommitReport>? reportCommitFailure = null,
+        Func<string?>? confirmPreparedTarget = null)
     {
         string? expected = null;
         if (request.ExpectedSha256 is not null)
@@ -182,6 +186,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
                 return rejected;
             }
 
+            BeforeCommit?.Invoke();
             existed = File.Exists(target);
             if (request.RejectIfPresent && existed)
             {
@@ -225,6 +230,15 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
             (long Length, DateTime LastWriteUtc)? beforeReplace = TryReadReplaceStamp(target);
             identityBeforeReplace = ReadIdentity(target);
             BeforeReplaceAttempt?.Invoke();
+            if (confirmPreparedTarget is not null)
+            {
+                string? preparedDenial = confirmPreparedTarget();
+                if (preparedDenial is not null)
+                {
+                    return Fail("conflict", preparedDenial);
+                }
+            }
+
             replacementAttempted = true;
             try
             {

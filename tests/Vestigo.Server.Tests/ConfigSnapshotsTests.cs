@@ -1686,6 +1686,147 @@ public sealed class ConfigSnapshotsTests : IDisposable
     }
 
     [Fact]
+    public async Task Restore_WithRestorePermissions_RestoresAclWhenConfirmationIsCanceled()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-cancel",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        byte[] modified = "modified-secret"u8.ToArray();
+        File.WriteAllBytes(file, modified);
+        _acl.Set("secret.txt", widenedSddl);
+        using CancellationTokenSource canceled = new();
+        _acl.OnTryApplySddl = (path, _) =>
+        {
+            if (Path.GetFileName(path).StartsWith(".vestigo-acl-probe-", StringComparison.OrdinalIgnoreCase))
+            {
+                canceled.Cancel();
+            }
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Manager().RestoreAsync(
+            "sec-cancel",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string> { [Alias("secret.txt")] = Sha(modified) },
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: canceled.Token));
+
+        Assert.Equal("modified-secret", File.ReadAllText(file));
+        Assert.Equal(widenedSddl, _acl.ReadSddl(file));
+    }
+
+    [Fact]
+    public async Task Restore_WithRestorePermissions_LeavesASameContentSuccessorUnchanged()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        const string successorSddl = "O:SYG:SYD:(A;;FA;;;AU)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-successor",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        byte[] modified = "modified-secret"u8.ToArray();
+        File.WriteAllBytes(file, modified);
+        string successor = Write("successor.txt", modified);
+        _acl.Set("secret.txt", widenedSddl);
+
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        FileDeployer deployer = new(new FakeRebootScheduler())
+        {
+            BeforeReplaceAttempt = () =>
+            {
+                File.Delete(file);
+                File.Move(successor, file);
+                _acl.Set("secret.txt", successorSddl);
+            }
+        };
+        using ConfigSnapshotManager manager = new(options, new RootPolicy(options), deployer, _acl, _store, _clock);
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "sec-successor",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string> { [Alias("secret.txt")] = Sha(modified) },
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("conflict", item.Status);
+        Assert.Contains("changed after its permissions were prepared", item.Error);
+        Assert.Equal("modified-secret", File.ReadAllText(file));
+        Assert.Equal(successorSddl, _acl.ReadSddl(file));
+    }
+
+    [Fact]
+    public async Task Restore_WithRestorePermissions_LeavesAFileThatAppearsAfterPreparation()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string intruderSddl = "O:SYG:SYD:(A;;FA;;;AU)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-late",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        File.Delete(file);
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        FileDeployer deployer = new(new FakeRebootScheduler())
+        {
+            BeforeCommit = () =>
+            {
+                File.WriteAllBytes(file, "intruder"u8.ToArray());
+                _acl.Set("secret.txt", intruderSddl);
+            }
+        };
+        using ConfigSnapshotManager manager = new(options, new RootPolicy(options), deployer, _acl, _store, _clock);
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "sec-late",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("conflict", item.Status);
+        Assert.Contains("appeared after its permissions were prepared", item.Error);
+        Assert.Equal("intruder", File.ReadAllText(file));
+        Assert.Equal(intruderSddl, _acl.ReadSddl(file));
+    }
+
+    [Fact]
     public async Task Restore_WithRestorePermissions_RestoresAclWhenStagingFailsAfterRestriction()
     {
         string file = Write("secret.txt", "original-secret"u8.ToArray());
