@@ -106,8 +106,13 @@ public readonly partial record struct FileInstanceIdentity(ulong Volume, ulong I
     private static unsafe bool TryReadLinux(string path, out FileInstanceIdentity identity)
     {
         identity = default;
-        byte[] encoded = System.Text.Encoding.UTF8.GetBytes(path + '\0');
         Span<byte> buffer = stackalloc byte[256];
+        return TryStatx(path, buffer) && TryReadLinuxIdentity(buffer, out identity);
+    }
+
+    private static unsafe bool TryStatx(string path, Span<byte> buffer)
+    {
+        byte[] encoded = System.Text.Encoding.UTF8.GetBytes(path + '\0');
         int result;
         fixed (byte* pathPointer = encoded)
         fixed (byte* bufferPointer = buffer)
@@ -115,11 +120,101 @@ public readonly partial record struct FileInstanceIdentity(ulong Volume, ulong I
             result = Statx(AtFdcwd, pathPointer, AtSymlinkNoFollow, StatxBasicStats, bufferPointer);
         }
 
-        if (result != 0)
+        return result == 0;
+    }
+
+    public static bool TryGetLinkCount(string path, out int linkCount)
+    {
+        linkCount = 0;
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                return TryGetLinkCountWindows(path, out linkCount);
+            }
+
+            if (OperatingSystem.IsLinux())
+            {
+                return TryGetLinkCountLinux(path, out linkCount);
+            }
+
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static bool TryGetLinkCountWindows(string path, out int linkCount)
+    {
+        linkCount = 0;
+        using SafeFileHandle handle = PInvoke.CreateFile(
+            path,
+            (uint)FILE_ACCESS_RIGHTS.FILE_READ_ATTRIBUTES,
+            FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE | FILE_SHARE_MODE.FILE_SHARE_DELETE,
+            null,
+            FILE_CREATION_DISPOSITION.OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_NORMAL,
+            hTemplateFile: null);
+        return TryGetLinkCount(handle, out linkCount);
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    public static bool TryGetLinkCount(SafeFileHandle handle, out int linkCount)
+    {
+        linkCount = 0;
+        if (handle is not { IsInvalid: false, IsClosed: false })
         {
             return false;
         }
 
+        Span<byte> buffer = stackalloc byte[Unsafe.SizeOf<FILE_STANDARD_INFO>()];
+        if (!PInvoke.GetFileInformationByHandleEx(handle, FILE_INFO_BY_HANDLE_CLASS.FileStandardInfo, buffer))
+        {
+            return false;
+        }
+
+        uint links = MemoryMarshal.Read<FILE_STANDARD_INFO>(buffer).NumberOfLinks;
+        if (links == 0 || links > int.MaxValue)
+        {
+            return false;
+        }
+
+        linkCount = (int)links;
+        return true;
+    }
+
+    private static unsafe bool TryGetLinkCountLinux(string path, out int linkCount)
+    {
+        linkCount = 0;
+        Span<byte> buffer = stackalloc byte[256];
+        if (!TryStatx(path, buffer))
+        {
+            return false;
+        }
+
+        uint mask = BinaryPrimitives.ReadUInt32LittleEndian(buffer);
+        const uint statxNlink = 0x4;
+        if ((mask & statxNlink) == 0)
+        {
+            return false;
+        }
+
+        uint links = BinaryPrimitives.ReadUInt32LittleEndian(buffer[16..]);
+        if (links == 0)
+        {
+            return false;
+        }
+
+        linkCount = (int)links;
+        return true;
+    }
+
+    private static bool TryReadLinuxIdentity(Span<byte> buffer, out FileInstanceIdentity identity)
+    {
+        identity = default;
         uint mask = BinaryPrimitives.ReadUInt32LittleEndian(buffer);
         if ((mask & StatxIno) == 0)
         {

@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -844,12 +845,19 @@ public sealed class ConfigSnapshotsTests : IDisposable
             cancellationToken: TestContext.Current.CancellationToken));
 
         File.Delete(file);
-        bool targetExistedWhenStagedSddlApplied = true;
+        bool targetExistedWhenProbeSddlApplied = true;
+        bool capturedAppliedToPopulatedStage = false;
         _acl.OnTryApplySddl = (path, _) =>
         {
-            if (Path.GetFileName(path).StartsWith(".vestigo-upload-", StringComparison.OrdinalIgnoreCase))
+            string name = Path.GetFileName(path);
+            if (name.StartsWith(".vestigo-acl-probe-", StringComparison.OrdinalIgnoreCase))
             {
-                targetExistedWhenStagedSddlApplied = File.Exists(file);
+                targetExistedWhenProbeSddlApplied = File.Exists(file);
+            }
+
+            if (name.StartsWith(".vestigo-upload-", StringComparison.OrdinalIgnoreCase))
+            {
+                capturedAppliedToPopulatedStage = true;
             }
         };
 
@@ -864,13 +872,14 @@ public sealed class ConfigSnapshotsTests : IDisposable
 
         ConfigSnapshotRestoreItem item = AssertVerified(restored, "secret.txt", "restored");
         Assert.True(item.PermissionsRestored);
-        Assert.False(targetExistedWhenStagedSddlApplied);
+        Assert.False(targetExistedWhenProbeSddlApplied);
+        Assert.False(capturedAppliedToPopulatedStage);
         Assert.Contains(
             _acl.ProtectedStagesCreated,
             path => Path.GetFileName(path).StartsWith(".vestigo-upload-", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(
             _acl.AppliedPaths,
-            path => Path.GetFileName(path).StartsWith(".vestigo-upload-", StringComparison.OrdinalIgnoreCase));
+            path => Path.GetFileName(path).StartsWith(".vestigo-acl-probe-", StringComparison.OrdinalIgnoreCase));
         Assert.Equal("top-secret", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
     }
 
@@ -906,6 +915,7 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Assert.Contains("Simulated DACL failure.", item.Error);
         Assert.False(File.Exists(file));
         Assert.Empty(Directory.GetFiles(_root, ".vestigo-upload-*"));
+        Assert.Empty(Directory.GetFiles(_root, ".vestigo-acl-probe-*"));
     }
 
     [Fact]
@@ -1087,7 +1097,7 @@ public sealed class ConfigSnapshotsTests : IDisposable
         _acl.Set("secret.txt", initialSddl);
         _acl.OnTryApplySddl = (path, _) =>
         {
-            if (Path.GetFileName(path).StartsWith(".vestigo-upload-", StringComparison.OrdinalIgnoreCase))
+            if (Path.GetFileName(path).StartsWith(".vestigo-acl-probe-", StringComparison.OrdinalIgnoreCase))
             {
                 _acl.Set("secret.txt", replacedSddl);
             }
@@ -1400,6 +1410,56 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Assert.True(FileInstanceIdentity.TryRead(file, out FileInstanceIdentity moved));
         Assert.Equal(third, moved);
         Assert.NotEqual(first, moved);
+        Assert.True(FileInstanceIdentity.TryGetLinkCount(file, out int links));
+        Assert.Equal(1, links);
+    }
+
+    [Fact]
+    public async Task Restore_WithRestorePermissions_DoesNotRestrictAHardLink()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Skip("This hard-link check uses the Linux link call.");
+        }
+
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        string link = Path.Combine(_root, "secret-link.txt");
+        if (LinuxHardLink.Link(file, link) != 0)
+        {
+            Assert.Skip("This process cannot create a hard link.");
+        }
+
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-link",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        Write("secret.txt", "modified-secret"u8.ToArray());
+        _acl.Set("secret.txt", widenedSddl);
+
+        ConfigSnapshotRestoreResult restored = Ok(await Manager().RestoreAsync(
+            "sec-link",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("failed", item.Status);
+        Assert.Contains("another name", item.Error);
+        Assert.Equal(widenedSddl, _acl.ReadSddl(file));
+        Assert.DoesNotContain("D:P(A;;FA;;;SY)(A;;FA;;;BA)", _acl.Applied);
     }
 
     [Fact]
@@ -1459,7 +1519,7 @@ public sealed class ConfigSnapshotsTests : IDisposable
     {
         if (!OperatingSystem.IsWindows())
         {
-            return;
+            Assert.Skip("Windows file ids require Windows.");
         }
 
         string file = Write("locked-id.txt", "data"u8.ToArray());
@@ -1474,7 +1534,7 @@ public sealed class ConfigSnapshotsTests : IDisposable
     {
         if (!OperatingSystem.IsWindows())
         {
-            return;
+            Assert.Skip("Windows file ids require Windows.");
         }
 
         string file = Write("denied-id.txt", "data"u8.ToArray());
@@ -1497,6 +1557,23 @@ public sealed class ConfigSnapshotsTests : IDisposable
             security.RemoveAccessRule(deny);
             info.SetAccessControl(security);
         }
+    }
+
+    [Fact]
+    public void WindowsAclStore_WritesDaclProtectionBit()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Windows ACLs only.");
+        }
+
+        string file = Write("acl-protection.txt", "data"u8.ToArray());
+        WindowsFileAclStore store = new();
+        Assert.True(FileInstanceIdentity.TryRead(file, out FileInstanceIdentity id));
+        Assert.True(store.TryApplySddlToInstance(file, "D:P(A;;FA;;;BA)", id, out string? protectedError), protectedError);
+        Assert.True(new FileInfo(file).GetAccessControl().AreAccessRulesProtected);
+        Assert.True(store.TryApplySddlToInstance(file, "D:(A;;FA;;;BA)", id, out string? openError), openError);
+        Assert.False(new FileInfo(file).GetAccessControl().AreAccessRulesProtected);
     }
 
     private ConfigSnapshotManager Manager(VestigoOptions? options = null, string? store = null)
@@ -1806,5 +1883,11 @@ public sealed class ConfigSnapshotsTests : IDisposable
 
             return true;
         }
+    }
+
+    private static class LinuxHardLink
+    {
+        [DllImport("libc", EntryPoint = "link", CharSet = CharSet.Ansi, SetLastError = true)]
+        internal static extern int Link(string oldPath, string newPath);
     }
 }

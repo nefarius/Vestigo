@@ -73,6 +73,11 @@ public interface IFileAclStore
             return false;
         }
 
+        if (!FileInstanceIdentity.TryGetLinkCount(fullPath, out int links) || links != 1)
+        {
+            return false;
+        }
+
         return TryApplyPrivateProtection(fullPath);
     }
 
@@ -98,7 +103,7 @@ public interface IFileAclStore
 ///     Windows ACL adapter. Non-Windows hosts return null and false so tests can run without
 ///     <see cref="PlatformNotSupportedException" />.
 /// </summary>
-public sealed class WindowsFileAclStore : IFileAclStore
+public sealed partial class WindowsFileAclStore : IFileAclStore
 {
     public string? ReadSddl(string fullPath)
     {
@@ -312,7 +317,11 @@ public sealed class WindowsFileAclStore : IFileAclStore
     private static bool TryApplyPrivateProtectionToInstanceWindows(string fullPath, FileInstanceIdentity expected)
     {
         using SafeFileHandle handle = OpenForAttributes(fullPath, writeDacl: true);
-        if (handle.IsInvalid || !FileInstanceIdentity.TryRead(handle, out FileInstanceIdentity id) || id != expected)
+        if (handle.IsInvalid
+            || !FileInstanceIdentity.TryRead(handle, out FileInstanceIdentity id)
+            || id != expected
+            || !FileInstanceIdentity.TryGetLinkCount(handle, out int links)
+            || links != 1)
         {
             return false;
         }
@@ -418,14 +427,60 @@ public sealed class WindowsFileAclStore : IFileAclStore
     private static unsafe bool TryWriteDacl(SafeFileHandle handle, FileSecurity security)
     {
         byte[] binary = security.GetSecurityDescriptorBinaryForm();
-        fixed (byte* sd = binary)
+        fixed (byte* pointer = binary)
         {
-            return PInvoke.SetKernelObjectSecurity(
-                handle,
-                OBJECT_SECURITY_INFORMATION.DACL_SECURITY_INFORMATION,
-                new PSECURITY_DESCRIPTOR(sd));
+            PSECURITY_DESCRIPTOR descriptor = new(pointer);
+            BOOL present = false;
+            BOOL defaulted = false;
+            ACL* dacl = null;
+            if (!PInvoke.GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted))
+            {
+                return false;
+            }
+
+            // DACL_SECURITY_INFORMATION alone leaves the protected/inheritance bit unchanged.
+            // CsWin32's SetSecurityInfo projects PACL as ACL?, the 8-byte header, so the ACEs
+            // that follow it would be dropped. Call the pointer-shaped entry point directly.
+            OBJECT_SECURITY_INFORMATION information = OBJECT_SECURITY_INFORMATION.DACL_SECURITY_INFORMATION
+                | (security.AreAccessRulesProtected
+                    ? OBJECT_SECURITY_INFORMATION.PROTECTED_DACL_SECURITY_INFORMATION
+                    : OBJECT_SECURITY_INFORMATION.UNPROTECTED_DACL_SECURITY_INFORMATION);
+            bool added = false;
+            try
+            {
+                handle.DangerousAddRef(ref added);
+                uint error = SetFileSecurityInfo(
+                    handle.DangerousGetHandle(),
+                    (uint)SE_OBJECT_TYPE.SE_FILE_OBJECT,
+                    (uint)information,
+                    owner: null,
+                    group: null,
+                    present ? dacl : null,
+                    sacl: null);
+                return error == 0;
+            }
+            finally
+            {
+                if (added)
+                {
+                    handle.DangerousRelease();
+                }
+            }
         }
     }
+
+    // advapi32!SetSecurityInfo. CsWin32 0.3.371 projects the optional PACL arguments as ACL?,
+    // which is only the ACL header and cannot carry the variable-length ACE list.
+    [LibraryImport("ADVAPI32.dll")]
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static unsafe partial uint SetFileSecurityInfo(
+        IntPtr handle,
+        uint objectType,
+        uint securityInfo,
+        void* owner,
+        void* group,
+        void* dacl,
+        void* sacl);
 
     private static bool IsAclFailure(Exception ex) =>
         ex is UnauthorizedAccessException

@@ -61,8 +61,10 @@ GetFileInformationByHandleEx
 OpenFileById
 GetSecurityInfo
 SetKernelObjectSecurity
+GetSecurityDescriptorDacl
 GetSecurityDescriptorLength
 LocalFree
+FILE_STANDARD_INFO
 FILE_ID_BOTH_DIR_INFO
 FILE_ATTRIBUTE_TAG_INFO
 FILE_ID_DESCRIPTOR

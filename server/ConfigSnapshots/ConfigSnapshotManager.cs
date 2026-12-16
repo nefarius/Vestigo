@@ -979,33 +979,12 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                         ? (stagedPath, _) =>
                         {
                             TryApplyLastWriteUtc(stagedPath, entry.LastWriteUtc);
-                            bool applied = false;
-                            string? aclError = null;
-                            try
+                            // Prove the captured SDDL on an empty file. The populated stage keeps the
+                            // private DACL, so captured readers cannot open the snapshot bytes early.
+                            string? proved = ProveCapturedSddl(stagedPath, entry.Sddl!);
+                            if (proved is not null)
                             {
-                                applied = _acl.TryApplySddl(stagedPath, entry.Sddl!, out aclError);
-                            }
-                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                            {
-                                applied = false;
-                            }
-
-                            if (!applied)
-                            {
-                                return Task.FromResult<string?>(
-                                    string.IsNullOrWhiteSpace(aclError)
-                                        ? "Captured permissions could not be restored."
-                                        : aclError);
-                            }
-
-                            // The captured SDDL was only a pre-commit check. Put the private DACL back
-                            // before the file is published so captured readers and writers are not granted
-                            // on the temporary file, and so publication does not require the captured DACL
-                            // to allow delete.
-                            if (!_acl.TryApplyPrivateProtection(stagedPath))
-                            {
-                                return Task.FromResult<string?>(
-                                    "The staged file could not be restricted before replacement.");
+                                return Task.FromResult<string?>(proved);
                             }
 
                             if (File.Exists(entry.FullPath))
@@ -1028,6 +1007,12 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                     {
                                         return Task.FromResult<string?>(
                                             "The existing file could not be identified before replacement.");
+                                    }
+
+                                    if (!FileInstanceIdentity.TryGetLinkCount(entry.FullPath, out int links) || links != 1)
+                                    {
+                                        return Task.FromResult<string?>(
+                                            "The existing file has another name, so its permissions were not changed.");
                                     }
 
                                     if (!_acl.TryApplyPrivateProtectionToInstance(entry.FullPath, observedIdentity))
@@ -1100,16 +1085,20 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 {
                     permissionsRestored = true;
                 }
+                else if (!FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity published))
+                {
+                    permissionNote = "The published file could not be identified, so its permissions were not changed.";
+                }
                 else
                 {
                     try
                     {
-                        permissionsRestored = _acl.TryApplySddl(entry.FullPath, entry.Sddl, out string? aclError);
+                        permissionsRestored = _acl.TryApplySddlToInstance(entry.FullPath, entry.Sddl, published, out _);
                         if (!permissionsRestored)
                         {
-                            permissionNote = string.IsNullOrWhiteSpace(aclError)
-                                ? "Captured permissions could not be restored."
-                                : aclError;
+                            permissionNote = _acl.TryApplyPrivateProtectionToInstance(entry.FullPath, published)
+                                ? "Captured permissions could not be restored. The private permissions remain."
+                                : "Captured permissions could not be restored, and the private permissions could not be applied.";
                         }
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -2232,14 +2221,14 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
         if (disposition == DeployCommitDisposition.SnapshotPublished)
         {
-            if (!PublishedInstanceRemains(entry.FullPath, restrictedIdentity, reported))
+            if (reported is not { } published || !PublishedInstanceRemains(entry.FullPath, restrictedIdentity, published))
             {
                 return AppendNote(
                     error,
-                    "The snapshot bytes are in place with restricted permissions; the captured permissions could not be applied.");
+                    "The published file could not be confirmed, so its permissions were not changed.");
             }
 
-            bool captured = TryRestoreObservedSddl(entry.FullPath, entry.Sddl, reported);
+            bool captured = TryRestoreObservedSddl(entry.FullPath, entry.Sddl, published);
             return AppendNote(
                 error,
                 captured
@@ -2257,9 +2246,12 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         string? error,
         DeployCommitReport? report)
     {
-        bool captured = report?.Instance is { } published
-            && PublishedInstanceRemains(entry.FullPath, previous: null, published)
-            && TryRestoreObservedSddl(entry.FullPath, entry.Sddl, published);
+        if (report?.Instance is not { } published || !PublishedInstanceRemains(entry.FullPath, previous: null, published))
+        {
+            return AppendNote(error, "The published file could not be confirmed, so its permissions were not changed.");
+        }
+
+        bool captured = TryRestoreObservedSddl(entry.FullPath, entry.Sddl, published);
         return AppendNote(
             error,
             captured
@@ -2300,6 +2292,57 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
     private static string AppendNote(string? error, string note) =>
         string.IsNullOrWhiteSpace(error) ? note : error + " " + note;
+
+    private string? ProveCapturedSddl(string stagedPath, string sddl)
+    {
+        string? directory = Path.GetDirectoryName(stagedPath);
+        if (directory is null)
+        {
+            return "Captured permissions could not be restored.";
+        }
+
+        string probe = Path.Combine(directory, ".vestigo-acl-probe-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            using FileStream created = _acl.CreateProtectedStageFile(probe);
+            created.Dispose();
+            if (!_acl.TryApplySddl(probe, sddl, out string? error))
+            {
+                return string.IsNullOrWhiteSpace(error)
+                    ? "Captured permissions could not be restored."
+                    : error;
+            }
+
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return "Captured permissions could not be restored.";
+        }
+        finally
+        {
+            try
+            {
+                _acl.TryApplyPrivateProtection(probe);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The probe is deleted next. A private ACL makes that delete possible.
+            }
+
+            try
+            {
+                if (File.Exists(probe))
+                {
+                    File.Delete(probe);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // A leftover empty probe is removed on the next attempt's directory cleanup.
+            }
+        }
+    }
 
     private bool TryRestoreObservedSddl(string fullPath, string? sddl, FileInstanceIdentity? expected)
     {
