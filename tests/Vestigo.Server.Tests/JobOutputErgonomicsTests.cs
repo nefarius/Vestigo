@@ -1,0 +1,606 @@
+using System.Diagnostics;
+using System.Reflection;
+using System.Text;
+
+using ModelContextProtocol.Server;
+
+using Vestigo.Configuration;
+using Vestigo.Jobs;
+using Vestigo.Processes;
+using Vestigo.Security;
+
+namespace Vestigo.Server.Tests;
+
+public class JobOutputErgonomicsTests : IDisposable
+{
+    private readonly string _root = Directory.CreateTempSubdirectory("vestigo-job-output-").FullName;
+
+    private static CancellationToken Cancel => TestContext.Current.CancellationToken;
+
+    public void Dispose() => Directory.Delete(_root, recursive: true);
+
+    [Fact]
+    public async Task ReadOutputAsync_SeparatesStdoutStderrAndPagesByteCounts()
+    {
+        const string stdout = "alpha-stdout\n";
+        const string stderr = "beta-stderr\n";
+        JobManager jobs = CreateJobs();
+        string id = await Start(jobs, (context, _) =>
+        {
+            context.WriteStdout(stdout);
+            context.WriteStderr(stderr);
+            return Task.FromResult(0);
+        });
+
+        JobInfo info = await AwaitJob(jobs, id);
+
+        Assert.Equal(JobState.Succeeded, info.State);
+        Assert.Equal("succeeded", info.StateName);
+        Assert.Equal("none", info.FailureKind);
+        Assert.Equal((bool?)true, info.CommandSucceeded);
+        Assert.Equal(0, info.ExitCode);
+        Assert.False(info.OutputTruncated);
+        Assert.Equal(Encoding.UTF8.GetByteCount(stdout), checked((int)info.StdoutBytes));
+        Assert.Equal(Encoding.UTF8.GetByteCount(stderr), checked((int)info.StderrBytes));
+        Assert.Equal(info.StdoutBytes + info.StderrBytes, info.OutputBytes);
+
+        JobOutputPage stdoutHead = await Read(jobs, id, limit: 6, stream: "stdout");
+        Assert.Equal("stdout", stdoutHead.Stream);
+        Assert.Equal("alpha-", stdoutHead.Text);
+        Assert.Equal(0L, stdoutHead.StartOffset);
+        Assert.Equal(Encoding.UTF8.GetByteCount(stdoutHead.Text), stdoutHead.ReturnedBytes);
+        Assert.Equal(info.StdoutBytes, stdoutHead.TotalBytes);
+        Assert.Equal(stdoutHead.TotalBytes - stdoutHead.NextOffset, stdoutHead.RemainingBytes);
+        Assert.True(stdoutHead.HasMore);
+        Assert.False(stdoutHead.Completed);
+        Assert.False(stdoutHead.Truncated);
+        Assert.Equal("succeeded", stdoutHead.JobStateName);
+
+        JobOutputPage stdoutRest = await Read(jobs, id, stdoutHead.NextOffset, stream: "stdout");
+        Assert.Equal(stdout, stdoutHead.Text + stdoutRest.Text);
+        Assert.False(stdoutRest.HasMore);
+        Assert.Equal(0L, stdoutRest.RemainingBytes);
+        Assert.True(stdoutRest.Completed);
+        Assert.DoesNotContain("beta", stdoutHead.Text + stdoutRest.Text, StringComparison.Ordinal);
+
+        JobOutputPage stderrPage = await Read(jobs, id, stream: "stderr");
+        Assert.Equal("stderr", stderrPage.Stream);
+        Assert.Equal(stderr, stderrPage.Text);
+        Assert.Equal(info.StderrBytes, stderrPage.TotalBytes);
+        Assert.Equal(0L, stderrPage.RemainingBytes);
+        Assert.False(stderrPage.HasMore);
+        Assert.True(stderrPage.Completed);
+        Assert.DoesNotContain("alpha", stderrPage.Text, StringComparison.Ordinal);
+
+        JobOutputPage combined = await Read(jobs, id, stream: "combined");
+        Assert.Equal("combined", combined.Stream);
+        Assert.Equal(stdout + stderr, combined.Text);
+        Assert.Equal(info.OutputBytes, combined.TotalBytes);
+        Assert.False(combined.HasMore);
+        Assert.Equal(0L, combined.RemainingBytes);
+        Assert.True(combined.Completed);
+    }
+
+    [Fact]
+    public async Task ReadOutputAsync_FromEndKeepsUtf8CharactersIntact()
+    {
+        string tail = "\u00E9\u00DF\u20AC\U0001F642";
+        string payload = new string('A', 32) + tail;
+        string? stdoutPath = null;
+        JobManager jobs = CreateJobs();
+        string id = await Start(jobs, (context, _) =>
+        {
+            stdoutPath = context.StdoutPath;
+            context.WriteStdout(payload);
+            return Task.FromResult(0);
+        });
+        await AwaitJob(jobs, id);
+        byte[] raw = await File.ReadAllBytesAsync(stdoutPath!, Cancel);
+        int tailBytes = Encoding.UTF8.GetByteCount(tail);
+        int emojiBytes = Encoding.UTF8.GetByteCount("\U0001F642");
+
+        JobOutputPage aligned = await Read(jobs, id, limit: tailBytes, stream: "stdout", fromEnd: true);
+        AssertTail(payload, raw, aligned, tail);
+
+        JobOutputPage emoji = await Read(jobs, id, limit: emojiBytes, stream: "stdout", fromEnd: true);
+        AssertTail(payload, raw, emoji, "\U0001F642");
+
+        JobOutputPage split = await Read(jobs, id, limit: emojiBytes + 1, stream: "stdout", fromEnd: true);
+        Assert.EndsWith("\U0001F642", split.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain('\uFFFD', split.Text);
+        Assert.True(payload.EndsWith(split.Text, StringComparison.Ordinal), split.Text);
+        AssertLeadByte(raw, split);
+
+        JobOutputPage single = await Read(jobs, id, limit: 1, stream: "stdout", fromEnd: true);
+        Assert.DoesNotContain('\uFFFD', single.Text);
+        Assert.True(payload.EndsWith(single.Text, StringComparison.Ordinal), single.Text);
+        AssertLeadByte(raw, single);
+    }
+
+    [Fact]
+    public async Task ReadOutputAsync_SlicesOneBasedLineRange()
+    {
+        const string text = "one\ntwo\nthree\nfour";
+        JobManager jobs = CreateJobs();
+        string id = await Start(jobs, (context, _) =>
+        {
+            context.WriteStdout(text);
+            return Task.FromResult(0);
+        });
+        await AwaitJob(jobs, id);
+
+        JobOutputPage page = await Read(jobs, id, stream: "stdout", startLine: 2, lineCount: 2);
+
+        Assert.Equal("two\nthree", page.Text.Replace("\r\n", "\n", StringComparison.Ordinal).TrimEnd('\n'));
+        Assert.Equal((int?)2, page.LineStart);
+        Assert.Equal((int?)2, page.LineCount);
+        Assert.Equal((int?)4, page.TotalLines);
+        Assert.Equal("stdout", page.Stream);
+        Assert.DoesNotContain("one", page.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("four", page.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ReadOutputAsync_RejectsInvalidStreamOffsetAndLineArguments()
+    {
+        JobManager jobs = CreateJobs();
+        string id = await Start(jobs, (context, _) =>
+        {
+            context.WriteStdout("one\ntwo\n");
+            return Task.FromResult(0);
+        });
+        await AwaitJob(jobs, id);
+
+        Assert.Equal("job_not_found", (await jobs.ReadOutputAsync("missing", 0, null, "stdout", false, null, null, 0, Cancel)).ErrorCode);
+        Assert.Equal("invalid_request", (await jobs.ReadOutputAsync(id, 0, null, "both", false, null, null, 0, Cancel)).ErrorCode);
+        Assert.Equal("invalid_request", (await jobs.ReadOutputAsync(id, -1, null, "stdout", false, null, null, 0, Cancel)).ErrorCode);
+        Assert.Equal("invalid_request", (await jobs.ReadOutputAsync(id, 0, null, "stdout", false, 0, 1, 0, Cancel)).ErrorCode);
+        Assert.Equal("invalid_request", (await jobs.ReadOutputAsync(id, 0, null, "stdout", false, 1, 0, 0, Cancel)).ErrorCode);
+        Assert.Equal("invalid_request", (await jobs.ReadOutputAsync(id, 0, 8, "stdout", true, 1, 1, 0, Cancel)).ErrorCode);
+    }
+
+    [Fact]
+    public async Task ReadOutputAsync_LongPollWakesWhenRunningJobWrites()
+    {
+        JobManager jobs = CreateJobs();
+        TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        string id = await Start(jobs, async (context, token) =>
+        {
+            ready.TrySetResult();
+            await release.Task.WaitAsync(token);
+            context.WriteStdout("woke-up\n");
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        });
+
+        try
+        {
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            Task<OperationResult<JobOutputPage>> pending = jobs.ReadOutputAsync(
+                id, 0, null, "stdout", false, null, null, waitSeconds: 8, Cancel);
+            await Task.Delay(200, Cancel);
+            Assert.False(pending.IsCompleted);
+
+            Stopwatch elapsed = Stopwatch.StartNew();
+            release.TrySetResult();
+            OperationResult<JobOutputPage> page = await pending.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            elapsed.Stop();
+
+            Assert.True(page.Success, page.Error);
+            Assert.Equal("woke-up\n", page.Value!.Text);
+            Assert.Equal("stdout", page.Value.Stream);
+            Assert.False(page.Value.Completed);
+            Assert.Equal("running", page.Value.JobStateName);
+            Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(5), $"long-poll took {elapsed.Elapsed}");
+        }
+        finally
+        {
+            jobs.Cancel(id);
+        }
+    }
+
+    [Fact]
+    public async Task WaitJob_IncludeOutputReturnsStderrTail()
+    {
+        const string suffix = "TAILMARK";
+        string stderr = new string('S', 3000) + suffix;
+        JobManager jobs = CreateJobs();
+        JobTools tools = new(jobs);
+        string id = await Start(jobs, (context, _) =>
+        {
+            context.WriteStdout("ONLYSTDOUT");
+            context.WriteStderr(stderr);
+            return Task.FromResult(0);
+        });
+
+        OperationResult<JobInfo> plain = await tools.WaitJob(id, timeoutSeconds: 10, cancellationToken: Cancel);
+        Assert.True(plain.Success, plain.Error);
+        Assert.Null(plain.Value!.Output);
+        Assert.Equal((bool?)false, plain.Value.TimedOut);
+        Assert.Equal((bool?)false, plain.Value.StillRunning);
+        Assert.Equal("succeeded", plain.Value.StateName);
+        Assert.Equal("none", plain.Value.FailureKind);
+
+        OperationResult<JobInfo> withOutput = await tools.WaitJob(
+            id,
+            timeoutSeconds: 10,
+            includeOutput: true,
+            stream: "stderr",
+            outputOffset: 0,
+            outputLimit: 32,
+            tail: true,
+            cancellationToken: Cancel);
+
+        Assert.True(withOutput.Success, withOutput.Error);
+        JobInfo info = withOutput.Value!;
+        Assert.NotNull(info.Output);
+        Assert.Equal("stderr", info.Output.Stream);
+        Assert.Contains(suffix, info.Output.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("ONLYSTDOUT", info.Output.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain(new string('S', 40), info.Output.Text, StringComparison.Ordinal);
+        Assert.True(stderr.EndsWith(info.Output.Text, StringComparison.Ordinal), info.Output.Text);
+        Assert.InRange(info.Output.ReturnedBytes, suffix.Length, 32);
+        Assert.Equal(Encoding.UTF8.GetByteCount(stderr), checked((int)info.Output.TotalBytes));
+        Assert.Equal((bool?)false, info.TimedOut);
+        Assert.Equal((bool?)false, info.StillRunning);
+        Assert.Equal((bool?)true, info.CommandSucceeded);
+    }
+
+    [Fact]
+    public async Task WaitJob_IncludeOutputSetsTimedOutWhileJobIsRunning()
+    {
+        JobManager jobs = CreateJobs();
+        JobTools tools = new(jobs);
+        TaskCompletionSource wrote = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        string id = await Start(jobs, async (context, token) =>
+        {
+            context.WriteStderr("err-live\n");
+            context.WriteStdout("out-live\n");
+            wrote.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        });
+
+        try
+        {
+            await wrote.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            OperationResult<JobInfo> waited = await tools.WaitJob(
+                id,
+                timeoutSeconds: 1,
+                includeOutput: true,
+                stream: "stderr",
+                tail: true,
+                cancellationToken: Cancel);
+
+            Assert.True(waited.Success, waited.Error);
+            JobInfo info = waited.Value!;
+            Assert.Equal(JobState.Running, info.State);
+            Assert.Equal("running", info.StateName);
+            Assert.Equal((bool?)true, info.TimedOut);
+            Assert.Equal((bool?)true, info.StillRunning);
+            Assert.Null(info.CommandSucceeded);
+            Assert.NotNull(info.Output);
+            Assert.Equal("stderr", info.Output.Stream);
+            Assert.Contains("err-live", info.Output.Text, StringComparison.Ordinal);
+            Assert.DoesNotContain("out-live", info.Output.Text, StringComparison.Ordinal);
+        }
+        finally
+        {
+            jobs.Cancel(id);
+        }
+    }
+
+    [Fact]
+    public async Task JobManager_ClassifiesTerminalFailures()
+    {
+        JobInfo launched = await Finish((_, _) =>
+            Task.FromException<int>(new ProcessLaunchException("start_failed", "The executable could not be started.")));
+        Assert.Equal(JobState.Failed, launched.State);
+        Assert.Equal("failed", launched.StateName);
+        Assert.Equal("launch_failed", launched.FailureKind);
+        Assert.Equal("start_failed", launched.ErrorCode);
+        Assert.Contains("The executable could not be started.", launched.Error, StringComparison.Ordinal);
+        Assert.Equal((bool?)false, launched.CommandSucceeded);
+
+        JobInfo exited = await Finish((_, _) => Task.FromResult(4));
+        Assert.Equal(JobState.Failed, exited.State);
+        Assert.Equal("failed", exited.StateName);
+        Assert.Equal("non_zero_exit", exited.FailureKind);
+        Assert.Equal("non_zero_exit", exited.ErrorCode);
+        Assert.Equal(4, exited.ExitCode);
+        Assert.Equal((bool?)false, exited.CommandSucceeded);
+
+        JobInfo timedOut = await Finish(
+            async (_, token) =>
+            {
+                await Task.Delay(Timeout.Infinite, token);
+                return 0;
+            },
+            TimeSpan.FromMilliseconds(250));
+        Assert.Equal(JobState.Failed, timedOut.State);
+        Assert.Equal("failed", timedOut.StateName);
+        Assert.Equal("timed_out", timedOut.FailureKind);
+        Assert.Equal("execution_timed_out", timedOut.ErrorCode);
+        Assert.Null(timedOut.ExitCode);
+        Assert.Equal((bool?)false, timedOut.CommandSucceeded);
+
+        JobManager jobs = CreateJobs();
+        TaskCompletionSource running = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        string id = await Start(jobs, async (_, token) =>
+        {
+            running.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        });
+        await running.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+        jobs.Cancel(id);
+        JobInfo cancelled = await AwaitJob(jobs, id);
+        Assert.Equal(JobState.Cancelled, cancelled.State);
+        Assert.Equal("cancelled", cancelled.StateName);
+        Assert.Equal("cancelled", cancelled.FailureKind);
+        Assert.Equal("cancelled", cancelled.ErrorCode);
+        Assert.Equal((bool?)false, cancelled.CommandSucceeded);
+
+        JobInfo limited = await Finish((context, _) =>
+        {
+            context.WriteStdout("partial");
+            context.MarkOutputLimitKilled();
+            return Task.FromResult(0);
+        });
+        Assert.Equal(JobState.Failed, limited.State);
+        Assert.Equal("failed", limited.StateName);
+        Assert.Equal("output_limit_exceeded", limited.FailureKind);
+        Assert.Equal("output_limit_exceeded", limited.ErrorCode);
+        Assert.True(limited.OutputTruncated);
+        Assert.Equal((bool?)false, limited.CommandSucceeded);
+
+        JobInfo broken = await Finish((_, _) => Task.FromException<int>(new InvalidOperationException("boom")));
+        Assert.Equal(JobState.Failed, broken.State);
+        Assert.Equal("failed", broken.StateName);
+        Assert.Equal("internal_error", broken.FailureKind);
+        Assert.Equal("internal_error", broken.ErrorCode);
+        Assert.Equal((bool?)false, broken.CommandSucceeded);
+    }
+
+    [Fact]
+    public async Task RunProcess_WaitZeroReportsImmediateLaunchFailure()
+    {
+        ScriptedLauncher launcher = new((_, _) =>
+            Task.FromException<int>(new ProcessLaunchException("start_failed", "The executable could not be started.")));
+        (ProcessTools tools, _) = CreateProcessTools(launcher);
+
+        OperationResult<RunProcessResult> result = await tools.RunProcess("tools:tool.exe", wait: 0, cancellationToken: Cancel);
+
+        Assert.True(result.Success, result.Error);
+        RunProcessResult value = result.Value!;
+        Assert.Equal(JobState.Failed, value.Job.State);
+        Assert.Equal("failed", value.Job.StateName);
+        Assert.Equal("launch_failed", value.Job.FailureKind);
+        Assert.Equal("start_failed", value.Job.ErrorCode);
+        Assert.False(value.StillRunning);
+        Assert.Equal((bool?)false, value.CommandSucceeded);
+        Assert.Equal((bool?)false, value.Job.CommandSucceeded);
+    }
+
+    [Fact]
+    public async Task RunProcess_OutputStreamAndExecutionTimeout()
+    {
+        ScriptedLauncher launcher = new((output, _) =>
+        {
+            output.WriteStdout("from-stdout\n");
+            output.WriteStderr("from-stderr\n");
+            return Task.FromResult(0);
+        });
+        (ProcessTools tools, _) = CreateProcessTools(launcher);
+
+        OperationResult<RunProcessResult> stderr = await tools.RunProcess(
+            "tools:tool.exe",
+            wait: 5,
+            outputStream: "stderr",
+            cancellationToken: Cancel);
+
+        Assert.True(stderr.Success, stderr.Error);
+        Assert.False(stderr.Value!.TimedOut);
+        Assert.False(stderr.Value.StillRunning);
+        Assert.Equal((bool?)true, stderr.Value.CommandSucceeded);
+        Assert.Equal(JobState.Succeeded, stderr.Value.Job.State);
+        Assert.NotNull(stderr.Value.Output);
+        Assert.Equal("stderr", stderr.Value.Output.Stream);
+        Assert.Contains("from-stderr", stderr.Value.Output.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("from-stdout", stderr.Value.Output.Text, StringComparison.Ordinal);
+        Assert.Contains("from-stderr", stderr.Value.OutputTail, StringComparison.Ordinal);
+
+        ScriptedLauncher blocking = new(async (output, token) =>
+        {
+            output.WriteStdout("still-going\n");
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        });
+        (ProcessTools timed, JobManager jobs) = CreateProcessTools(blocking);
+        try
+        {
+            OperationResult<RunProcessResult> killed = await timed.RunProcess(
+                "tools:tool.exe",
+                wait: 10,
+                timeoutSeconds: 1,
+                cancellationToken: Cancel);
+
+            Assert.True(killed.Success, killed.Error);
+            Assert.Equal(JobState.Failed, killed.Value!.Job.State);
+            Assert.Equal("timed_out", killed.Value.Job.FailureKind);
+            Assert.Equal("execution_timed_out", killed.Value.Job.ErrorCode);
+            Assert.False(killed.Value.StillRunning);
+            Assert.False(killed.Value.TimedOut);
+            Assert.Equal((bool?)false, killed.Value.CommandSucceeded);
+        }
+        finally
+        {
+            foreach (JobInfo job in jobs.List())
+            {
+                jobs.Cancel(job.Id);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task RunProcess_ShortWaitSetsTimedOutWhileStillRunning()
+    {
+        ScriptedLauncher blocking = new(async (_, token) =>
+        {
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        });
+        (ProcessTools tools, JobManager jobs) = CreateProcessTools(blocking);
+        try
+        {
+            OperationResult<RunProcessResult> result = await tools.RunProcess(
+                "tools:tool.exe",
+                wait: 1,
+                cancellationToken: Cancel);
+
+            Assert.True(result.Success, result.Error);
+            Assert.True(result.Value!.StillRunning);
+            Assert.True(result.Value.TimedOut);
+            Assert.Equal(JobState.Running, result.Value.Job.State);
+            Assert.Null(result.Value.CommandSucceeded);
+            Assert.Null(result.Value.Job.CommandSucceeded);
+        }
+        finally
+        {
+            foreach (JobInfo job in jobs.List())
+            {
+                jobs.Cancel(job.Id);
+            }
+        }
+    }
+
+    [Fact]
+    public void JobAndProcessTools_UseStructuredContent()
+    {
+        AssertStructuredTools(typeof(JobTools), ["cancel_job", "get_job", "list_jobs", "read_job_output", "wait_job"]);
+        AssertStructuredTools(typeof(ProcessTools), ["close_app", "kill_process", "list_processes", "run_process"]);
+    }
+
+    private JobManager CreateJobs() => new(new VestigoOptions(), Path.Combine(_root, Guid.NewGuid().ToString("N")));
+
+    private (ProcessTools Tools, JobManager Jobs) CreateProcessTools(IProcessLauncher launcher)
+    {
+        string executable = Path.Combine(_root, "tool.exe");
+        if (!File.Exists(executable))
+        {
+            File.WriteAllText(executable, "fixture");
+        }
+
+        VestigoOptions options = new()
+        {
+            Roots = [new RootDefinition { Name = "tools", Path = _root, Access = RootAccess.Read | RootAccess.Execute }]
+        };
+        RootPolicy roots = new(options);
+        JobManager jobs = CreateJobs();
+        ProcessTools tools = new(
+            roots,
+            new ExecutableResolver(roots, options),
+            jobs,
+            launcher,
+            new AppCloser(new SessionHelperClient(launcher)));
+        return (tools, jobs);
+    }
+
+    private async Task<string> Start(JobManager jobs, Func<JobContext, CancellationToken, Task<int>> work, TimeSpan? executionTimeout = null)
+    {
+        OperationResult<JobInfo> started = jobs.Start("test", "case", work, executionTimeout);
+        Assert.True(started.Success, started.Error);
+        return started.Value!.Id;
+    }
+
+    private async Task<JobInfo> Finish(Func<JobContext, CancellationToken, Task<int>> work, TimeSpan? executionTimeout = null)
+    {
+        JobManager jobs = CreateJobs();
+        string id = await Start(jobs, work, executionTimeout);
+        return await AwaitJob(jobs, id, executionTimeout is null ? TimeSpan.FromSeconds(10) : TimeSpan.FromSeconds(5));
+    }
+
+    private static async Task<JobInfo> AwaitJob(JobManager jobs, string id, TimeSpan? timeout = null)
+    {
+        OperationResult<JobInfo> done = await jobs.WaitAsync(id, timeout ?? TimeSpan.FromSeconds(10), Cancel);
+        Assert.True(done.Success, done.Error);
+        return done.Value!;
+    }
+
+    private static async Task<JobOutputPage> Read(
+        JobManager jobs,
+        string id,
+        long offset = 0,
+        int? limit = null,
+        string stream = "combined",
+        bool fromEnd = false,
+        int? startLine = null,
+        int? lineCount = null,
+        int waitSeconds = 0)
+    {
+        OperationResult<JobOutputPage> page = await jobs.ReadOutputAsync(
+            id,
+            offset,
+            limit,
+            stream,
+            fromEnd,
+            startLine,
+            lineCount,
+            waitSeconds,
+            Cancel);
+        Assert.True(page.Success, page.Error);
+        return page.Value!;
+    }
+
+    private static void AssertTail(string payload, byte[] raw, JobOutputPage page, string expected)
+    {
+        Assert.Equal(expected, page.Text);
+        Assert.Equal("stdout", page.Stream);
+        Assert.DoesNotContain('\uFFFD', page.Text);
+        Assert.True(payload.EndsWith(page.Text, StringComparison.Ordinal));
+        Assert.Equal(Encoding.UTF8.GetByteCount(page.Text), page.ReturnedBytes);
+        AssertLeadByte(raw, page);
+    }
+
+    private static void AssertLeadByte(byte[] raw, JobOutputPage page)
+    {
+        if (page.Text.Length == 0)
+        {
+            return;
+        }
+
+        int start = checked((int)page.StartOffset);
+        Assert.InRange(start, 0, raw.Length - 1);
+        Assert.NotEqual(0x80, raw[start] & 0xC0);
+        Assert.Equal(page.StartOffset + page.ReturnedBytes, page.NextOffset);
+    }
+
+    private static void AssertStructuredTools(Type type, string[] names)
+    {
+        List<string> found = [];
+        foreach (MethodInfo method in type.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly))
+        {
+            McpServerToolAttribute? attribute = method.GetCustomAttribute<McpServerToolAttribute>();
+            if (attribute is null)
+            {
+                continue;
+            }
+
+            Assert.False(string.IsNullOrEmpty(attribute.Name));
+            Assert.True(attribute.UseStructuredContent, attribute.Name);
+            found.Add(attribute.Name);
+        }
+
+        Assert.Equal(names, found.OrderBy(name => name, StringComparer.Ordinal).ToArray());
+    }
+
+    private sealed class ScriptedLauncher(Func<JobContext, CancellationToken, Task<int>> run) : IProcessLauncher
+    {
+        public OperationResult<bool> CheckAvailability(LaunchContext context, bool elevated) =>
+            OperationResult<bool>.Ok(true);
+
+        public Task<int> RunAsync(LaunchRequest request, JobContext output, CancellationToken cancellationToken) =>
+            run(output, cancellationToken);
+    }
+}

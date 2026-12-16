@@ -6,7 +6,7 @@ Vestigo is a Windows lab server. The notes below are the bounds of each tool and
 
 - Windows only. The Trace module does not enable the NT Kernel Logger or kernel-mode realtime providers.
 - Trace tools decode events and do not record a raw ETL file. The opt-in Performance module can capture a bounded kernel-latency summary (`AllowKernelTrace`), a raw WPR `.etl` (`AllowRawEtlCapture`), and a drop-only pktmon session (`AllowPacketDropCapture`).
-- There is no server push. Follow a live capture by long-polling `read_capture` or `read_debug_output` with `waitSeconds`. An external session can be read with `attach_etw_session` once `Vestigo:AttachableSessions` lists it.
+- There is no server push. Follow a live capture by long-polling `read_capture` or `read_debug_output` with `waitSeconds`, and a running job by long-polling `read_job_output` the same way. An external session can be read with `attach_etw_session` once `Vestigo:AttachableSessions` lists it.
 - `/` explains MCP connection setup. `/health` is always anonymous. `/mcp` and `/files` are anonymous only while `ApiTokens` is empty.
 - Traffic is plain HTTP while `Vestigo:Tls` is `Off` (the preferred default for internal (V)LANs and VPNs, paired with an API token on any interface). Full TLS (`AutoSelfSigned` plus `vestigo-connect` with an `https://` URL and the SPKI pin from `/config`, a `Certificate` you already trust, or a TLS-terminating proxy) is optional and reserved for power users or untrusted networks. Binding beyond loopback without tokens logs a startup warning. Self-signed HTTPS without a pin fails in most MCP agents. A persisted AutoSelfSigned PFX that cannot be read fails startup; overlapping starts that share a settings directory before either file exists are not serialized.
 - `vestigo-connect` is a Native AOT stdio client, not part of the MSI. HTTP upstream URLs are refused when a pin, custom CA, `--local-proxy`, or bearer token is set. `--local-proxy` requires an `https://` upstream URL and forwards only `/files`, `/desktop/shares`, `/system/logon/consent`, and non-script MudBlazor static assets on `127.0.0.1`. It returns 403 for `/config`, `/mcp`, `/health`, `/`, `/_blazor`, `/_framework`, and other `/_content`. A pin mismatch fails closed. The proxy never injects the API token into browser or transfer requests.
@@ -15,6 +15,13 @@ Vestigo is a Windows lab server. The notes below are the bounds of each tool and
 ## Local configuration
 
 `/config` edits settings and can restart the installed service, and only for a direct loopback client. Local users can read credentials and change privileged settings without an API token. Never proxy the configuration page or its Blazor transport. See [configuration](configuration.md#local-configuration-page).
+
+## Jobs and process output
+
+- `read_job_output` returns one page of at most `MaxJobReadBytes`. `HasMore` means call again with `NextOffset`. `waitSeconds` returns when new bytes are written, the job finishes, or the wait elapses, and it is clamped to `MaxReadWait` (at most two minutes). An empty page at the current end means nothing new was written during that wait.
+- Stdout and stderr are separate spools. `combined` is the chronological combined log when the job appended through `WriteStdout` and `WriteStderr`. A child that writes the stdout and stderr files directly, leaving the combined log empty, is read as stdout followed by stderr. `fromEnd` and `startLine` are separate modes. `startLine` is 1-based. A tail starts on a UTF-8 character boundary, so the returned byte count can differ from `limit` by the few bytes needed to keep that boundary. Vestigo does not transcode the console OEM code page.
+- Output past `MaxJobOutputBytes` sets `OutputTruncated` and drops later writes. Stopping the process for that limit ends the job as `output_limit_exceeded`. `timeoutSeconds` on `run_process` (1 to 3600) ends the job as `timed_out` with `ErrorCode` `execution_timed_out`. `wait_job`'s `TimedOut` means the wait ended while the job was still running.
+- `CommandSucceeded` is null while the job is running, true only for exit code 0, and false after a non-zero exit, launch failure, execution timeout, cancellation, output-limit kill, or internal error. `run_process` with `wait: 0` returns that launch result on the job, including an immediate `launch_failed`. `includeOutput` on `wait_job` returns one page (`tail` and `outputLimit` bound it), for the requested `stream`. Structured content repeats the tool result.
 
 ## Elevation and session context
 

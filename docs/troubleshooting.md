@@ -102,6 +102,16 @@ A successful call can still return `mode` `unknown`. `providers_unavailable` mea
 
 A default install reports Healthy: empty trace-root lists use the built-in `traces` folder. Unhealthy means the spool directory or, when either list uses that default, the `traces` folder is not writable.
 
+## Job output or a process job failed
+
+`job_not_found` means the id is unknown or `JobRetention` already removed it. `too_many_jobs` means `MaxConcurrentJobs` jobs are already running. `invalid_request` on `read_job_output` means `stream` is not `stdout`, `stderr`, or `combined`, `offset` is negative, `startLine` or `lineCount` is below 1, or `fromEnd` was combined with `startLine`. `timeoutSeconds` outside 1..3600 on `run_process` is `invalid_request`.
+
+`FailureKind` `none` with `StateName` `succeeded` is exit code 0 (`CommandSucceeded` true). `non_zero_exit` means the process exited with another code (`ErrorCode` `non_zero_exit`, `CommandSucceeded` false). `launch_failed` means the process never started; `ErrorCode` is the launcher code, such as `start_failed`. `timed_out` with `ErrorCode` `execution_timed_out` means the execution limit killed the job and the exit code is empty. `cancelled` means `cancel_job` cancelled the job token. `output_limit_exceeded` means the process was stopped because the spool passed `MaxJobOutputBytes`. `OutputTruncated` is also set when later output was dropped. `internal_error` means the job threw. `CommandSucceeded` is null while `StateName` is `running`.
+
+`wait_job` with `TimedOut: true` means the wait ended and the job was still running. Read `FailureKind` to see whether an execution limit killed it. `includeOutput` with `stream: stderr` and `tail: true` puts the end of stderr on `Output`. Stdout is a different stream. A console program can still emit OEM text. A tail or a page starts on a UTF-8 character boundary and contains only complete characters.
+
+`run_process` with `wait: 0` returns after launch is observed. An immediate launch failure is `FailureKind` `launch_failed` and `StillRunning` false on that result. `outputStream` chooses the stream in `Output` when `wait` is greater than 0. `TimedOut` on that result means the wait ended with the job still running.
+
 ## Interactive-session tools fail
 
 `close_app`, `list_windows`, `list_displays`, `inspect_screen`, `find_on_screen`, `send_input`, `list_audio_endpoints`, and `set_default_audio_endpoint` default to `context: interactive` (the console user's session through the session helper). `context: service` runs those tools in-process on the service desktop and does not need a console user. `take_screenshot` is interactive only. `run_process` defaults to `service`. `context: interactive` uses the console user unless `sessionId` names another session and `Vestigo:Processes:AllowSessionTargeting` is true. `close_app` outcome `stillRunning` means the process captured before `WM_CLOSE` was still alive after the grace period; `unknown` means that check failed, so the process is left out of `StillRunning` and was not killed. A per-process `verificationError` is `pid_reused` (the pid now belongs to a different process), `verification_failed` or `identity_unreadable`; `postError` carries a failed `WM_CLOSE` post.

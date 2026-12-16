@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Text.Json.Serialization;
 
 using ModelContextProtocol.Server;
 
@@ -10,7 +11,15 @@ using Vestigo.Security;
 namespace Vestigo.Processes;
 
 /// <summary>Result of <c>run_process</c>: the job plus the end of its output when the caller waited.</summary>
-public sealed record RunProcessResult(JobInfo Job, string? OutputTail, long NextOffset, bool StillRunning, ProcessLaunchReport? Launch = null);
+public sealed record RunProcessResult(
+    JobInfo Job,
+    string? OutputTail,
+    long NextOffset,
+    bool StillRunning,
+    ProcessLaunchReport? Launch = null,
+    bool TimedOut = false,
+    bool? CommandSucceeded = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] JobOutputPage? Output = null);
 
 /// <summary>
 ///     MCP tools that start, list, close, and kill processes. They execute arbitrary code as the Vestigo service
@@ -28,7 +37,7 @@ public sealed class ProcessTools(
 {
     private const int TailBytes = 16 * 1024;
 
-    [McpServerTool(Name = "run_process")]
+    [McpServerTool(Name = "run_process", UseStructuredContent = true)]
     [Description(
         "Starts a process as a job. path is a file under a root with Execute access (name:relative\\path or absolute), "
         + "or a bare name such as cmd.exe when AllowPathLookup is enabled. .ps1 files run through pwsh.exe, else powershell.exe. "
@@ -36,7 +45,9 @@ public sealed class ProcessTools(
         + "unless desktopSessionId selects a managed test desktop or sessionId targets an explicit Windows session "
         + "(requires Vestigo:Processes:AllowSessionTargeting). elevated: true uses the linked administrator token. "
         + "The result reports the process id, Windows session, window station, desktop, and elevation actually used. "
-        + "stdout and stderr go to the job output. wait > 0 waits that many seconds and returns the output tail; wait 0 returns the job id immediately.")]
+        + "stdout and stderr go to separate job spools. outputStream selects the tail returned when wait > 0. "
+        + "timeoutSeconds is an execution limit. wait > 0 waits that many seconds and returns the output tail; "
+        + "wait 0 returns after launch is observed, including an immediate launch failure.")]
     public async Task<OperationResult<RunProcessResult>> RunProcess(
         [Description("Executable or script path, or a bare name resolved from PATH.")] string path,
         [Description("Command-line arguments, one array element per argument.")] string[]? args = null,
@@ -46,12 +57,24 @@ public sealed class ProcessTools(
         [Description("Interactive only: run with the elevated linked token.")] bool elevated = false,
         [Description("Managed desktop session id from create_desktop_session. Requires context interactive. Omit to keep winsta0\\default.")] string? desktopSessionId = null,
         [Description("Interactive only: target an explicit WTS session id from list_logon_sessions (including active RDP or disconnected user sessions). Requires Vestigo:Processes:AllowSessionTargeting. Never reconnects, unlocks, or elevates silently.")] int? sessionId = null,
-        [Description("Seconds to wait (0 to 300) before returning. 0 returns the job id immediately.")] int wait = 0,
+        [Description("Seconds to wait (0 to 300) before returning. 0 returns after launch is observed.")] int wait = 0,
+        [Description("Execution limit in seconds, from 1 to 3600. The process tree is killed and the job fails with execution_timed_out.")] int? timeoutSeconds = null,
+        [Description("Stream returned when wait > 0: combined, stdout, or stderr.")] string outputStream = "combined",
         CancellationToken cancellationToken = default)
     {
         if (!TryParseContext(context, out LaunchContext launchContext))
         {
             return Fail("invalid_request", "context must be 'service' or 'interactive'.");
+        }
+
+        if (timeoutSeconds is int timeout && (timeout < 1 || timeout > 3600))
+        {
+            return Fail("invalid_request", "timeoutSeconds must be between 1 and 3600.");
+        }
+
+        if (outputStream is not ("combined" or "stdout" or "stderr"))
+        {
+            return Fail("invalid_request", "outputStream must be 'combined', 'stdout', or 'stderr'.");
         }
 
         IReadOnlyList<string> arguments = args ?? [];
@@ -173,10 +196,12 @@ public sealed class ProcessTools(
             string description = sessionId is int sid
                 ? $"interactive(session {sid}): {fileName}"
                 : $"{launchContext.ToString().ToLowerInvariant()}: {fileName}";
+            TimeSpan? executionTimeout = timeoutSeconds is int limit ? TimeSpan.FromSeconds(limit) : null;
             OperationResult<JobInfo> started = jobs.Start(
                 "process",
                 description,
-                (output, token) => launcher.RunAsync(request, output, token));
+                (output, token) => launcher.RunAsync(request, output, token),
+                executionTimeout);
             if (!started.Success)
             {
                 return Fail(started.ErrorCode!, started.Error!);
@@ -210,30 +235,35 @@ public sealed class ProcessTools(
             lease?.Dispose();
             lease = null;
 
-            JobInfo startedInfo = jobs.Get(startedId!) is { Success: true, Value: { } current }
-                ? WithLaunch(current, launch)
-                : WithLaunch(started.Value!, launch);
+            JobInfo current = jobs.Get(startedId!).Value ?? started.Value!;
+            current = WithLaunch(current, launch);
             int seconds = Math.Clamp(wait, 0, 300);
             if (seconds == 0)
             {
                 return OperationResult<RunProcessResult>.Ok(new RunProcessResult(
-                    startedInfo,
+                    current,
                     null,
                     0,
-                    startedInfo.State == JobState.Running,
-                    launch));
+                    current.State == JobState.Running,
+                    launch,
+                    TimedOut: false,
+                    CommandSucceeded: current.CommandSucceeded));
             }
 
             OperationResult<JobInfo> finished = await jobs.WaitAsync(started.Value.Id, TimeSpan.FromSeconds(seconds), cancellationToken).ConfigureAwait(false);
             JobInfo info = WithLaunch(finished.Value!, launch);
             long offset = Math.Max(0, info.OutputBytes - TailBytes);
-            OperationResult<JobOutputPage> page = jobs.ReadOutput(info.Id, offset, TailBytes);
+            OperationResult<JobOutputPage> page = jobs.ReadOutput(info.Id, offset, TailBytes, stream: outputStream, fromEnd: true);
+            bool stillRunning = info.State == JobState.Running;
             return OperationResult<RunProcessResult>.Ok(new RunProcessResult(
                 info,
                 page.Value?.Text,
                 page.Value?.NextOffset ?? 0,
-                info.State == JobState.Running,
-                launch));
+                stillRunning,
+                launch,
+                TimedOut: stillRunning,
+                CommandSucceeded: info.CommandSucceeded,
+                Output: page.Value));
         }
         catch (OperationCanceledException)
         {
@@ -301,7 +331,7 @@ public sealed class ProcessTools(
         }
     }
 
-    [McpServerTool(Name = "list_processes")]
+    [McpServerTool(Name = "list_processes", UseStructuredContent = true)]
     [Description("Lists running processes with pid, name, session id and start time. Filters are optional.")]
     public IReadOnlyList<ProcessSummary> ListProcesses(
         [Description("Case-insensitive substring of the process name.")] string? nameFilter = null,
@@ -310,7 +340,7 @@ public sealed class ProcessTools(
         [Description("Maximum rows, 1 to 2000.")] int limit = 500) =>
         ProcessControl.List(nameFilter, pid, sessionId, Math.Clamp(limit, 1, 2000));
 
-    [McpServerTool(Name = "close_app")]
+    [McpServerTool(Name = "close_app", UseStructuredContent = true)]
     [Description(
         "Politely closes applications by posting WM_CLOSE to their top-level windows. Select by pid, processName and/or "
         + "titleRegex (filters combine: pid or name, narrowed by title). Waits gracefulTimeoutSeconds, then returns per-process "
@@ -348,7 +378,7 @@ public sealed class ProcessTools(
         return await closer.CloseAsync(selector, Math.Clamp(gracefulTimeoutSeconds, 0, 600), launchContext, elevated, cancellationToken).ConfigureAwait(false);
     }
 
-    [McpServerTool(Name = "kill_process")]
+    [McpServerTool(Name = "kill_process", UseStructuredContent = true)]
     [Description(
         "Terminates a process by pid or exact name. entireTree also kills its descendants. "
         + "Refuses the Vestigo process, pid 0 and pid 4.")]

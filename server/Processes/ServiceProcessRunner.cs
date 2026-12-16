@@ -25,8 +25,8 @@ internal static class ServiceProcessRunner
                 }
             })
             .WithValidation(CommandResultValidation.None)
-            .WithStandardOutputPipe(new JobOutputPipe(output))
-            .WithStandardErrorPipe(new JobOutputPipe(output));
+            .WithStandardOutputPipe(new JobOutputPipe(output, isError: false))
+            .WithStandardErrorPipe(new JobOutputPipe(output, isError: true));
         if (request.WorkingDirectory is not null)
         {
             command = command.WithWorkingDirectory(request.WorkingDirectory);
@@ -81,7 +81,7 @@ internal static class ServiceProcessRunner
     }
 
     /// <summary>Decodes UTF-8 chunks and appends them to the job spool, which enforces the output cap.</summary>
-    private sealed class JobOutputPipe(JobContext output) : PipeTarget
+    private sealed class JobOutputPipe(JobContext output, bool isError) : PipeTarget
     {
         public override async Task CopyFromAsync(Stream source, CancellationToken cancellationToken = default)
         {
@@ -90,7 +90,15 @@ internal static class ServiceProcessRunner
             int read;
             while ((read = await reader.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false)) > 0)
             {
-                output.Write(new string(buffer, 0, read));
+                string text = new(buffer, 0, read);
+                if (isError)
+                {
+                    output.WriteStderr(text);
+                }
+                else
+                {
+                    output.WriteStdout(text);
+                }
             }
         }
     }

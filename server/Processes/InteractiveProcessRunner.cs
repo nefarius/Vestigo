@@ -46,7 +46,8 @@ internal static class InteractiveProcessRunner
     public static async Task<int> RunAsync(LaunchRequest request, JobContext output, CancellationToken cancellationToken)
     {
         using PreparedToken token = OpenUserToken(request.Elevated, request.TargetSessionId);
-        using SafeFileHandle spool = OpenSpool(output.OutputPath);
+        using SafeFileHandle stdoutSpool = OpenSpool(output.StdoutPath);
+        using SafeFileHandle stderrSpool = OpenSpool(output.StderrPath);
         using SafeFileHandle nul = OpenNul();
         using SafeFileHandle job = CreateKillOnCloseJob();
 
@@ -58,9 +59,9 @@ internal static class InteractiveProcessRunner
         using StartedProcess started = StartSuspended(
             token.Handle,
             request,
-            spool,
+            stderrSpool,
             request.StandardInput ?? nul,
-            request.StandardOutput ?? spool,
+            request.StandardOutput ?? stdoutSpool,
             block,
             desktop);
         bool assigned = false;
@@ -91,6 +92,7 @@ internal static class InteractiveProcessRunner
             await Task.Run(() => PInvoke.WaitForSingleObject(started.Process, PInvoke.INFINITE), CancellationToken.None).ConfigureAwait(false);
             await monitorStop.CancelAsync().ConfigureAwait(false);
             await monitor.ConfigureAwait(false);
+            output.MaterializeCombined();
 
             cancellationToken.ThrowIfCancellationRequested();
             return PInvoke.GetExitCodeProcess(started.Process, out uint exitCode) ? unchecked((int)exitCode) : -1;
@@ -116,10 +118,19 @@ internal static class InteractiveProcessRunner
         try
         {
             using PeriodicTimer timer = new(TimeSpan.FromMilliseconds(250));
+            long seen = output.OutputBytes;
             while (await timer.WaitForNextTickAsync(stop).ConfigureAwait(false))
             {
+                long now = output.OutputBytes;
+                if (now != seen)
+                {
+                    seen = now;
+                    output.PulseOutput();
+                }
+
                 if (output.LimitExceeded)
                 {
+                    output.MarkOutputLimitKilled();
                     output.WriteTruncationMarker();
                     PInvoke.TerminateJobObject(job, 1);
                     return;
@@ -202,7 +213,7 @@ internal static class InteractiveProcessRunner
     private static unsafe StartedProcess StartSuspended(
         SafeFileHandle token,
         LaunchRequest request,
-        SafeHandle spool,
+        SafeHandle stderr,
         SafeHandle stdin,
         SafeHandle stdout,
         char[] block,
@@ -211,12 +222,12 @@ internal static class InteractiveProcessRunner
         char[] commandLine = (CommandLineBuilder.Build(request.Executable, request.Arguments) + '\0').ToCharArray();
         HANDLE stdinHandle = (HANDLE)stdin.DangerousGetHandle();
         HANDLE stdoutHandle = (HANDLE)stdout.DangerousGetHandle();
-        HANDLE spoolHandle = (HANDLE)spool.DangerousGetHandle();
-        // CreateProcess rejects a handle list that names the same handle twice. Stdin may be NUL and stdout may be the spool.
+        HANDLE stderrHandle = (HANDLE)stderr.DangerousGetHandle();
+        // CreateProcess rejects a handle list that names the same handle twice. Stdin may be NUL and stdout may equal stderr.
         HANDLE* inherited = stackalloc HANDLE[3];
         int inheritedCount = AddInheritedHandle(inherited, 0, stdinHandle);
         inheritedCount = AddInheritedHandle(inherited, inheritedCount, stdoutHandle);
-        inheritedCount = AddInheritedHandle(inherited, inheritedCount, spoolHandle);
+        inheritedCount = AddInheritedHandle(inherited, inheritedCount, stderrHandle);
 
         // Only these handles are inherited, so concurrent launches cannot leak each other's spool files.
         nuint attributeSize = 0;
@@ -256,7 +267,7 @@ internal static class InteractiveProcessRunner
                 startup.StartupInfo.dwFlags = STARTUPINFOW_FLAGS.STARTF_USESTDHANDLES;
                 startup.StartupInfo.hStdInput = stdinHandle;
                 startup.StartupInfo.hStdOutput = stdoutHandle;
-                startup.StartupInfo.hStdError = spoolHandle;
+                startup.StartupInfo.hStdError = stderrHandle;
                 startup.lpAttributeList = list;
 
                 PROCESS_CREATION_FLAGS flags = PROCESS_CREATION_FLAGS.CREATE_UNICODE_ENVIRONMENT
