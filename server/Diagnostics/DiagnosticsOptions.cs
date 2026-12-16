@@ -29,6 +29,9 @@ public sealed class DiagnosticsOptions
     /// <summary>Allows <c>stage_kernel_dump</c>. The tool stays disabled until this is true.</summary>
     public bool AllowKernelDumpStaging { get; set; }
 
+    /// <summary>Allows <c>collect_diagnostic_bundle</c>. The tool stays disabled until this is true.</summary>
+    public bool AllowEvidenceBundles { get; set; }
+
     /// <summary>Hosts, or <c>host:port</c> entries, that network probes may contact. Empty allows none.</summary>
     public string[] AllowedProbeDestinations { get; set; } = [];
 
@@ -91,6 +94,12 @@ public sealed class DiagnosticsOptions
 
     /// <summary>Free bytes that must remain on the output volume after reserving <see cref="MaxDumpBytes"/>.</summary>
     public long MinDumpFreeBytes { get; set; } = 1024L * 1024 * 1024;
+
+    /// <summary>Maximum uncompressed bytes stored in one <c>collect_diagnostic_bundle</c> zip, including the manifest.</summary>
+    public long MaxBundleBytes { get; set; } = 64L * 1024 * 1024;
+
+    /// <summary>Free bytes that must be available on the output volume before an evidence bundle is written.</summary>
+    public long MinBundleFreeBytes { get; set; } = 1024L * 1024 * 1024;
 
     public void Validate()
     {
@@ -192,6 +201,16 @@ public sealed class DiagnosticsOptions
         if (MinDumpFreeBytes is < 64L * 1024 * 1024 or > 16L * 1024 * 1024 * 1024)
         {
             throw new InvalidOperationException("Vestigo:Diagnostics:MinDumpFreeBytes must be between 67108864 and 17179869184.");
+        }
+
+        if (MaxBundleBytes is < 1024L * 1024 or > 1024L * 1024 * 1024)
+        {
+            throw new InvalidOperationException("Vestigo:Diagnostics:MaxBundleBytes must be between 1048576 and 1073741824.");
+        }
+
+        if (MinBundleFreeBytes < 0)
+        {
+            throw new InvalidOperationException("Vestigo:Diagnostics:MinBundleFreeBytes must be zero or greater.");
         }
 
         if (AllowedProbeDestinations is null || AllowedProbeDestinations.Length > 64)

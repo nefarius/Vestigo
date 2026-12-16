@@ -200,6 +200,7 @@ public static class ModuleRegistry
         bool diagnosticsPlayback = diagnostics && options.Diagnostics.AllowAudioPlayback;
         bool diagnosticsDumps = diagnostics && options.Diagnostics.AllowProcessDumps;
         bool diagnosticsKernelDumps = diagnostics && options.Diagnostics.AllowKernelDumpStaging;
+        bool diagnosticsEvidence = diagnostics && options.Diagnostics.AllowEvidenceBundles;
         bool diagnosticsFirewall = diagnostics && options.Diagnostics.AllowFirewallInventory;
         bool diagnosticsVerifier = diagnostics && options.Diagnostics.AllowDriverVerifier;
         if (capabilities.Count == 0 && !debugOutput && !desktop && !audio && !diagnostics && !performance && !servicing && !registry)
@@ -263,7 +264,7 @@ public static class ModuleRegistry
             if (diagnostics)
             {
                 names.Add("Diagnostics");
-                clauses.Add(DiagnosticsClause(reach, diagnosticsOnline, diagnosticsProbes, diagnosticsNetwork, diagnosticsPlayback, diagnosticsDumps, diagnosticsFirewall, diagnosticsVerifier, diagnosticsKernelDumps));
+                clauses.Add(DiagnosticsClause(reach, diagnosticsOnline, diagnosticsProbes, diagnosticsNetwork, diagnosticsPlayback, diagnosticsDumps, diagnosticsFirewall, diagnosticsVerifier, diagnosticsKernelDumps, diagnosticsEvidence));
             }
 
             if (performance)
@@ -323,7 +324,7 @@ public static class ModuleRegistry
 
         if (diagnostics)
         {
-            extras += "The Diagnostics module is also enabled, so the same clients can " + DiagnosticsDetail(diagnosticsOnline, diagnosticsProbes, diagnosticsNetwork, diagnosticsPlayback, diagnosticsDumps, diagnosticsFirewall, diagnosticsVerifier, diagnosticsKernelDumps) + " ";
+            extras += "The Diagnostics module is also enabled, so the same clients can " + DiagnosticsDetail(diagnosticsOnline, diagnosticsProbes, diagnosticsNetwork, diagnosticsPlayback, diagnosticsDumps, diagnosticsFirewall, diagnosticsVerifier, diagnosticsKernelDumps, diagnosticsEvidence) + " ";
         }
 
         if (performance)
@@ -342,10 +343,10 @@ public static class ModuleRegistry
                "This is acceptable for an isolated lab network; otherwise configure Vestigo:ApiTokens.";
     }
 
-    private static string DiagnosticsClause(string reach, bool online, bool probes, bool network, bool playback, bool dumps, bool firewall, bool verifier, bool kernelDumps) =>
-        $"{reach} can {DiagnosticsDetail(online, probes, network, playback, dumps, firewall, verifier, kernelDumps)}";
+    private static string DiagnosticsClause(string reach, bool online, bool probes, bool network, bool playback, bool dumps, bool firewall, bool verifier, bool kernelDumps, bool evidence) =>
+        $"{reach} can {DiagnosticsDetail(online, probes, network, playback, dumps, firewall, verifier, kernelDumps, evidence)}";
 
-    private static string DiagnosticsDetail(bool online, bool probes, bool network, bool playback, bool dumps, bool firewall, bool verifier, bool kernelDumps)
+    private static string DiagnosticsDetail(bool online, bool probes, bool network, bool playback, bool dumps, bool firewall, bool verifier, bool kernelDumps, bool evidence)
     {
         string text = online
             ? "inspect binaries inside configured roots, verify signatures including online revocation checks, list loaded modules of running processes, read SetupAPI device-install logs, explain a device problem code, explain a driver load failure from cited evidence, list graphics adapters, list TCP and UDP bindings owned by a process or the whole machine, inspect TCP connection statistics, read routing, DNS, and proxy configuration, list Media Foundation video encoders and camera formats, check an audio format, list Windows Error Reporting report metadata, read Driver Verifier state, and list kernel dump file names and header metadata."
@@ -373,6 +374,11 @@ public static class ModuleRegistry
         if (kernelDumps)
         {
             text += " Kernel dump staging may copy a selected kernel dump into a Write root and issue a one-time download ticket.";
+        }
+
+        if (evidence)
+        {
+            text += " Evidence bundles may archive selected host, software, service, process, job, file, event-log, and screenshot data into a Write root and can issue a one-time download ticket.";
         }
 
         if (firewall)

@@ -380,6 +380,8 @@ public class DiagnosticsTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => new VestigoOptions { Diagnostics = { MaxProcessModules = 0 } }.Validate());
         Assert.Throws<InvalidOperationException>(() => new VestigoOptions { Diagnostics = { MaxInspectBytes = 10 } }.Validate());
         Assert.Throws<InvalidOperationException>(() => new VestigoOptions { Diagnostics = { MaxDumpBytes = 10 } }.Validate());
+        Assert.Throws<InvalidOperationException>(() => new VestigoOptions { Diagnostics = { MaxBundleBytes = 10 } }.Validate());
+        Assert.Throws<InvalidOperationException>(() => new VestigoOptions { Diagnostics = { MinBundleFreeBytes = -1 } }.Validate());
         new VestigoOptions().Validate();
     }
 

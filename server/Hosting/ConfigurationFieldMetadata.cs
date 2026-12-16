@@ -80,6 +80,9 @@ internal static class ConfigurationFieldMetadata
         "Registry:WriteAllowedPrefixes" => "Key prefixes snapshot restore may write, one HKLM, HKU, or HKCU path per line. Empty means no registry writes. Matching stops at a backslash boundary. Denied prefixes always win. The installer does not own this list, so a hand-written value survives repair. Changing it requires a service restart.",
         "ConfigSnapshots:MaxSnapshotBytes" => "Largest total file and registry bytes stored in one configuration snapshot. The default is 32 MiB (33554432). Minimum 1024, maximum 1 GiB. The page edits this as an exact byte quantity.",
         "ConfigSnapshots:DefaultTtl" => "How long a snapshot is kept when create_config_snapshot omits ttlMinutes. The default is 24 hours. Minimum 1 minute, maximum 7 days, and it cannot exceed ConfigSnapshots:MaxTtl.",
+        "Diagnostics:AllowEvidenceBundles" => "Allows collect_diagnostic_bundle to write a zip of only the collectors you select into a Write root. Off by default. The MSI exposes it as an unchecked child of Diagnostics. Requires a service restart.",
+        "Diagnostics:MaxBundleBytes" => "Maximum uncompressed bytes in one evidence bundle, including the manifest. Minimum 1 MiB (1048576), maximum 1 GiB (1073741824). Requires a service restart.",
+        "Diagnostics:MinBundleFreeBytes" => "Free bytes that must already be available on the output volume before an evidence bundle is written. Zero allows a bundle whenever free space can be read. Requires a service restart.",
         _ => null
     };
 

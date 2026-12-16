@@ -175,6 +175,7 @@ All 52 MSI feature IDs, their required parent feature, and default state:
 | `DiagnosticsAudioPlayback` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowAudioPlayback` |
 | `DiagnosticsProcessDumps` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowProcessDumps` |
 | `DiagnosticsKernelDumpStaging` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowKernelDumpStaging` |
+| `DiagnosticsEvidenceBundles` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowEvidenceBundles` |
 | `DiagnosticsFirewallInventory` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowFirewallInventory` |
 | `DiagnosticsDriverVerifier` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowDriverVerifier` |
 | `Performance` | `Jobs` | Off | `Vestigo:Modules:Performance:Enabled` |

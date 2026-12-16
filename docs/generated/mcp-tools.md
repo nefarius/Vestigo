@@ -125,6 +125,30 @@ Restores the recorded input desktop when this session switched it, applies the c
 | `id` | `string` | yes |  | Managed desktop session id. |
 | `cleanupPolicy` | `string` | no | `null` | Omit to use the policy from create_desktop_session. terminate-owned or fail-if-running. |
 
+## `collect_diagnostic_bundle`
+
+Writes a zip of selected diagnostic evidence into a root with Write access. Requires Vestigo:Diagnostics:AllowEvidenceBundles. Nothing is collected unless that collector is requested, and at least one collector is required. outputPath must be a .zip file. An existing file is kept unless overwrite is true. The output volume must have Vestigo:Diagnostics:MinBundleFreeBytes free. Uncompressed bytes, including the manifest, stop at Vestigo:Diagnostics:MaxBundleBytes. Text is redacted by default. PNG screenshots and other binary entries are stored unchanged. Software, Services, Processes, EventLog, and Desktop collectors are skipped when that module or gate is off. When the job has finished and the output root also has Read access, the result includes a one-time download ticket. wait is seconds from 0 to 300.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `outputPath` | `string` | yes |  | New or replaced .zip path in a root with Write access. |
+| `includeSystemInfo` | `bool` | no | `false` | Include host identity and capabilities. Tokens and secrets are not copied. Default false. |
+| `includeSoftware` | `bool` | no | `false` | Include installed software when the Software module is enabled. Default false. |
+| `includeServices` | `bool` | no | `false` | Include services when the Services module is enabled. Default false. |
+| `includeProcesses` | `bool` | no | `false` | Include processes when the Processes module is enabled. Default false. |
+| `jobIds` | `string[]` | no | `null` | Job ids to export, at most 20. Each contributes jobs/<id>/info.json and output.txt. |
+| `files` | `string[]` | no | `null` | Files inside a root with Read access, at most 50. Each file is capped by maxFileBytes. |
+| `eventLogs` | `DiagnosticEventLogSpec[]` | no | `null` | Event channels, at most 10. Each needs the EventLog module. |
+| `includeScreenshot` | `bool` | no | `false` | Include a PNG screenshot. Requires the Desktop module and Vestigo:Desktop:AllowScreenshots. Default false. |
+| `display` | `string` | no | `null` | GDI display name or primary, used only when includeScreenshot is true. |
+| `windowHandle` | `string` | no | `null` | Window handle from list_windows, used only when includeScreenshot is true. |
+| `redact` | `bool` | no | `true` | Redact text entries. Default true. Binary entries are never redacted. |
+| `redactPatterns` | `string[]` | no | `null` | Extra case-sensitive literals to redact, at most 32, each at most 256 characters. |
+| `includeHashes` | `bool` | no | `true` | Record SHA-256 for each archived entry. Default true. The zip hash is always returned. |
+| `maxFileBytes` | `int` | no | `4194304` | Maximum bytes read from one requested file. Default 4194304. |
+| `overwrite` | `bool` | no | `false` | Replace an existing zip. Default false. |
+| `wait` | `int` | no | `60` | Seconds to wait (0 to 300) before returning. 0 returns the job immediately. Default 60. |
+
 ## `convert_etl`
 
 Decodes ETL files to a JSON or NDJSON file inside an allowed output root and returns a summary, plus a download link when the output also lies in a Files root with Read access. See get_trace_settings for allowed roots.

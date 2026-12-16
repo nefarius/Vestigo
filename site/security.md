@@ -58,6 +58,7 @@ Even after a module is on, these actions stay off until their own setting is tru
 - `Diagnostics:AllowDriverVerifier`
 - `Diagnostics:AllowFirewallInventory`
 - `Diagnostics:AllowKernelDumpStaging`
+- `Diagnostics:AllowEvidenceBundles`
 - `Performance:AllowKernelTrace`
 - `Performance:AllowRawEtlCapture`
 - `Performance:AllowStorageProbes`
@@ -75,7 +76,7 @@ Screenshots, `inspect_screen`, and `find_on_screen` can disclose whatever is on 
 
 Managed test desktops (`Desktop:AllowDesktopSessions`) can switch the console user's input desktop. Vestigo assigns the `Vestigo-` desktop name, refuses the lock screen and UAC, and restores the recorded input desktop on close or restart.
 
-The MSI preserves hand-set `Desktop:AllowScreenshots`, `Desktop:AllowWindowPlacement`, `Desktop:AllowDisplayLayoutChanges`, `Desktop:AllowDesktopSessions`, `Input:AllowInput`, `System:AllowReboot`, `System:AllowAutoLogonChanges` and `System:AllowInteractiveLogon` on an unelevated upgrade when the matching feature stays unselected.
+The MSI preserves hand-set `Desktop:AllowScreenshots`, `Desktop:AllowWindowPlacement`, `Desktop:AllowDisplayLayoutChanges`, `Desktop:AllowDesktopSessions`, `Input:AllowInput`, `System:AllowReboot`, `System:AllowAutoLogonChanges`, `System:AllowInteractiveLogon`, and `Diagnostics:AllowEvidenceBundles` on an unelevated upgrade when the matching feature stays unselected.
 
 ## Reboot, AutoLogon, and interactive logon
 

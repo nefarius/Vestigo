@@ -52,6 +52,8 @@ public class ModuleSelectionTests
         Assert.Equal("Diagnostics", ModuleSelection.Find(ModuleSelection.DiagnosticsProcessDumps)?.Parent);
         Assert.False(ModuleSelection.Defaults()[ModuleSelection.DiagnosticsKernelDumpStaging]);
         Assert.Equal("Diagnostics", ModuleSelection.Find(ModuleSelection.DiagnosticsKernelDumpStaging)?.Parent);
+        Assert.False(ModuleSelection.Defaults()[ModuleSelection.DiagnosticsEvidenceBundles]);
+        Assert.Equal("Diagnostics", ModuleSelection.Find(ModuleSelection.DiagnosticsEvidenceBundles)?.Parent);
         Assert.False(ModuleSelection.Defaults()["Performance"]);
         Assert.Equal("Jobs", ModuleSelection.Find("Performance")?.Parent);
         Assert.False(ModuleSelection.Defaults()[ModuleSelection.PerformanceKernelTrace]);
@@ -208,6 +210,9 @@ public class ModuleSelectionTests
         Assert.True(ModuleSelection.PreservesExistingWhenUnselected(ModuleSelection.SystemAutoLogon));
         Assert.True(ModuleSelection.PreservesExistingWhenUnselected(ModuleSelection.SystemInteractiveLogon));
         Assert.True(ModuleSelection.PreservesExistingWhenUnselected(ModuleSelection.PerformancePacketDropCapture));
+        Assert.True(ModuleSelection.PreservesExistingWhenUnselected(ModuleSelection.DiagnosticsEvidenceBundles));
+        Assert.False(ModuleSelection.ShouldWriteFeatureState(ModuleSelection.DiagnosticsEvidenceBundles, requestIsExplicit: false, currentlyInstalled: false));
+        Assert.True(ModuleSelection.ShouldWriteFeatureState(ModuleSelection.DiagnosticsEvidenceBundles, requestIsExplicit: true, currentlyInstalled: false));
         Assert.False(ModuleSelection.PreservesExistingWhenUnselected(ModuleSelection.AudioSetDefault));
         Assert.False(ModuleSelection.ShouldWriteFeatureState(ModuleSelection.DesktopWindowPlacement, requestIsExplicit: false, currentlyInstalled: false));
         Assert.False(ModuleSelection.ShouldWriteFeatureState(ModuleSelection.DesktopDisplayLayout, requestIsExplicit: false, currentlyInstalled: false));
@@ -271,6 +276,22 @@ public class ModuleSelectionTests
 
         Assert.True(ModuleSelection.ReadExisting(merged)["DesktopScreenshots"]);
         Assert.DoesNotContain("DesktopScreenshots=", ModuleSelection.Serialize(new Dictionary<string, bool> { ["Desktop"] = true }));
+    }
+
+    [Fact]
+    public void Merge_WithoutEvidenceBundles_KeepsExistingAllowEvidenceBundles()
+    {
+        const string existing = """
+            { "Vestigo": { "Diagnostics": { "AllowEvidenceBundles": true }, "Modules": { "Diagnostics": { "Enabled": true } } } }
+            """;
+
+        string merged = ListenSettings.Merge(
+            existing,
+            Open(),
+            new Dictionary<string, bool> { ["Diagnostics"] = true });
+
+        Assert.True(ModuleSelection.ReadExisting(merged)["DiagnosticsEvidenceBundles"]);
+        Assert.DoesNotContain("DiagnosticsEvidenceBundles=", ModuleSelection.Serialize(new Dictionary<string, bool> { ["Diagnostics"] = true }));
     }
 
     [Fact]

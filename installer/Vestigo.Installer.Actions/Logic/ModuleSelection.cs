@@ -116,6 +116,9 @@ namespace Vestigo.Installer.Actions.Logic
 
         public const string DiagnosticsKernelDumpStaging = "DiagnosticsKernelDumpStaging";
 
+        /// <summary>Pseudo module: not a server module but <c>Vestigo:Diagnostics:AllowEvidenceBundles</c>.</summary>
+        public const string DiagnosticsEvidenceBundles = "DiagnosticsEvidenceBundles";
+
         /// <summary>Pseudo module: not a server module but <c>Vestigo:Diagnostics:AllowFirewallInventory</c>.</summary>
         public const string DiagnosticsFirewallInventory = "DiagnosticsFirewallInventory";
 
@@ -163,6 +166,7 @@ namespace Vestigo.Installer.Actions.Logic
             new OptionToggle(DiagnosticsAudioPlayback, "Diagnostics", "AllowAudioPlayback"),
             new OptionToggle(DiagnosticsProcessDumps, "Diagnostics", "AllowProcessDumps"),
             new OptionToggle(DiagnosticsKernelDumpStaging, "Diagnostics", "AllowKernelDumpStaging"),
+            new OptionToggle(DiagnosticsEvidenceBundles, "Diagnostics", "AllowEvidenceBundles"),
             new OptionToggle(DiagnosticsFirewallInventory, "Diagnostics", "AllowFirewallInventory"),
             new OptionToggle(DiagnosticsDriverVerifier, "Diagnostics", "AllowDriverVerifier"),
             new OptionToggle(SelfUpdate, "Updates", "AllowSelfUpdate"),
@@ -208,6 +212,7 @@ namespace Vestigo.Installer.Actions.Logic
             new ModuleDefinition(DiagnosticsAudioPlayback, "Audio playback probes", "Allow probe_audio_format to play a synthetic tone on a render endpoint (Vestigo:Diagnostics:AllowAudioPlayback). Format checks do not emit sound.", false, "Diagnostics"),
             new ModuleDefinition(DiagnosticsProcessDumps, "Process dumps", "Allow capture_process_dump to write a minidump into a Write root (Vestigo:Diagnostics:AllowProcessDumps). Dumps are not uploaded and no download ticket is created.", false, "Diagnostics"),
             new ModuleDefinition(DiagnosticsKernelDumpStaging, "Kernel dump staging", "Allow stage_kernel_dump to copy a dump selected by list_kernel_dumps into a Write root and issue a one-time download ticket (Vestigo:Diagnostics:AllowKernelDumpStaging). The tool result does not contain dump bytes.", false, "Diagnostics"),
+            new ModuleDefinition(DiagnosticsEvidenceBundles, "Evidence bundles", "Allow collect_diagnostic_bundle to write a zip of selected diagnostics into a Write root and issue a one-time download ticket (Vestigo:Diagnostics:AllowEvidenceBundles). Nothing is collected unless that collector is requested. Text is redacted by default.", false, "Diagnostics"),
             new ModuleDefinition(DiagnosticsFirewallInventory, "Firewall inventory", "Allow get_firewall_profiles and filtered list_firewall_rules (Vestigo:Diagnostics:AllowFirewallInventory). Reads stored policy and rule expressions, including application paths. Does not change rules and does not decide whether traffic was blocked.", false, "Diagnostics"),
             new ModuleDefinition(DiagnosticsDriverVerifier, "Driver Verifier changes", "Allow set_driver_verifier (Vestigo:Diagnostics:AllowDriverVerifier). reset_driver_verifier stays available. Those tools do not reboot.", false, "Diagnostics"),
             new ModuleDefinition("Performance", "Performance", "Sample counters, storage topology, minifilters, network adapters and NDIS/WFP filters, VM environment, scheduler jitter, process metrics, wait chains, and memory pressure. Needs Jobs. Kernel ETW, raw WPR ETL, storage probes, and packet-drop capture are separate child features.", false, "Jobs"),
@@ -334,6 +339,8 @@ namespace Vestigo.Installer.Actions.Logic
         ///     it absent, and an unelevated immediate action cannot read <c>Desktop:AllowScreenshots</c>.
         ///     <see cref="ProcessesSessionTargeting" /> is the same kind of new toggle for
         ///     <c>Processes:AllowSessionTargeting</c>: leaving it unselected must not clobber an existing true value.
+        ///     <see cref="DiagnosticsEvidenceBundles" /> is the same kind of new toggle for
+        ///     <c>Diagnostics:AllowEvidenceBundles</c>.
         ///     Omitting the name from <see cref="Serialize" /> leaves the existing value in <see cref="Apply" />.
         /// </summary>
         public static bool PreservesExistingWhenUnselected(string name)
@@ -351,7 +358,8 @@ namespace Vestigo.Installer.Actions.Logic
                    || string.Equals(name, PerformanceStorageProbes, StringComparison.OrdinalIgnoreCase)
                    || string.Equals(name, PerformancePacketDropCapture, StringComparison.OrdinalIgnoreCase)
                    || string.Equals(name, ProcessesSessionTargeting, StringComparison.OrdinalIgnoreCase)
-                   || string.Equals(name, RegistrySnapshotRestore, StringComparison.OrdinalIgnoreCase);
+                   || string.Equals(name, RegistrySnapshotRestore, StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(name, DiagnosticsEvidenceBundles, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>

@@ -1,0 +1,628 @@
+using System.IO.Compression;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
+
+using Microsoft.Extensions.Logging.Abstractions;
+
+using ModelContextProtocol.Server;
+
+using Vestigo.Configuration;
+using Vestigo.Diagnostics;
+using Vestigo.EventLogs;
+using Vestigo.Files;
+using Vestigo.Hosting;
+using Vestigo.Jobs;
+using Vestigo.Modules;
+using Vestigo.Security;
+using Vestigo.Services;
+using Vestigo.Software;
+using Vestigo.SystemInfo;
+
+namespace Vestigo.Server.Tests;
+
+public sealed class DiagnosticBundleTests : IDisposable
+{
+    private const string Token = "vestigo-bundle-token-7f3c9a";
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "vestigo-bundle-" + Guid.NewGuid().ToString("N"));
+
+    public DiagnosticBundleTests() => Directory.CreateDirectory(_root);
+
+    public void Dispose()
+    {
+        try
+        {
+            Directory.Delete(_root, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+    }
+
+    [Fact]
+    public void Tool_UsesStructuredContent()
+    {
+        McpServerToolAttribute attribute = typeof(DiagnosticBundleTools)
+            .GetMethod(nameof(DiagnosticBundleTools.CollectDiagnosticBundle))!
+            .GetCustomAttribute<McpServerToolAttribute>()!;
+        Assert.Equal("collect_diagnostic_bundle", attribute.Name);
+        Assert.True(attribute.UseStructuredContent);
+    }
+
+    [Fact]
+    public async Task Gate_StaysOffUntilEnabled()
+    {
+        Harness harness = Create(allow: false);
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            includeSystemInfo: true,
+            wait: 0);
+
+        Assert.Equal("evidence_bundles_disabled", result.ErrorCode);
+        Assert.False(File.Exists(ZipPath()));
+    }
+
+    [Fact]
+    public async Task EmptySelection_IsRejected()
+    {
+        Harness harness = Create();
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle("out:evidence.zip", wait: 0);
+
+        Assert.Equal("invalid_request", result.ErrorCode);
+        Assert.False(File.Exists(ZipPath()));
+    }
+
+    [Fact]
+    public async Task Overwrite_RefusesThenReplaces()
+    {
+        string zip = ZipPath();
+        await File.WriteAllTextAsync(zip, "old-zip");
+        Harness harness = Create();
+
+        OperationResult<CollectDiagnosticBundleResult> refused = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            files: [TextFile("note.txt", "hello")],
+            wait: 5);
+        Assert.Equal("already_exists", refused.ErrorCode);
+        Assert.Equal("old-zip", await File.ReadAllTextAsync(zip));
+
+        OperationResult<CollectDiagnosticBundleResult> replaced = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            files: [TextFile("note.txt", "hello")],
+            overwrite: true,
+            wait: 5);
+        Assert.True(replaced.Success, replaced.Error);
+        Assert.Equal(JobState.Succeeded, replaced.Value!.Job.State);
+        byte[] written = await File.ReadAllBytesAsync(zip);
+        Assert.Equal((byte)'P', written[0]);
+        Assert.Equal((byte)'K', written[1]);
+        Assert.NotEqual("old-zip", Encoding.UTF8.GetString(written));
+    }
+
+    [Fact]
+    public async Task FreeSpace_RefusesWhenTheReserveIsMissing()
+    {
+        Harness harness = Create(free: 10);
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            includeSystemInfo: true,
+            wait: 5);
+
+        Assert.Equal("insufficient_disk_space", result.ErrorCode);
+        Assert.False(File.Exists(ZipPath()));
+
+        Harness unknown = Create(free: null);
+        OperationResult<CollectDiagnosticBundleResult> unread = await unknown.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            includeSystemInfo: true,
+            wait: 5);
+        Assert.Equal("disk_space_unknown", unread.ErrorCode);
+    }
+
+    [Fact]
+    public void Redactor_CoversHeadersJsonConnectionStringsAndLiterals()
+    {
+        EvidenceRedaction bearer = EvidenceRedactor.Redact("Authorization: Bearer abc.def.ghi");
+        Assert.Equal(1, bearer.RedactionCount);
+        Assert.Contains("Authorization: Bearer [REDACTED]", bearer.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("abc.def.ghi", bearer.RedactedText, StringComparison.Ordinal);
+
+        EvidenceRedaction basic = EvidenceRedactor.Redact("Authorization: Basic dXNlcjpwYXNz");
+        Assert.Equal(1, basic.RedactionCount);
+        Assert.DoesNotContain("dXNlcjpwYXNz", basic.RedactedText, StringComparison.Ordinal);
+
+        EvidenceRedaction header = EvidenceRedactor.Redact("X-API-Key: live-key");
+        Assert.Equal(1, header.RedactionCount);
+        Assert.Contains("X-API-Key: [REDACTED]", header.RedactedText, StringComparison.Ordinal);
+
+        const string json = """{"password":"hunter2","apiKey":"key-1","token":"tok-1","secret":"sec-1"}""";
+        EvidenceRedaction secrets = EvidenceRedactor.Redact(json);
+        Assert.Equal(4, secrets.RedactionCount);
+        Assert.DoesNotContain("hunter2", secrets.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("key-1", secrets.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("tok-1", secrets.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("sec-1", secrets.RedactedText, StringComparison.Ordinal);
+
+        EvidenceRedaction connection = EvidenceRedactor.Redact("Server=db;Password=s3cret;User=sa");
+        Assert.Equal(1, connection.RedactionCount);
+        Assert.Contains("Password=[REDACTED]", connection.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("s3cret", connection.RedactedText, StringComparison.Ordinal);
+
+        EvidenceRedaction custom = EvidenceRedactor.Redact("note super-secret-value end", ["super-secret-value"]);
+        Assert.Equal(1, custom.RedactionCount);
+        Assert.Equal("note [REDACTED] end", custom.RedactedText);
+
+        string combined = bearer.RedactedText + "\n" + json + "\nServer=db;Password=s3cret;User=sa\nsuper-secret-value";
+        EvidenceRedaction all = EvidenceRedactor.Redact(
+            "Authorization: Bearer abc.def.ghi\n" + json + "\nServer=db;Password=s3cret;User=sa\nsuper-secret-value",
+            ["super-secret-value"]);
+        Assert.Equal(1 + 4 + 1 + 1, all.RedactionCount);
+        Assert.DoesNotContain("hunter2", all.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("s3cret", all.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("super-secret-value", all.RedactedText, StringComparison.Ordinal);
+        _ = combined;
+    }
+
+    [Fact]
+    public void Redactor_LeavesPngBytesUntouched()
+    {
+        byte[] png = new byte[8 + "password=hunter2"u8.Length];
+        png[0] = 0x89;
+        png[1] = (byte)'P';
+        png[2] = (byte)'N';
+        png[3] = (byte)'G';
+        png[4] = 0x0D;
+        png[5] = 0x0A;
+        png[6] = 0x1A;
+        png[7] = 0x0A;
+        "password=hunter2"u8.CopyTo(png.AsSpan(8));
+
+        Assert.True(EvidenceRedactor.IsBinary(png));
+        Assert.True(EvidenceRedactor.TryRedactContent(png, redact: true, ["password=hunter2"], out byte[] stored, out int count));
+        Assert.Equal(0, count);
+        Assert.Same(png, stored);
+    }
+
+    [Fact]
+    public async Task Bundle_WritesManifestHashesAndRedactsText()
+    {
+        string note = TextFile("note.txt", "password=hunter2\nAuthorization: Bearer abc.def\n");
+        byte[] png = Png("password=hunter2");
+        string picture = Path.Combine(_root, "picture.png");
+        await File.WriteAllBytesAsync(picture, png);
+        Harness harness = Create(
+            platform: new BundlePlatform(),
+            configure: options =>
+            {
+                options.Modules["Desktop"] = new ModuleSettings { Enabled = true };
+                options.Desktop.AllowScreenshots = true;
+            });
+        OperationResult<JobInfo> job = harness.Jobs.Start("fixture", "fixture", (context, _) =>
+        {
+            context.WriteLine("password=hunter2");
+            return Task.FromResult(0);
+        });
+        await harness.Jobs.WaitAsync(job.Value!.Id, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            includeSystemInfo: true,
+            includeSoftware: true,
+            includeServices: true,
+            jobIds: [job.Value.Id],
+            files: [note, "out:picture.png"],
+            eventLogs: [new DiagnosticEventLogSpec("Application", DateTimeOffset.UnixEpoch, 10, ["Error"])],
+            includeScreenshot: true,
+            redactPatterns: ["super-secret-value"],
+            wait: 10);
+
+        Assert.True(result.Success, result.Error);
+        CollectDiagnosticBundleResult bundle = result.Value!;
+        Assert.Equal(JobState.Succeeded, bundle.Job.State);
+        Assert.False(bundle.StillRunning);
+        Assert.False(bundle.TimedOut);
+        Assert.NotNull(bundle.Download);
+        Assert.True(bundle.Download!.SingleUse);
+        Assert.Contains("ticket=", bundle.Download.Url, StringComparison.Ordinal);
+        Assert.True(bundle.RedactionsApplied > 0);
+        Assert.Equal(HashFile(ZipPath()), bundle.BundleSha256);
+        Assert.Equal(new FileInfo(ZipPath()).Length, bundle.BundleBytes);
+
+        using ZipArchive archive = ZipFile.OpenRead(ZipPath());
+        JsonNode manifest = JsonNode.Parse(ReadEntry(archive, "manifest.json"))!;
+        Assert.Equal(1, manifest["schemaVersion"]!.GetValue<int>());
+        Assert.Equal(Environment.MachineName, manifest["hostName"]!.GetValue<string>());
+        Assert.True(manifest["redacted"]!.GetValue<bool>());
+        Assert.Equal(bundle.RedactionsApplied, manifest["totalRedactions"]!.GetValue<int>());
+        Assert.Equal(bundle.ItemCounts!["collected"], manifest["itemCounts"]!["collected"]!.GetValue<int>());
+
+        int redactions = 0;
+        foreach (JsonNode? item in manifest["items"]!.AsArray())
+        {
+            string status = item!["status"]!.GetValue<string>();
+            string archivePath = item["archivePath"]!.GetValue<string>();
+            redactions += item["redactionsApplied"]!.GetValue<int>();
+            if (status is "collected" or "truncated")
+            {
+                byte[] bytes = ReadEntryBytes(archive, archivePath);
+                Assert.Equal(item["bytes"]!.GetValue<long>(), bytes.LongLength);
+                Assert.Equal(item["sha256"]!.GetValue<string>(), Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
+                if (!archivePath.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+                {
+                    string text = Encoding.UTF8.GetString(bytes);
+                    Assert.DoesNotContain("hunter2", text, StringComparison.Ordinal);
+                    Assert.DoesNotContain("abc.def", text, StringComparison.Ordinal);
+                    Assert.DoesNotContain(Token, text, StringComparison.Ordinal);
+                }
+            }
+        }
+
+        Assert.Equal(bundle.RedactionsApplied, redactions);
+        Assert.Equal(png, ReadEntryBytes(archive, EntryPath(manifest, "picture.png")));
+        Assert.Equal(png, ReadEntryBytes(archive, "desktop/screenshot.png"));
+        string archived = string.Join('\n', archive.Entries.Select(entry => ReadEntry(archive, entry.FullName)));
+        Assert.DoesNotContain(Token, archived, StringComparison.Ordinal);
+        Assert.Contains("BUNDLE-HOST", ReadEntry(archive, "system/host-capabilities.json"), StringComparison.Ordinal);
+        Assert.Contains("[REDACTED]", ReadEntry(archive, "system/software.json"), StringComparison.Ordinal);
+        Assert.Contains("[REDACTED]", ReadEntry(archive, "jobs/" + job.Value.Id + "/output.txt"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DisabledCollectors_AreSkippedWithoutBypassingPolicy()
+    {
+        string plugins = Path.Combine(_root, "plugins");
+        Directory.CreateDirectory(plugins);
+        await File.WriteAllTextAsync(Path.Combine(plugins, "secret.txt"), "password=hunter2");
+        Harness harness = Create(configure: options =>
+        {
+            options.Plugins.Root = plugins;
+            options.Desktop.AllowScreenshots = true;
+            options.Modules["Software"] = new ModuleSettings { Enabled = false };
+            options.Modules["Services"] = new ModuleSettings { Enabled = false };
+            options.Modules["Processes"] = new ModuleSettings { Enabled = false };
+            options.Modules["EventLog"] = new ModuleSettings { Enabled = false };
+            options.Modules["Desktop"] = new ModuleSettings { Enabled = false };
+        });
+
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            includeSoftware: true,
+            includeServices: true,
+            includeProcesses: true,
+            eventLogs: [new DiagnosticEventLogSpec("System")],
+            includeScreenshot: true,
+            files: ["out:plugins/secret.txt", TextFile("note.txt", "plain")],
+            wait: 5);
+
+        Assert.True(result.Success, result.Error);
+        using ZipArchive archive = ZipFile.OpenRead(ZipPath());
+        JsonNode manifest = JsonNode.Parse(ReadEntry(archive, "manifest.json"))!;
+        Assert.Equal("module_disabled", Reason(manifest, "system/software.json"));
+        Assert.Equal("module_disabled", Reason(manifest, "system/services.json"));
+        Assert.Equal("module_disabled", Reason(manifest, "system/processes.json"));
+        Assert.Equal("module_disabled", Reason(manifest, "events/System.json"));
+        Assert.Equal("module_disabled", Reason(manifest, "desktop/screenshot.png"));
+        Assert.Equal("access_denied", Reason(manifest, "files/0-secret.txt"));
+        Assert.Null(archive.GetEntry("files/0-secret.txt"));
+        Assert.DoesNotContain("hunter2", ReadEntry(archive, "manifest.json"), StringComparison.Ordinal);
+        Assert.Equal("collected", Status(manifest, "files/1-note.txt"));
+    }
+
+    [Fact]
+    public async Task ScreenshotGate_SkipsWhenScreenshotsAreDisabled()
+    {
+        Harness harness = Create(configure: options =>
+        {
+            options.Modules["Desktop"] = new ModuleSettings { Enabled = true };
+            options.Desktop.AllowScreenshots = false;
+        });
+
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            includeScreenshot: true,
+            wait: 5);
+
+        Assert.True(result.Success, result.Error);
+        using ZipArchive archive = ZipFile.OpenRead(ZipPath());
+        JsonNode manifest = JsonNode.Parse(ReadEntry(archive, "manifest.json"))!;
+        Assert.Equal("skipped", Status(manifest, "desktop/screenshot.png"));
+        Assert.Equal("screenshots_disabled", Reason(manifest, "desktop/screenshot.png"));
+        Assert.Null(archive.GetEntry("desktop/screenshot.png"));
+    }
+
+    [Fact]
+    public async Task MaxBundleBytes_TruncatesRemainingContent()
+    {
+        string big = TextFile("big.txt", new string('A', 200 * 1024) + "password=hunter2");
+        Harness harness = Create(configure: options => options.Diagnostics.MaxBundleBytes = 32 * 1024);
+
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            files: [big],
+            wait: 5);
+
+        Assert.True(result.Success, result.Error);
+        using ZipArchive archive = ZipFile.OpenRead(ZipPath());
+        long uncompressed = archive.Entries.Sum(entry => entry.Length);
+        Assert.True(uncompressed <= 32 * 1024);
+        JsonNode manifest = JsonNode.Parse(ReadEntry(archive, "manifest.json"))!;
+        JsonNode item = manifest["items"]!.AsArray().Single(node => node!["category"]!.GetValue<string>() == "file")!;
+        Assert.Equal("truncated", item["status"]!.GetValue<string>());
+        Assert.True(item["bytes"]!.GetValue<long>() < 200 * 1024);
+        Assert.DoesNotContain("hunter2", Encoding.UTF8.GetString(ReadEntryBytes(archive, item["archivePath"]!.GetValue<string>())), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Cancellation_DeletesTheTemporaryFile()
+    {
+        Harness harness = Create();
+        TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Service.BeforeArchive = async cancellationToken =>
+        {
+            started.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+        };
+
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            files: [TextFile("note.txt", "hello")],
+            wait: 0);
+        Assert.True(result.Success, result.Error);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.NotEmpty(Directory.GetFiles(_root, "*.tmp"));
+        harness.Jobs.Cancel(result.Value!.Job.Id);
+        OperationResult<JobInfo> finished = await harness.Jobs.WaitAsync(result.Value.Job.Id, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+        Assert.Equal(JobState.Cancelled, finished.Value!.State);
+        Assert.False(File.Exists(ZipPath()));
+        Assert.Empty(Directory.GetFiles(_root, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task DownloadLink_RequiresReadAccess()
+    {
+        Harness harness = Create(access: RootAccess.Write, link: true);
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            files: [TextFile("note.txt", "hello")],
+            wait: 5);
+
+        Assert.True(result.Success, result.Error);
+        Assert.Null(result.Value!.Download);
+        Assert.True(File.Exists(ZipPath()));
+    }
+
+    [Fact]
+    public void Warning_NamesEvidenceBundlesOnlyWhenTheGateIsOpen()
+    {
+        VestigoOptions open = new()
+        {
+            ListenAddress = "127.0.0.1",
+            Modules = new Dictionary<string, ModuleSettings>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Diagnostics"] = new() { Enabled = true },
+                ["Jobs"] = new() { Enabled = true }
+            },
+            Diagnostics = { AllowEvidenceBundles = true }
+        };
+        string warning = ModuleRegistry.GetPrivilegedModuleWarning(open)!;
+        Assert.Contains("Evidence bundles", warning, StringComparison.Ordinal);
+
+        open.Diagnostics.AllowEvidenceBundles = false;
+        string without = ModuleRegistry.GetPrivilegedModuleWarning(open)!;
+        Assert.DoesNotContain("Evidence bundles", without, StringComparison.Ordinal);
+
+        open.Diagnostics.AllowEvidenceBundles = true;
+        open.ApiTokens.Add(Token);
+        Assert.Null(ModuleRegistry.GetPrivilegedModuleWarning(open));
+    }
+
+    [Fact]
+    public void Options_RejectOutOfRangeBundleLimits()
+    {
+        Assert.Throws<InvalidOperationException>(() => new VestigoOptions { Diagnostics = { MaxBundleBytes = 10 } }.Validate());
+        Assert.Throws<InvalidOperationException>(() => new VestigoOptions { Diagnostics = { MaxBundleBytes = 2L * 1024 * 1024 * 1024 } }.Validate());
+        Assert.Throws<InvalidOperationException>(() => new VestigoOptions { Diagnostics = { MinBundleFreeBytes = -1 } }.Validate());
+        new VestigoOptions { Diagnostics = { MaxBundleBytes = 1024 * 1024, MinBundleFreeBytes = 0 } }.Validate();
+    }
+
+    private Harness Create(
+        bool allow = true,
+        long? free = long.MaxValue,
+        RootAccess access = RootAccess.Read | RootAccess.Write,
+        bool link = true,
+        Action<VestigoOptions>? configure = null,
+        ISystemPlatform? platform = null)
+    {
+        VestigoOptions options = new()
+        {
+            Roots = [new RootDefinition { Name = "out", Path = _root, Access = access }],
+            ApiTokens = [Token],
+            Diagnostics =
+            {
+                AllowEvidenceBundles = allow,
+                MinBundleFreeBytes = 1024L * 1024 * 1024
+            }
+        };
+        configure?.Invoke(options);
+        RootPolicy policy = new(options);
+        JobManager jobs = new(options, Path.Combine(_root, "jobs"));
+        FileLinkIssuer? issuer = link ? new FileLinkIssuer(options, policy, new FileTicketStore(options)) : null;
+        BundlePlatform identity = platform as BundlePlatform ?? new BundlePlatform();
+        DiagnosticBundleService service = new(
+            options,
+            policy,
+            new FakeSpace(free),
+            jobs,
+            issuer,
+            capabilities: null,
+            identity,
+            new FakeSoftware(),
+            new FakeServices(),
+            eventLogs: null,
+            new FakeEvents(),
+            desktop: null,
+            new FakeShots(Png("password=hunter2")),
+            NullLogger<DiagnosticBundleService>.Instance);
+        return new Harness(service, new DiagnosticBundleTools(service), jobs);
+    }
+
+    private string TextFile(string name, string contents)
+    {
+        string path = Path.Combine(_root, name);
+        File.WriteAllText(path, contents);
+        return "out:" + name;
+    }
+
+    private string ZipPath() => Path.Combine(_root, "evidence.zip");
+
+    private static byte[] Png(string trailer)
+    {
+        byte[] extra = Encoding.UTF8.GetBytes(trailer);
+        byte[] png = new byte[8 + extra.Length];
+        png[0] = 0x89;
+        png[1] = (byte)'P';
+        png[2] = (byte)'N';
+        png[3] = (byte)'G';
+        png[4] = 0x0D;
+        png[5] = 0x0A;
+        png[6] = 0x1A;
+        png[7] = 0x0A;
+        extra.CopyTo(png, 8);
+        return png;
+    }
+
+    private static string ReadEntry(ZipArchive archive, string name)
+    {
+        ZipArchiveEntry? entry = archive.GetEntry(name) ?? throw new InvalidOperationException("Missing " + name);
+        using Stream stream = entry.Open();
+        using StreamReader reader = new(stream, Encoding.UTF8);
+        return reader.ReadToEnd();
+    }
+
+    private static byte[] ReadEntryBytes(ZipArchive archive, string name)
+    {
+        using Stream stream = archive.GetEntry(name)!.Open();
+        using MemoryStream memory = new();
+        stream.CopyTo(memory);
+        return memory.ToArray();
+    }
+
+    private static string HashFile(string path)
+    {
+        using FileStream stream = File.OpenRead(path);
+        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+    }
+
+    private static string Status(JsonNode manifest, string archivePath) =>
+        Item(manifest, archivePath)["status"]!.GetValue<string>();
+
+    private static string? Reason(JsonNode manifest, string archivePath) =>
+        Item(manifest, archivePath)["reason"]?.GetValue<string>();
+
+    private static JsonNode Item(JsonNode manifest, string archivePath) =>
+        manifest["items"]!.AsArray().Single(node => node!["archivePath"]!.GetValue<string>() == archivePath)!;
+
+    private static string EntryPath(JsonNode manifest, string suffix) =>
+        manifest["items"]!.AsArray().Select(node => node!["archivePath"]!.GetValue<string>()).Single(path => path.EndsWith(suffix, StringComparison.Ordinal));
+
+    private sealed record Harness(DiagnosticBundleService Service, DiagnosticBundleTools Tools, JobManager Jobs);
+
+    private sealed class FakeSpace(long? free) : IVolumeSpace
+    {
+        public long? FreeBytes(string directory) => free;
+    }
+
+    private sealed class BundlePlatform : ISystemPlatform
+    {
+        public string MachineName { get; set; } = "BUNDLE-HOST";
+        public string? NetBiosName => "BUNDLE-HOST";
+        public string? DnsHostName => "bundle-host";
+        public string? DnsDomain => "lab.test";
+        public string? Fqdn => "bundle-host.lab.test";
+        public string Name { get; set; } = "Windows 11";
+        public string Edition { get; set; } = "Pro";
+        public string DisplayVersion { get; set; } = "24H2";
+        public string VersionString { get; set; } = "Windows 11 Pro";
+        public int MajorVersion { get; set; } = 10;
+        public int MinorVersion { get; set; }
+        public int? BuildVersion { get; set; } = 26100;
+        public int RevisionVersion { get; set; } = 1;
+        public bool IsWindows11 { get; set; } = true;
+        public bool IsWindowsServer { get; set; }
+        public bool IsGrandfathered { get; set; }
+        public bool IsUacDisabled { get; set; }
+        public string OsBits { get; set; } = "64";
+        public string ProcessorBits { get; set; } = "64";
+        public bool IsArm64 { get; set; }
+        public bool IsRunningInUefiMode { get; set; } = true;
+        public bool? IsSecureBootEnabled { get; set; }
+        public bool TestSigningConfigured { get; set; }
+        public bool TestSigningActive { get; set; }
+        public bool WhqlDeveloperTestMode { get; set; }
+        public void SetTestSigning(bool enabled) { }
+        public void SetWhqlDeveloperTestMode(bool enabled) { }
+        public UacSettings ReadUac() => new(null, null, null, null);
+        public void WriteUac(UacSettings settings) { }
+    }
+
+    private sealed class FakeSoftware : ISoftwareInventory
+    {
+        public IReadOnlyList<InstalledSoftware> List() =>
+        [
+            new InstalledSoftware(
+                "machine-x64:{fixture}",
+                "{fixture}",
+                "Bundle Fixture",
+                "1.0",
+                "Fixture",
+                null,
+                null,
+                null,
+                "password=hunter2",
+                null,
+                null,
+                1,
+                "machine",
+                "x64",
+                null,
+                false,
+                null,
+                "unknown",
+                false,
+                false,
+                null)
+        ];
+    }
+
+    private sealed class FakeServices : IServiceControl
+    {
+        public IReadOnlyList<ServiceInfo> List(ServiceKind kind) =>
+        [
+            new ServiceInfo("Fixture", "password=hunter2", "win32", "WIN32_OWN_PROCESS", "running", "auto", @"C:\fixture.exe", "LocalSystem", [])
+        ];
+
+        public ServiceInfo? Get(string name) => null;
+        public void Start(string name, IReadOnlyList<string> arguments) { }
+        public void Stop(string name) { }
+        public IReadOnlyList<string> ActiveDependents(string name) => [];
+        public void SetStartType(string name, ServiceStartType startType) { }
+    }
+
+    private sealed class FakeEvents : IDiagnosticEventSource
+    {
+        public OperationResult<EventQueryResult> Query(DiagnosticEventLogSpec spec, CancellationToken cancellationToken) =>
+            OperationResult<EventQueryResult>.Ok(new EventQueryResult(
+                "*",
+                [new EventEntry(1, "Fixture", "Error", DateTimeOffset.UnixEpoch, 10, "HOST", 4, "Authorization: Bearer abc.def", null)],
+                false,
+                false));
+    }
+
+    private sealed class FakeShots(byte[] png) : IDiagnosticScreenshotSource
+    {
+        public Task<OperationResult<byte[]>> CaptureAsync(string? display, string? windowHandle, string stagingDirectory, CancellationToken cancellationToken) =>
+            Task.FromResult(OperationResult<byte[]>.Ok(png));
+    }
+}

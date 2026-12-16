@@ -43,6 +43,7 @@ Generated from `VestigoOptions` property defaults. Do not edit by hand.
 | `Diagnostics:AllowAudioPlayback` | `false` |
 | `Diagnostics:AllowCaptureProbes` | `false` |
 | `Diagnostics:AllowDriverVerifier` | `false` |
+| `Diagnostics:AllowEvidenceBundles` | `false` |
 | `Diagnostics:AllowFirewallInventory` | `false` |
 | `Diagnostics:AllowKernelDumpStaging` | `false` |
 | `Diagnostics:AllowNetworkProbes` | `false` |
@@ -50,6 +51,7 @@ Generated from `VestigoOptions` property defaults. Do not edit by hand.
 | `Diagnostics:AllowProcessDumps` | `false` |
 | `Diagnostics:AllowedProbeDestinations` | `empty` |
 | `Diagnostics:MaxAudioProbeDuration` | `00:00:02` |
+| `Diagnostics:MaxBundleBytes` | `67108864` |
 | `Diagnostics:MaxCameraFormats` | `64` |
 | `Diagnostics:MaxCrashReportFileBytes` | `262144` |
 | `Diagnostics:MaxCrashReports` | `200` |
@@ -68,6 +70,7 @@ Generated from `VestigoOptions` property defaults. Do not edit by hand.
 | `Diagnostics:MaxUdpPayloadBytes` | `64` |
 | `Diagnostics:MaxUdpProbeDuration` | `00:00:05` |
 | `Diagnostics:MaxVideoEncoders` | `200` |
+| `Diagnostics:MinBundleFreeBytes` | `1073741824` |
 | `Diagnostics:MinDumpFreeBytes` | `1073741824` |
 | `Environment:ProtectedNames` | `COMSPEC, SystemRoot, windir` |
 | `EventLog:MaxEvents` | `500` |
