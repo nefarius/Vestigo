@@ -23,7 +23,8 @@ public sealed class ProcessTools(
     JobManager jobs,
     IProcessLauncher launcher,
     AppCloser closer,
-    IManagedDesktopDirectory? desktops = null)
+    IManagedDesktopDirectory? desktops = null,
+    VestigoOptions? options = null)
 {
     private const int TailBytes = 16 * 1024;
 
@@ -32,7 +33,8 @@ public sealed class ProcessTools(
         "Starts a process as a job. path is a file under a root with Execute access (name:relative\\path or absolute), "
         + "or a bare name such as cmd.exe when AllowPathLookup is enabled. .ps1 files run through pwsh.exe, else powershell.exe. "
         + "context 'service' runs as the Vestigo service account; 'interactive' runs as the console user on winsta0\\default "
-        + "unless desktopSessionId selects a managed test desktop. elevated: true uses the linked administrator token. "
+        + "unless desktopSessionId selects a managed test desktop or sessionId targets an explicit Windows session "
+        + "(requires Vestigo:Processes:AllowSessionTargeting). elevated: true uses the linked administrator token. "
         + "The result reports the process id, Windows session, window station, desktop, and elevation actually used. "
         + "stdout and stderr go to the job output. wait > 0 waits that many seconds and returns the output tail; wait 0 returns the job id immediately.")]
     public async Task<OperationResult<RunProcessResult>> RunProcess(
@@ -43,6 +45,7 @@ public sealed class ProcessTools(
         [Description("'service' (default) or 'interactive'.")] string context = "service",
         [Description("Interactive only: run with the elevated linked token.")] bool elevated = false,
         [Description("Managed desktop session id from create_desktop_session. Requires context interactive. Omit to keep winsta0\\default.")] string? desktopSessionId = null,
+        [Description("Interactive only: target an explicit WTS session id from list_logon_sessions (including active RDP or disconnected user sessions). Requires Vestigo:Processes:AllowSessionTargeting. Never reconnects, unlocks, or elevates silently.")] int? sessionId = null,
         [Description("Seconds to wait (0 to 300) before returning. 0 returns the job id immediately.")] int wait = 0,
         CancellationToken cancellationToken = default)
     {
@@ -100,7 +103,35 @@ public sealed class ProcessTools(
             return Fail("invalid_request", "desktopSessionId requires context 'interactive'. A managed desktop is on the console user's window station.");
         }
 
-        OperationResult<bool> available = launcher.CheckAvailability(launchContext, elevated);
+        if (sessionId is int target)
+        {
+            if (launchContext != LaunchContext.Interactive)
+            {
+                return Fail("invalid_request", "sessionId requires context 'interactive'.");
+            }
+
+            if (target < 0)
+            {
+                return Fail("invalid_request", "sessionId must not be negative.");
+            }
+
+            if (target == 0)
+            {
+                return Fail("session_0_refused", "Refusing to launch an interactive process in Windows session 0 (services). Use context 'service' instead.");
+            }
+
+            if (options?.Processes.AllowSessionTargeting != true)
+            {
+                return Fail("session_targeting_disabled", "Targeting an explicit Windows session requires Vestigo:Processes:AllowSessionTargeting to be enabled.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(desktopSessionId))
+            {
+                return Fail("invalid_request", "desktopSessionId cannot be combined with explicit sessionId; managed desktops live in the console user's window station.");
+            }
+        }
+
+        OperationResult<bool> available = launcher.CheckAvailability(launchContext, elevated, sessionId);
         if (!available.Success)
         {
             return available.FailAs<RunProcessResult>();
@@ -128,10 +159,23 @@ public sealed class ProcessTools(
             }
 
             report = new ProcessLaunchReportBox();
-            LaunchRequest request = new(plan.Executable, plan.Arguments, directory, environment, launchContext, elevated, lease?.DesktopPath, report);
+            LaunchRequest request = new(
+                plan.Executable,
+                plan.Arguments,
+                directory,
+                environment,
+                launchContext,
+                elevated,
+                lease?.DesktopPath,
+                report,
+                TargetSessionId: sessionId);
+            string fileName = Path.GetFileName(resolved.Value.Path);
+            string description = sessionId is int sid
+                ? $"interactive(session {sid}): {fileName}"
+                : $"{launchContext.ToString().ToLowerInvariant()}: {fileName}";
             OperationResult<JobInfo> started = jobs.Start(
                 "process",
-                $"{launchContext.ToString().ToLowerInvariant()}: {Path.GetFileName(resolved.Value.Path)}",
+                description,
                 (output, token) => launcher.RunAsync(request, output, token));
             if (!started.Success)
             {
@@ -145,6 +189,11 @@ public sealed class ProcessTools(
                 launch = await WaitUntilPublishedOrStoppedAsync(report!, startedId, cancellationToken).ConfigureAwait(false);
             }
 
+            if (launch is not null && startedId is not null)
+            {
+                jobs.SetLaunch(startedId, launch);
+            }
+
             if (lease is not null && launch is not null)
             {
                 lease.Attach(new OwnedDesktopProcess(started.Value.Id, launch.ProcessId, launch.Elevated, launch.StartedAt));
@@ -153,14 +202,17 @@ public sealed class ProcessTools(
             lease?.Dispose();
             lease = null;
 
+            JobInfo startedInfo = jobs.Get(startedId!) is { Success: true, Value: { } current }
+                ? WithLaunch(current, launch)
+                : WithLaunch(started.Value!, launch);
             int seconds = Math.Clamp(wait, 0, 300);
             if (seconds == 0)
             {
-                return OperationResult<RunProcessResult>.Ok(new RunProcessResult(started.Value, null, 0, true, launch));
+                return OperationResult<RunProcessResult>.Ok(new RunProcessResult(startedInfo, null, 0, true, launch));
             }
 
             OperationResult<JobInfo> finished = await jobs.WaitAsync(started.Value.Id, TimeSpan.FromSeconds(seconds), cancellationToken).ConfigureAwait(false);
-            JobInfo info = finished.Value!;
+            JobInfo info = WithLaunch(finished.Value!, launch);
             long offset = Math.Max(0, info.OutputBytes - TailBytes);
             OperationResult<JobOutputPage> page = jobs.ReadOutput(info.Id, offset, TailBytes);
             return OperationResult<RunProcessResult>.Ok(new RunProcessResult(
@@ -189,6 +241,9 @@ public sealed class ProcessTools(
             lease?.Dispose();
         }
     }
+
+    private static JobInfo WithLaunch(JobInfo info, ProcessLaunchReport? launch) =>
+        launch is null || info.Launch is not null ? info : info with { Launch = launch };
 
     private async Task<ProcessLaunchReport?> WaitForLaunchAsync(ProcessLaunchReportBox report, string jobId, CancellationToken cancellationToken)
     {

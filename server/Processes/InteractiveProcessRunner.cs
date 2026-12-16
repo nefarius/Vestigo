@@ -30,11 +30,11 @@ internal static class InteractiveProcessRunner
     private const int TokenElevationTypeLimited = 3;
     private const uint ProcThreadAttributeHandleList = 0x00020002;
 
-    public static OperationResult<bool> CheckAvailability(bool elevated)
+    public static OperationResult<bool> CheckAvailability(bool elevated, int? targetSessionId = null)
     {
         try
         {
-            using PreparedToken token = OpenUserToken(elevated);
+            using PreparedToken token = OpenUserToken(elevated, targetSessionId);
             return OperationResult<bool>.Ok(true);
         }
         catch (ProcessLaunchException ex)
@@ -45,7 +45,7 @@ internal static class InteractiveProcessRunner
 
     public static async Task<int> RunAsync(LaunchRequest request, JobContext output, CancellationToken cancellationToken)
     {
-        using PreparedToken token = OpenUserToken(request.Elevated);
+        using PreparedToken token = OpenUserToken(request.Elevated, request.TargetSessionId);
         using SafeFileHandle spool = OpenSpool(output.OutputPath);
         using SafeFileHandle nul = OpenNul();
         using SafeFileHandle job = CreateKillOnCloseJob();
@@ -152,6 +152,7 @@ internal static class InteractiveProcessRunner
         uint session;
         int? sessionId = PInvoke.ProcessIdToSessionId(info.dwProcessId, &session) ? (int)session : null;
         DateTimeOffset? started = ProcessStartTime.TryRead((nint)info.hProcess, out DateTimeOffset start, out _) ? start : null;
+        ProcessTokenIdentity identity = ProcessIdentityReader.ReadFromToken(token.Handle);
         request.Report.Publish(new ProcessLaunchReport(
             unchecked((int)info.dwProcessId),
             sessionId,
@@ -159,7 +160,36 @@ internal static class InteractiveProcessRunner
             desktop,
             ReadTokenElevated(token.Handle),
             token.ElevationType,
-            started));
+            started,
+            Context: "interactive",
+            UserName: identity.UserName,
+            UserSid: identity.UserSid,
+            IntegrityLevel: identity.IntegrityLevel,
+            SessionState: SessionState(sessionId)));
+    }
+
+    private static string? SessionState(int? sessionId)
+    {
+        if (sessionId is not int sid || sid < 0)
+        {
+            return null;
+        }
+
+        IReadOnlyList<SessionPresence>? table = ConsoleSession.TryList();
+        if (table is null)
+        {
+            return null;
+        }
+
+        foreach (SessionPresence row in table)
+        {
+            if (row.SessionId == (uint)sid)
+            {
+                return SessionMaps.State(row.State);
+            }
+        }
+
+        return null;
     }
 
     private static unsafe PROCESS_INFORMATION StartSuspended(
@@ -277,17 +307,62 @@ internal static class InteractiveProcessRunner
         public void Dispose() => Handle.Dispose();
     }
 
-    private static PreparedToken OpenUserToken(bool elevated)
+    private static PreparedToken OpenUserToken(bool elevated, int? targetSessionId = null)
     {
+        if (targetSessionId is int requested)
+        {
+            if (requested < 0)
+            {
+                throw new ProcessLaunchException("invalid_request", "sessionId must not be negative.");
+            }
+
+            if (requested == 0)
+            {
+                throw new ProcessLaunchException(
+                    "session_0_refused",
+                    "Refusing to launch an interactive process in Windows session 0 (services). Use context 'service' instead.");
+            }
+
+            IReadOnlyList<SessionPresence>? table = ConsoleSession.TryList();
+            if (table is not null && !table.Any(row => row.SessionId == (uint)requested))
+            {
+                throw new ProcessLaunchException(
+                    "session_not_found",
+                    $"Windows logon session {requested} was not found. Call list_logon_sessions to inspect available sessions.");
+            }
+
+            SafeFileHandle? requestedToken = ConsoleSession.TryOpenToken((uint)requested, out int requestedError);
+            if (requestedToken is null && requestedError == ConsoleSession.ErrorNoToken)
+            {
+                throw new ProcessLaunchException(
+                    "session_has_no_token",
+                    $"Windows session {requested} has no logged-on user token. Call list_logon_sessions to find a session with hasUserToken: true.",
+                    "session_has_no_token");
+            }
+
+            if (requestedToken is null)
+            {
+                throw new ProcessLaunchException(
+                    "token_unavailable",
+                    $"Could not get the user token for session {requested} (the service needs SYSTEM): " + new Win32Exception(requestedError).Message);
+            }
+
+            return Prepare(requestedToken, elevated);
+        }
+
         uint session = ConsoleSession.ActiveConsoleSessionId();
         if (session is ConsoleSession.NoSession or 0)
         {
+            IReadOnlyList<SessionPresence>? table = ConsoleSession.TryList();
             string? reason = ConsoleSession.Explain(
                 session,
                 tokenError: null,
-                session == ConsoleSession.NoSession ? ConsoleSession.TryList() : null,
+                session == ConsoleSession.NoSession ? table : null,
                 sessionZeroIsUnusable: true);
-            throw new ProcessLaunchException("no_interactive_session", ConsoleSessionReasons.Message, reason);
+            throw new ProcessLaunchException(
+                "no_interactive_session",
+                ConsoleSession.FormatNoConsoleMessage(reason, table),
+                reason);
         }
 
         SafeFileHandle? token = ConsoleSession.TryOpenToken(session, out int error);
@@ -296,13 +371,18 @@ internal static class InteractiveProcessRunner
             throw error == ConsoleSession.ErrorNoToken
                 ? new ProcessLaunchException(
                     "no_interactive_session",
-                    ConsoleSessionReasons.Message,
+                    ConsoleSession.FormatNoConsoleMessage(ConsoleSessionReasons.ConsoleSessionHasNoToken, ConsoleSession.TryList()),
                     ConsoleSessionReasons.ConsoleSessionHasNoToken)
                 : new ProcessLaunchException(
                     "token_unavailable",
                     "Could not get the console user token (the service needs SYSTEM): " + new Win32Exception(error).Message);
         }
 
+        return Prepare(token, elevated);
+    }
+
+    private static PreparedToken Prepare(SafeFileHandle token, bool elevated)
+    {
         if (!elevated)
         {
             return Finish(token);
