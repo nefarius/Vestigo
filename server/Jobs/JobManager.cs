@@ -581,6 +581,14 @@ public sealed class JobManager : BackgroundService
         JobEntry? live = null;
         if (wait > TimeSpan.Zero && _jobs.TryGetValue(id, out live))
         {
+            // A combined read copies direct-child bytes into the shared log, and that copy
+            // signals output. Copy first so the signal cannot complete the wait subscribed
+            // below when the copied tail is still an incomplete character.
+            if (stream == "combined")
+            {
+                live.Context.SyncDirectSpools();
+            }
+
             ready = live.Context.WaitForOutputAsync(cancellationToken);
         }
 
@@ -594,6 +602,22 @@ public sealed class JobManager : BackgroundService
         // withholds a trailing incomplete UTF-8 sequence, so TotalBytes is already ahead
         // while NextOffset has not moved. Waiting here avoids a tight poll until the
         // process writes the rest of the character, or the job finishes.
+        // Bytes that land after the subscription are copied by the read above and can
+        // complete that same wait without moving NextOffset. Re-arm before the confirming
+        // read so a write during that read is still observed, then wait only on a signal
+        // that this read did not raise itself.
+        while (live.State == JobState.Running && offset >= first.NextOffset && ready.IsCompletedSuccessfully)
+        {
+            ready = live.Context.WaitForOutputAsync(cancellationToken);
+            page = ReadOutput(id, offset, limit, stream, fromEnd, startLine, lineCount);
+            if (!page.Success || page.Value is not { } confirmed)
+            {
+                return page;
+            }
+
+            first = confirmed;
+        }
+
         if (live.State != JobState.Running || offset < first.NextOffset)
         {
             return page;
@@ -856,6 +880,7 @@ public sealed class JobManager : BackgroundService
             position += read;
         }
 
+        bool openLineCaptured = capturedAny;
         if (capturedAny)
         {
             taken++;
@@ -863,17 +888,37 @@ public sealed class JobManager : BackgroundService
 
         byte[] data = window.ToArray();
         int safe = data.Length;
-        if (budgetFull)
+        // readEnd is the first byte after the retained slice. It equals the live length
+        // when this range consumed the spool through the current end.
+        long readEnd = data.Length == 0 ? total : windowStart + data.Length;
+        bool withholdLiveTail = !finished && readEnd == total;
+        if (budgetFull || withholdLiveTail)
         {
             safe = Utf8SafeLength(data, data.Length, endOfData: false);
-            if (safe == 0 && data.Length > 0)
+            // A limit that stops before the live end still replaces a window smaller than
+            // one character. At the live end of a running job, leave that 1-3 byte tail
+            // unread so the next page can decode it instead of emitting U+FFFD.
+            if (safe == 0 && data.Length > 0 && !withholdLiveTail)
             {
                 safe = data.Length;
             }
         }
 
+        if (withholdLiveTail && safe < data.Length && openLineCaptured)
+        {
+            // The trimmed suffix is the incomplete tail of the open line. Drop that line
+            // when none of its bytes remain, so LineCount matches the retained slice.
+            bool openLineFullyWithheld = safe == 0 || data[safe - 1] == (byte)'\n';
+            if (openLineFullyWithheld)
+            {
+                taken--;
+            }
+        }
+
         string text = Encoding.UTF8.GetString(data, 0, safe);
-        long start = taken == 0 ? total : windowStart;
+        // An empty capture starts at the live end. A withheld tail still starts at the
+        // first captured byte, even when every captured byte was incomplete.
+        long start = data.Length == 0 ? total : windowStart;
         return Page(entry, stream, text, start, start + safe, total, finished, startLine, taken, totalLines);
     }
 

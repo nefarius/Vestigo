@@ -193,6 +193,118 @@ public class JobOutputErgonomicsTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadOutputAsync_CombinedWaitDoesNotCompleteOnItsOwnSpoolSync()
+    {
+        JobManager jobs = CreateJobs();
+        TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource finishCharacter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        string id = await Start(jobs, async (context, token) =>
+        {
+            context.UseDirectSpools();
+            await AppendSpoolBytesAsync(context.StdoutPath, [0xE2, 0x82], token);
+            ready.TrySetResult();
+            await finishCharacter.Task.WaitAsync(token);
+            await AppendSpoolBytesAsync(context.StdoutPath, [0xAC], token);
+            context.PulseOutput();
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        });
+
+        try
+        {
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            Task<JobOutputPage> pending = Read(jobs, id, offset: 0, stream: "combined", waitSeconds: 8);
+            await Task.Delay(200, Cancel);
+            Assert.False(pending.IsCompleted);
+
+            finishCharacter.TrySetResult();
+            JobOutputPage page = await pending.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+
+            Assert.Equal("\u20AC", page.Text);
+            Assert.DoesNotContain('\uFFFD', page.Text);
+            Assert.Equal(0L, page.StartOffset);
+            Assert.Equal(3L, page.NextOffset);
+            Assert.Equal(Encoding.UTF8.GetByteCount("\u20AC"), page.ReturnedBytes);
+            Assert.Equal(3L, page.TotalBytes);
+            Assert.Equal(0L, page.RemainingBytes);
+            Assert.False(page.HasMore);
+            Assert.False(page.Completed);
+            Assert.Equal("running", page.JobStateName);
+            Assert.Equal("combined", page.Stream);
+        }
+        finally
+        {
+            finishCharacter.TrySetResult();
+            jobs.Cancel(id);
+        }
+    }
+
+    [Fact]
+    public async Task ReadOutputAsync_LineRangeWithholdsIncompleteUtf8UntilTheByteArrives()
+    {
+        JobManager jobs = CreateJobs();
+        TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource finishCharacter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource appended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        string id = await Start(jobs, async (context, token) =>
+        {
+            context.UseDirectSpools();
+            await AppendSpoolAsync(context.StdoutPath, "one\n", token);
+            await AppendSpoolBytesAsync(context.StdoutPath, [0xE2, 0x82], token);
+            ready.TrySetResult();
+            await finishCharacter.Task.WaitAsync(token);
+            await AppendSpoolBytesAsync(context.StdoutPath, [0xAC], token);
+            appended.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        });
+
+        try
+        {
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            JobOutputPage partial = await Read(jobs, id, stream: "stdout", startLine: 2, lineCount: 1);
+            long incompleteAt = Encoding.UTF8.GetByteCount("one\n");
+
+            Assert.Equal(string.Empty, partial.Text);
+            Assert.DoesNotContain('\uFFFD', partial.Text);
+            Assert.Equal(incompleteAt, partial.StartOffset);
+            Assert.Equal(incompleteAt, partial.NextOffset);
+            Assert.Equal(0, partial.ReturnedBytes);
+            Assert.Equal(partial.StartOffset + partial.ReturnedBytes, partial.NextOffset);
+            Assert.Equal(incompleteAt + 2, partial.TotalBytes);
+            Assert.Equal(2L, partial.RemainingBytes);
+            Assert.True(partial.HasMore);
+            Assert.False(partial.Completed);
+            Assert.Equal("running", partial.JobStateName);
+            Assert.Equal("stdout", partial.Stream);
+            Assert.Equal(2, partial.LineStart);
+            Assert.Equal(0, partial.LineCount);
+            Assert.Equal(2, partial.TotalLines);
+
+            finishCharacter.TrySetResult();
+            await appended.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            JobOutputPage complete = await Read(jobs, id, partial.NextOffset, stream: "stdout");
+
+            Assert.Equal("\u20AC", complete.Text);
+            Assert.DoesNotContain('\uFFFD', complete.Text);
+            Assert.Equal(partial.NextOffset, complete.StartOffset);
+            Assert.Equal(partial.NextOffset + Encoding.UTF8.GetByteCount("\u20AC"), complete.NextOffset);
+            Assert.Equal(Encoding.UTF8.GetByteCount("\u20AC"), complete.ReturnedBytes);
+            Assert.Equal(incompleteAt + 3, complete.TotalBytes);
+            Assert.Equal(0L, complete.RemainingBytes);
+            Assert.False(complete.HasMore);
+            Assert.False(complete.Completed);
+            Assert.Equal("running", complete.JobStateName);
+        }
+        finally
+        {
+            finishCharacter.TrySetResult();
+            appended.TrySetResult();
+            jobs.Cancel(id);
+        }
+    }
+
+    [Fact]
     public async Task ReadOutputAsync_FinishedJobEmitsTrailingInvalidUtf8()
     {
         JobManager jobs = CreateJobs();
