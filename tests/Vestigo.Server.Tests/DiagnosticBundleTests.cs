@@ -551,6 +551,11 @@ public sealed class DiagnosticBundleTests : IDisposable
     {
         const string duplicateJson = """
             {
+              "apiKeys": ["key-a", "key-b"],
+              "meta": {
+                "x": 1,
+                "x": 2
+              },
               "password": "first-secret",
               "password": "second-secret",
               "Authorization": "Bearer dup-bearer-token",
@@ -559,11 +564,19 @@ public sealed class DiagnosticBundleTests : IDisposable
             """;
 
         EvidenceRedaction direct = EvidenceRedactor.Redact(duplicateJson, ["424242"]);
-        Assert.True(direct.RedactionCount >= 4);
+        Assert.Equal(5, direct.RedactionCount);
+        Assert.DoesNotContain("key-a", direct.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("key-b", direct.RedactedText, StringComparison.Ordinal);
         Assert.DoesNotContain("first-secret", direct.RedactedText, StringComparison.Ordinal);
         Assert.DoesNotContain("second-secret", direct.RedactedText, StringComparison.Ordinal);
         Assert.DoesNotContain("dup-bearer-token", direct.RedactedText, StringComparison.Ordinal);
         Assert.DoesNotContain("424242", direct.RedactedText, StringComparison.Ordinal);
+        using (JsonDocument parsed = JsonDocument.Parse(direct.RedactedText))
+        {
+            Assert.Equal(EvidenceRedactor.Marker, parsed.RootElement.GetProperty("apiKeys").GetString());
+            Assert.Equal("Bearer [REDACTED]", parsed.RootElement.GetProperty("Authorization").GetString());
+            Assert.Equal(EvidenceRedactor.Marker, parsed.RootElement.GetProperty("pin").GetString());
+        }
 
         string file = TextFile("duplicate.json", duplicateJson);
         Harness harness = Create();
@@ -580,11 +593,47 @@ public sealed class DiagnosticBundleTests : IDisposable
         using ZipArchive zip = ZipFile.OpenRead(ZipPath());
         ZipArchiveEntry entry = Assert.Single(zip.Entries, item => item.FullName.StartsWith("files/", StringComparison.Ordinal));
         string archived = ReadEntry(zip, entry.FullName);
+        Assert.DoesNotContain("key-a", archived, StringComparison.Ordinal);
+        Assert.DoesNotContain("key-b", archived, StringComparison.Ordinal);
         Assert.DoesNotContain("first-secret", archived, StringComparison.Ordinal);
         Assert.DoesNotContain("second-secret", archived, StringComparison.Ordinal);
         Assert.DoesNotContain("dup-bearer-token", archived, StringComparison.Ordinal);
         Assert.DoesNotContain("424242", archived, StringComparison.Ordinal);
         Assert.Contains(EvidenceRedactor.Marker, archived, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Redactor_DisambiguatesManyCollidingRenamedKeysLinearly()
+    {
+        const string reservedJson = """{"user-[REDACTED]#2":-1,"user-alice":1,"user-bob":2}""";
+        EvidenceRedaction reserved = EvidenceRedactor.Redact(reservedJson, ["alice", "bob"]);
+        Assert.Equal(2, reserved.RedactionCount);
+        JsonObject reservedObj = JsonNode.Parse(reserved.RedactedText)!.AsObject();
+        Assert.Equal(-1, reservedObj["user-[REDACTED]#2"]!.GetValue<int>());
+        Assert.Equal(1, reservedObj["user-[REDACTED]"]!.GetValue<int>());
+        Assert.Equal(2, reservedObj["user-[REDACTED]#3"]!.GetValue<int>());
+
+        StringBuilder builder = new();
+        builder.Append('{');
+        for (int index = 0; index < 2000; index++)
+        {
+            if (index > 0)
+            {
+                builder.Append(',');
+            }
+
+            builder.Append("\"user-");
+            builder.Append(index.ToString("D4", System.Globalization.CultureInfo.InvariantCulture));
+            builder.Append("\":\"ok\"");
+        }
+
+        builder.Append('}');
+        string[] digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+        EvidenceRedaction redacted = EvidenceRedactor.Redact(builder.ToString(), digits);
+        Assert.Equal(8000, redacted.RedactionCount);
+        JsonObject parsed = JsonNode.Parse(redacted.RedactedText)!.AsObject();
+        Assert.Equal(2000, parsed.Count);
     }
 
     [Fact]

@@ -1,7 +1,7 @@
+using System.Buffers;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace Vestigo.Diagnostics;
@@ -26,9 +26,9 @@ public static class EvidenceRedactor
 
     private static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(250);
 
-    private static readonly JsonSerializerOptions JsonWriteOptions = new()
+    private static readonly JsonWriterOptions JsonWriteOptions = new()
     {
-        WriteIndented = true,
+        Indented = true,
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
@@ -193,9 +193,9 @@ public static class EvidenceRedactor
     }
 
     /// <summary>
-    ///     Redacts a JSON object or array in place. False for non-JSON, JSONC, malformed JSON,
-    ///     duplicate-name JSON objects, or a tree deeper than <see cref="MaxJsonDepth"/> so the
-    ///     caller can fall back to text. When nothing changes, <paramref name="redacted"/> is
+    ///     Redacts a JSON object or array structurally, including objects with duplicate property names.
+    ///     False for non-JSON, JSONC, malformed JSON, or a tree deeper than <see cref="MaxJsonDepth"/>
+    ///     so the caller can fall back to text. When nothing changes, <paramref name="redacted"/> is
     ///     <paramref name="text"/>.
     /// </summary>
     private static bool TryRedactJson(string text, IReadOnlyList<string>? patterns, out string redacted, out int count)
@@ -208,241 +208,208 @@ public static class EvidenceRedactor
             return false;
         }
 
-        JsonNode? node;
+        JsonDocument document;
         try
         {
-            node = JsonNode.Parse(
+            document = JsonDocument.Parse(
                 text,
-                new JsonNodeOptions { PropertyNameCaseInsensitive = false },
                 new JsonDocumentOptions
                 {
                     CommentHandling = JsonCommentHandling.Disallow,
-                    AllowTrailingCommas = false
+                    AllowTrailingCommas = false,
+                    MaxDepth = MaxJsonDepth
                 });
         }
-        catch (Exception ex) when (ex is JsonException or ArgumentException)
+        catch (JsonException)
         {
             return false;
         }
 
-        if (node is not JsonObject and not JsonArray)
+        using (document)
         {
-            return false;
-        }
+            if (document.RootElement.ValueKind is not JsonValueKind.Object and not JsonValueKind.Array)
+            {
+                return false;
+            }
 
-        try
-        {
-            if (!TryRedactContainer(node, patterns, depth: 0, ref count))
+            ArrayBufferWriter<byte> buffer = new();
+            using Utf8JsonWriter writer = new(buffer, JsonWriteOptions);
+            if (!WriteElement(writer, document.RootElement, patterns, depth: 0, isAuthorization: false, ref count))
             {
                 count = 0;
                 return false;
             }
-        }
-        catch (ArgumentException)
-        {
-            // JsonObject throws ArgumentException lazily when materializing an object with duplicate property names.
-            count = 0;
-            return false;
-        }
 
-        if (count == 0)
-        {
+            writer.Flush();
+            if (count == 0)
+            {
+                return true;
+            }
+
+            redacted = Encoding.UTF8.GetString(buffer.WrittenSpan);
             return true;
         }
-
-        redacted = node.ToJsonString(JsonWriteOptions);
-        return true;
     }
 
-    private static bool TryRedactContainer(JsonNode node, IReadOnlyList<string>? patterns, int depth, ref int count)
-    {
-        if (depth > MaxJsonDepth)
-        {
-            return false;
-        }
-
-        if (node is JsonObject obj)
-        {
-            string[] names = new string[obj.Count];
-            int nameCount = 0;
-            foreach (KeyValuePair<string, JsonNode?> property in obj)
-            {
-                names[nameCount++] = property.Key;
-            }
-
-            for (int index = 0; index < nameCount; index++)
-            {
-                string name = names[index];
-                if (SensitiveKey.IsMatch(name))
-                {
-                    if (MaskSensitiveProperty(obj, name))
-                    {
-                        count++;
-                    }
-
-                    continue;
-                }
-
-                bool isAuthorization = AuthorizationKey.IsMatch(name);
-                if (!TryRedactProperty(obj, name, patterns, depth, isAuthorization, ref count))
-                {
-                    return false;
-                }
-            }
-
-            if (patterns is { Count: > 0 })
-            {
-                RedactObjectKeys(obj, names, nameCount, patterns, ref count);
-            }
-
-            return true;
-        }
-
-        if (node is JsonArray array)
-        {
-            for (int index = 0; index < array.Count; index++)
-            {
-                if (!TryRedactElement(array, index, patterns, depth, isAuthorization: false, ref count))
-                {
-                    return false;
-                }
-            }
-        }
-
-        return true;
-    }
-
-    private static bool MaskSensitiveProperty(JsonObject obj, string name)
-    {
-        JsonNode? current = obj[name];
-        if (current is null)
-        {
-            return false;
-        }
-
-        if (current is JsonValue value && value.TryGetValue<string>(out string? text) && text == Marker)
-        {
-            return false;
-        }
-
-        obj[name] = JsonValue.Create(Marker);
-        return true;
-    }
-
-    private static bool TryRedactProperty(
-        JsonObject obj,
-        string name,
+    private static bool WriteElement(
+        Utf8JsonWriter writer,
+        JsonElement element,
         IReadOnlyList<string>? patterns,
         int depth,
         bool isAuthorization,
         ref int count)
     {
-        JsonNode? child = obj[name];
-        if (child is null)
+        switch (element.ValueKind)
         {
-            return true;
-        }
+            case JsonValueKind.Object:
+                if (depth > MaxJsonDepth)
+                {
+                    return false;
+                }
 
-        if (child is JsonValue value)
-        {
-            if (TryRedactScalar(value, patterns, isAuthorization, out JsonNode? replacement, out int local))
+                return WriteObject(writer, element, patterns, depth, ref count);
+
+            case JsonValueKind.Array:
+                if (depth > MaxJsonDepth)
+                {
+                    return false;
+                }
+
+                writer.WriteStartArray();
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    if (!WriteElement(writer, item, patterns, depth + 1, isAuthorization: false, ref count))
+                    {
+                        return false;
+                    }
+                }
+
+                writer.WriteEndArray();
+                return true;
+
+            case JsonValueKind.String:
             {
-                obj[name] = replacement;
+                string text = element.GetString() ?? string.Empty;
+                int local;
+                string redacted = isAuthorization
+                    ? RedactAuthorizationText(text, patterns, out local)
+                    : RedactPlainText(text, patterns, out local);
                 count += local;
+                writer.WriteStringValue(local > 0 ? redacted : text);
+                return true;
             }
 
-            return true;
+            case JsonValueKind.Number:
+            case JsonValueKind.True:
+            case JsonValueKind.False:
+                if (patterns is { Count: > 0 })
+                {
+                    string raw = element.GetRawText();
+                    int local = 0;
+                    string replaced = ReplaceLiterals(raw, patterns, ref local);
+                    if (local > 0)
+                    {
+                        count += local;
+                        writer.WriteStringValue(replaced);
+                        return true;
+                    }
+                }
+
+                element.WriteTo(writer);
+                return true;
+
+            case JsonValueKind.Null:
+                writer.WriteNullValue();
+                return true;
+
+            default:
+                element.WriteTo(writer);
+                return true;
+        }
+    }
+
+    private static bool WriteObject(
+        Utf8JsonWriter writer,
+        JsonElement obj,
+        IReadOnlyList<string>? patterns,
+        int depth,
+        ref int count)
+    {
+        writer.WriteStartObject();
+        string[]? renamedKeys = ResolveObjectKeys(obj, patterns, ref count);
+        int index = 0;
+        foreach (JsonProperty property in obj.EnumerateObject())
+        {
+            string originalName = property.Name;
+            string outputName = renamedKeys is not null ? renamedKeys[index] : originalName;
+            index++;
+
+            writer.WritePropertyName(outputName);
+            if (SensitiveKey.IsMatch(originalName))
+            {
+                WriteSensitivePropertyValue(writer, property.Value, ref count);
+                continue;
+            }
+
+            bool isAuthorization = AuthorizationKey.IsMatch(originalName);
+            if (!WritePropertyValue(writer, property.Value, patterns, depth, isAuthorization, ref count))
+            {
+                return false;
+            }
         }
 
-        if (isAuthorization && child is JsonArray headerValues)
+        writer.WriteEndObject();
+        return true;
+    }
+
+    private static void WriteSensitivePropertyValue(Utf8JsonWriter writer, JsonElement value, ref int count)
+    {
+        if (value.ValueKind == JsonValueKind.Null)
+        {
+            writer.WriteNullValue();
+            return;
+        }
+
+        if (value.ValueKind == JsonValueKind.String && string.Equals(value.GetString(), Marker, StringComparison.Ordinal))
+        {
+            writer.WriteStringValue(Marker);
+            return;
+        }
+
+        writer.WriteStringValue(Marker);
+        count++;
+    }
+
+    private static bool WritePropertyValue(
+        Utf8JsonWriter writer,
+        JsonElement value,
+        IReadOnlyList<string>? patterns,
+        int depth,
+        bool isAuthorization,
+        ref int count)
+    {
+        if (isAuthorization && value.ValueKind == JsonValueKind.Array)
         {
             if (depth + 1 > MaxJsonDepth)
             {
                 return false;
             }
 
-            for (int index = 0; index < headerValues.Count; index++)
+            writer.WriteStartArray();
+            foreach (JsonElement item in value.EnumerateArray())
             {
-                if (!TryRedactElement(headerValues, index, patterns, depth + 1, isAuthorization: true, ref count))
+                bool itemAuthorization = item.ValueKind == JsonValueKind.String;
+                if (!WriteElement(writer, item, patterns, depth + 2, itemAuthorization, ref count))
                 {
                     return false;
                 }
             }
 
+            writer.WriteEndArray();
             return true;
         }
 
-        return TryRedactContainer(child, patterns, depth + 1, ref count);
-    }
-
-    private static bool TryRedactElement(
-        JsonArray array,
-        int index,
-        IReadOnlyList<string>? patterns,
-        int depth,
-        bool isAuthorization,
-        ref int count)
-    {
-        JsonNode? child = array[index];
-        if (child is null)
-        {
-            return true;
-        }
-
-        if (child is JsonValue value)
-        {
-            if (TryRedactScalar(value, patterns, isAuthorization, out JsonNode? replacement, out int local))
-            {
-                array[index] = replacement;
-                count += local;
-            }
-
-            return true;
-        }
-
-        return TryRedactContainer(child, patterns, depth + 1, ref count);
-    }
-
-    private static bool TryRedactScalar(
-        JsonValue value,
-        IReadOnlyList<string>? patterns,
-        bool isAuthorization,
-        out JsonNode? replacement,
-        out int local)
-    {
-        if (value.TryGetValue<string>(out string? text) && text is not null)
-        {
-            string redacted = isAuthorization
-                ? RedactAuthorizationText(text, patterns, out local)
-                : RedactPlainText(text, patterns, out local);
-            if (local > 0)
-            {
-                replacement = JsonValue.Create(redacted);
-                return true;
-            }
-
-            replacement = null;
-            return false;
-        }
-
-        if (patterns is null || patterns.Count == 0)
-        {
-            local = 0;
-            replacement = null;
-            return false;
-        }
-
-        string raw = value.ToJsonString(JsonWriteOptions);
-        local = 0;
-        string replaced = ReplaceLiterals(raw, patterns, ref local);
-        if (local > 0)
-        {
-            replacement = JsonValue.Create(replaced);
-            return true;
-        }
-
-        replacement = null;
-        return false;
+        return WriteElement(writer, value, patterns, depth + 1, isAuthorization, ref count);
     }
 
     private static string RedactAuthorizationText(string text, IReadOnlyList<string>? patterns, out int count)
@@ -473,83 +440,86 @@ public static class EvidenceRedactor
         return RedactPlainText(text, patterns, out count);
     }
 
-    private static void RedactObjectKeys(
-        JsonObject obj,
-        string[] names,
-        int nameCount,
-        IReadOnlyList<string> patterns,
-        ref int count)
+    private static string[]? ResolveObjectKeys(JsonElement obj, IReadOnlyList<string>? patterns, ref int count)
     {
-        string[]? renamed = null;
-        int added = 0;
-        for (int index = 0; index < nameCount; index++)
+        if (patterns is null || patterns.Count == 0)
+        {
+            return null;
+        }
+
+        List<(string Original, string Renamed, bool Changed)>? entries = null;
+        int index = 0;
+        foreach (JsonProperty property in obj.EnumerateObject())
         {
             int local = 0;
-            string candidate = ReplaceLiterals(names[index], patterns, ref local);
-            if (local == 0)
+            string candidate = ReplaceLiterals(property.Name, patterns, ref local);
+            if (local > 0)
             {
-                continue;
+                if (entries is null)
+                {
+                    entries = [];
+                    int prefix = 0;
+                    foreach (JsonProperty prior in obj.EnumerateObject())
+                    {
+                        if (prefix++ == index)
+                        {
+                            break;
+                        }
+
+                        entries.Add((prior.Name, prior.Name, false));
+                    }
+                }
+
+                entries.Add((property.Name, candidate, true));
+                count += local;
+            }
+            else if (entries is not null)
+            {
+                entries.Add((property.Name, property.Name, false));
             }
 
-            if (renamed is null)
-            {
-                renamed = new string[nameCount];
-                Array.Copy(names, renamed, nameCount);
-            }
-
-            renamed[index] = candidate;
-            added += local;
+            index++;
         }
 
-        if (renamed is null)
+        if (entries is null)
         {
-            return;
+            return null;
         }
 
-        count += added;
-        HashSet<string> used = new(nameCount, StringComparer.Ordinal);
-        for (int index = 0; index < nameCount; index++)
+        HashSet<string> used = new(entries.Count, StringComparer.Ordinal);
+        for (int entryIndex = 0; entryIndex < entries.Count; entryIndex++)
         {
-            if (string.Equals(renamed[index], names[index], StringComparison.Ordinal))
+            if (!entries[entryIndex].Changed)
             {
-                used.Add(names[index]);
+                used.Add(entries[entryIndex].Original);
             }
         }
 
-        KeyValuePair<string, JsonNode?>[] entries = new KeyValuePair<string, JsonNode?>[nameCount];
-        for (int index = 0; index < nameCount; index++)
+        Dictionary<string, int> nextSuffix = new(StringComparer.Ordinal);
+        string[] resolved = new string[entries.Count];
+        for (int entryIndex = 0; entryIndex < entries.Count; entryIndex++)
         {
-            string original = names[index];
-            JsonNode? value = obj[original];
-            obj.Remove(original);
-
-            string finalKey = renamed[index];
-            if (!string.Equals(finalKey, original, StringComparison.Ordinal))
-            {
-                finalKey = ReserveUniqueKey(used, finalKey);
-            }
-
-            entries[index] = new KeyValuePair<string, JsonNode?>(finalKey, value);
+            (string original, string renamed, bool changed) = entries[entryIndex];
+            resolved[entryIndex] = changed ? ReserveUniqueKey(used, nextSuffix, renamed) : original;
         }
 
-        for (int index = 0; index < nameCount; index++)
-        {
-            obj.Add(entries[index].Key, entries[index].Value);
-        }
+        return resolved;
     }
 
-    private static string ReserveUniqueKey(HashSet<string> used, string candidate)
+    private static string ReserveUniqueKey(HashSet<string> used, Dictionary<string, int> nextSuffix, string candidate)
     {
         if (used.Add(candidate))
         {
             return candidate;
         }
 
-        for (int suffix = 2; ; suffix++)
+        int suffix = nextSuffix.TryGetValue(candidate, out int cursor) ? cursor : 2;
+        for (; ; suffix++)
         {
             string disambiguated = $"{candidate}#{suffix}";
             if (used.Add(disambiguated))
             {
+                nextSuffix[candidate] = suffix + 1;
                 return disambiguated;
             }
         }
