@@ -98,6 +98,25 @@ public interface IFileAclStore
     }
 
     /// <summary>
+    ///     Applies the private ACL only when the file still has <paramref name="expectedSddl" />.
+    ///     The descriptor returned is the one supplied to the write.
+    /// </summary>
+    bool TryApplyPrivateProtectionToInstance(
+        string fullPath,
+        FileInstanceIdentity expected,
+        string expectedSddl,
+        out string? appliedSddl)
+    {
+        appliedSddl = null;
+        if (string.IsNullOrWhiteSpace(expectedSddl) || !SameDiscretionaryAcl(expectedSddl, ReadSddl(fullPath)))
+        {
+            return false;
+        }
+
+        return TryApplyPrivateProtectionToInstance(fullPath, expected, out appliedSddl);
+    }
+
+    /// <summary>
     ///     Compares discretionary ACLs as text. Windows canonicalizes the two forms.
     /// </summary>
     bool SameDiscretionaryAcl(string? left, string? right) =>
@@ -124,6 +143,26 @@ public interface IFileAclStore
         }
 
         return TryApplySddl(fullPath, sddl, out error);
+    }
+
+    /// <summary>
+    ///     Writes <paramref name="sddl" /> only when the file is still <paramref name="expected" /> and,
+    ///     when <paramref name="onlyIfCurrentSddl" /> is set, still has that discretionary ACL.
+    /// </summary>
+    bool TryApplySddlToInstance(
+        string fullPath,
+        string sddl,
+        FileInstanceIdentity expected,
+        string? onlyIfCurrentSddl,
+        out string? error)
+    {
+        if (onlyIfCurrentSddl is not null && !SameDiscretionaryAcl(onlyIfCurrentSddl, ReadSddl(fullPath)))
+        {
+            error = "The file's permissions are no longer the temporary restriction.";
+            return false;
+        }
+
+        return TryApplySddlToInstance(fullPath, sddl, expected, out error);
     }
 
     /// <summary>
@@ -274,7 +313,12 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
             return true;
         }
 
-        return TryApplyPrivateProtectionToInstanceWindows(fullPath, expected, afterWrite: null, out _);
+        return TryApplyPrivateProtectionToInstanceWindows(
+            fullPath,
+            expected,
+            expectedSddl: null,
+            afterWrite: null,
+            out _);
     }
 
     public bool TryApplyPrivateProtectionToInstance(string fullPath, FileInstanceIdentity expected, out string? appliedSddl)
@@ -285,14 +329,43 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
             return true;
         }
 
-        return TryApplyPrivateProtectionToInstanceWindows(fullPath, expected, AfterPrivateDaclWrite, out appliedSddl);
+        return TryApplyPrivateProtectionToInstanceWindows(
+            fullPath,
+            expected,
+            expectedSddl: null,
+            AfterPrivateDaclWrite,
+            out appliedSddl);
+    }
+
+    public bool TryApplyPrivateProtectionToInstance(
+        string fullPath,
+        FileInstanceIdentity expected,
+        string expectedSddl,
+        out string? appliedSddl)
+    {
+        appliedSddl = null;
+        if (string.IsNullOrWhiteSpace(fullPath)
+            || string.IsNullOrWhiteSpace(expectedSddl)
+            || !OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        return TryApplyPrivateProtectionToInstanceWindows(
+            fullPath,
+            expected,
+            expectedSddl,
+            AfterPrivateDaclWrite,
+            out appliedSddl);
     }
 
     /// <summary>
     ///     Compares discretionary ACLs. Windows parses both forms so equivalent descriptors match
     ///     even when their SDDL text differs.
     /// </summary>
-    public bool SameDiscretionaryAcl(string? left, string? right)
+    public bool SameDiscretionaryAcl(string? left, string? right) => DaclTextMatches(left, right);
+
+    private static bool DaclTextMatches(string? left, string? right)
     {
         if (string.Equals(left?.Trim(), right?.Trim(), StringComparison.OrdinalIgnoreCase))
         {
@@ -326,7 +399,23 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
             return false;
         }
 
-        return TryApplySddlToInstanceWindows(fullPath, sddl, expected, out error);
+        return TryApplySddlToInstanceWindows(fullPath, sddl, expected, onlyIfCurrentSddl: null, out error);
+    }
+
+    public bool TryApplySddlToInstance(
+        string fullPath,
+        string sddl,
+        FileInstanceIdentity expected,
+        string? onlyIfCurrentSddl,
+        out string? error)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            error = "Security descriptors are only applied on Windows.";
+            return false;
+        }
+
+        return TryApplySddlToInstanceWindows(fullPath, sddl, expected, onlyIfCurrentSddl, out error);
     }
 
     public bool TryProveCapturedSddl(string directory, string sddl, out string? error)
@@ -462,6 +551,7 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
     private static bool TryApplyPrivateProtectionToInstanceWindows(
         string fullPath,
         FileInstanceIdentity expected,
+        string? expectedSddl,
         Action<SafeFileHandle>? afterWrite,
         out string? appliedSddl)
     {
@@ -472,6 +562,12 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
             || id != expected
             || !FileInstanceIdentity.TryGetLinkCount(handle, out int links)
             || links != 1)
+        {
+            return false;
+        }
+
+        // A policy change after the earlier path read must not be replaced by the temporary ACL.
+        if (expectedSddl is not null && !DaclTextMatches(expectedSddl, ReadSddl(handle)))
         {
             return false;
         }
@@ -519,6 +615,7 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
         string fullPath,
         string sddl,
         FileInstanceIdentity expected,
+        string? onlyIfCurrentSddl,
         out string? error)
     {
         try
@@ -533,6 +630,12 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
             if (!FileInstanceIdentity.TryGetLinkCount(handle, out int links) || links != 1)
             {
                 error = "The existing file has another name, so its permissions were not changed.";
+                return false;
+            }
+
+            if (onlyIfCurrentSddl is not null && !DaclTextMatches(onlyIfCurrentSddl, ReadSddl(handle)))
+            {
+                error = "The file's permissions are no longer the temporary restriction.";
                 return false;
             }
 

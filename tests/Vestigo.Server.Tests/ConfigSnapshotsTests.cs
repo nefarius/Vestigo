@@ -2096,9 +2096,110 @@ public sealed class ConfigSnapshotsTests : IDisposable
         ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
         Assert.Equal("failed", item.Status);
         Assert.Contains("could not be read after they were restricted", item.Error);
+        Assert.Contains("no longer the temporary restriction", item.Error);
         Assert.Equal("modified-secret", File.ReadAllText(file));
-        Assert.Equal(widenedSddl, _acl.ReadSddl(file));
+        Assert.Equal("D:P(A;;FA;;;SY)(A;;FA;;;BA)", _acl.ReadSddl(file));
         Assert.Contains(file, _acl.PrivateProtectedPaths);
+    }
+
+    [Fact]
+    public async Task Restore_WithRestorePermissions_LeavesAnAclChangedBeforeRestriction()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        const string tightenedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-before-restrict",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        byte[] modified = "modified-secret"u8.ToArray();
+        File.WriteAllBytes(file, modified);
+        _acl.Set("secret.txt", widenedSddl);
+        _acl.BeforeRestrictCheck = path =>
+        {
+            if (string.Equals(Path.GetFileName(path), "secret.txt", StringComparison.OrdinalIgnoreCase))
+            {
+                _acl.Set("secret.txt", tightenedSddl);
+            }
+        };
+
+        ConfigSnapshotRestoreResult restored = Ok(await Manager().RestoreAsync(
+            "sec-before-restrict",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string> { [Alias("secret.txt")] = Sha(modified) },
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("failed", item.Status);
+        Assert.Contains("could not be restricted", item.Error);
+        Assert.Equal("modified-secret", File.ReadAllText(file));
+        Assert.Equal(tightenedSddl, _acl.ReadSddl(file));
+        Assert.DoesNotContain(_acl.PrivateProtectedPaths, path =>
+            string.Equals(Path.GetFileName(path), "secret.txt", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task Restore_WithRestorePermissions_LeavesAnAclTightenedBeforeRollback()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        const string tightenedSddl = "O:SYG:SYD:P(A;;FA;;;BA)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-before-rollback",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        byte[] modified = "modified-secret"u8.ToArray();
+        File.WriteAllBytes(file, modified);
+        _acl.Set("secret.txt", widenedSddl);
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        FileDeployer deployer = new(new FakeRebootScheduler())
+        {
+            BeforeReplaceAttempt = () => throw new IOException("Disk full.")
+        };
+        _acl.BeforeRollbackWrite = path =>
+        {
+            if (string.Equals(Path.GetFileName(path), "secret.txt", StringComparison.OrdinalIgnoreCase))
+            {
+                _acl.Set("secret.txt", tightenedSddl);
+            }
+        };
+        using ConfigSnapshotManager manager = new(options, new RootPolicy(options), deployer, _acl, _store, _clock);
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "sec-before-rollback",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string> { [Alias("secret.txt")] = Sha(modified) },
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("failed", item.Status);
+        Assert.Contains("no longer the temporary restriction", item.Error);
+        Assert.Equal("modified-secret", File.ReadAllText(file));
+        Assert.Equal(tightenedSddl, _acl.ReadSddl(file));
     }
 
     [Fact]
@@ -2524,6 +2625,10 @@ public sealed class ConfigSnapshotsTests : IDisposable
 
         public Action<string>? OnPrivateProtection { get; set; }
 
+        public Action<string>? BeforeRestrictCheck { get; set; }
+
+        public Action<string>? BeforeRollbackWrite { get; set; }
+
         public bool ReturnBlankPrivateDescriptor { get; set; }
 
         public void Set(string fileName, string? sddl) => _sddl[fileName] = sddl;
@@ -2590,6 +2695,42 @@ public sealed class ConfigSnapshotsTests : IDisposable
 
             appliedSddl = _sddl.TryGetValue(Path.GetFileName(fullPath), out string? sddl) ? sddl : null;
             return true;
+        }
+
+        public bool TryApplyPrivateProtectionToInstance(
+            string fullPath,
+            FileInstanceIdentity expected,
+            string expectedSddl,
+            out string? appliedSddl)
+        {
+            appliedSddl = null;
+            BeforeRestrictCheck?.Invoke(fullPath);
+            string? live = ReadSddl(fullPath);
+            if (!string.Equals(expectedSddl?.Trim(), live?.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            return TryApplyPrivateProtectionToInstance(fullPath, expected, out appliedSddl);
+        }
+
+        public bool TryApplySddlToInstance(
+            string fullPath,
+            string sddl,
+            FileInstanceIdentity expected,
+            string? onlyIfCurrentSddl,
+            out string? error)
+        {
+            BeforeRollbackWrite?.Invoke(fullPath);
+            string? live = ReadSddl(fullPath);
+            if (onlyIfCurrentSddl is not null
+                && !string.Equals(onlyIfCurrentSddl.Trim(), live?.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                error = "The file's permissions are no longer the temporary restriction.";
+                return false;
+            }
+
+            return ((IFileAclStore)this).TryApplySddlToInstance(fullPath, sddl, expected, out error);
         }
     }
 

@@ -1083,14 +1083,15 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                     if (!_acl.TryApplyPrivateProtectionToInstance(
                                             entry.FullPath,
                                             observedIdentity,
+                                            currentSddl,
                                             out string? appliedSddl))
                                     {
                                         return Task.FromResult<string?>(
                                             "The existing file could not be restricted before replacement.");
                                     }
 
-                                    // The write succeeded. Record rollback before using the returned descriptor,
-                                    // so a blank descriptor still restores the ACL observed before the restriction.
+                                    // The write succeeded. Record rollback before using the returned descriptor.
+                                    // A blank descriptor cannot prove the temporary ACL, so it is not written back.
                                     restrictedSddl = currentSddl;
                                     restrictedIdentity = observedIdentity;
                                     targetRestricted = true;
@@ -1146,9 +1147,10 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 }
                 catch (OperationCanceledException)
                 {
-                    if (targetRestricted && TemporaryRestrictionStillCurrent(entry.FullPath, preparedSddl))
+                    if (targetRestricted
+                        && TemporaryRestrictionStillCurrent(entry.FullPath, preparedSddl))
                     {
-                        TryRestoreObservedSddl(entry.FullPath, restrictedSddl, restrictedIdentity);
+                        TryRestoreObservedSddl(entry.FullPath, restrictedSddl, restrictedIdentity, preparedSddl);
                     }
 
                     throw;
@@ -2362,7 +2364,8 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 ? error
                 : AppendNote(error, $"The original file remains at '{rollbackPath}'.");
             // An owner can tighten the ACL after the temporary restriction. Writing the saved ACL back
-            // would undo that decision, so roll back only while the temporary restriction is still current.
+            // would undo that decision, so the write itself requires the temporary restriction to still
+            // be current on the handle that writes.
             if (!TemporaryRestrictionStillCurrent(rollbackPath, preparedSddl))
             {
                 return AppendNote(
@@ -2370,9 +2373,11 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     "The previous permissions were not restored because the file's permissions are no longer the temporary restriction.");
             }
 
-            return TryRestoreObservedSddl(rollbackPath, restrictedSddl, restrictedIdentity)
+            return TryRestoreObservedSddl(rollbackPath, restrictedSddl, restrictedIdentity, preparedSddl)
                 ? noted
-                : AppendNote(noted, "The existing file's permissions were narrowed and could not be restored.");
+                : AppendNote(
+                    noted,
+                    "The previous permissions were not restored because the file's permissions are no longer the temporary restriction.");
         }
 
         if (disposition == DeployCommitDisposition.SnapshotPublished)
@@ -2511,7 +2516,11 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 : error;
     }
 
-    private bool TryRestoreObservedSddl(string fullPath, string? sddl, FileInstanceIdentity? expected)
+    private bool TryRestoreObservedSddl(
+        string fullPath,
+        string? sddl,
+        FileInstanceIdentity? expected,
+        string? onlyIfCurrentSddl = null)
     {
         if (string.IsNullOrWhiteSpace(sddl) || expected is not { } pinned)
         {
@@ -2520,7 +2529,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
         try
         {
-            return _acl.TryApplySddlToInstance(fullPath, sddl, pinned, out _);
+            return onlyIfCurrentSddl is null
+                ? _acl.TryApplySddlToInstance(fullPath, sddl, pinned, out _)
+                : _acl.TryApplySddlToInstance(fullPath, sddl, pinned, onlyIfCurrentSddl, out _);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -2529,7 +2540,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     }
 
     private bool TemporaryRestrictionStillCurrent(string path, string? preparedSddl) =>
-        string.IsNullOrWhiteSpace(preparedSddl) || SddlEqual(preparedSddl, _acl.ReadSddl(path));
+        !string.IsNullOrWhiteSpace(preparedSddl) && SddlEqual(preparedSddl, _acl.ReadSddl(path));
 
     private bool SddlEqual(string? left, string? right) => _acl.SameDiscretionaryAcl(left, right);
 
