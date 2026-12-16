@@ -26,7 +26,7 @@ public sealed class JobTools(JobManager jobs)
         [Description("Return the last limit bytes instead of reading from offset.")] bool fromEnd = false,
         [Description("1-based line number to start from. Cannot be combined with fromEnd.")] int? startLine = null,
         [Description("Number of lines to return from startLine.")] int? lineCount = null,
-        [Description("When offset is already at the end of a running job, wait this many seconds for new output. Clamped to MaxReadWait.")] int waitSeconds = 0,
+        [Description("When a running read made no progress, wait this many seconds for new output. Clamped to MaxReadWait.")] int waitSeconds = 0,
         CancellationToken cancellationToken = default) =>
         jobs.ReadOutputAsync(jobId, offset, limit, stream, fromEnd, startLine, lineCount, waitSeconds, cancellationToken);
 

@@ -134,6 +134,89 @@ public class JobOutputErgonomicsTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadOutputAsync_WithholdsIncompleteUtf8AtLiveEndUntilTheByteArrives()
+    {
+        JobManager jobs = CreateJobs();
+        TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource finishCharacter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        string id = await Start(jobs, async (context, token) =>
+        {
+            context.UseDirectSpools();
+            await AppendSpoolBytesAsync(context.StdoutPath, [0xE2, 0x82], token);
+            ready.TrySetResult();
+            await finishCharacter.Task.WaitAsync(token);
+            await AppendSpoolBytesAsync(context.StdoutPath, [0xAC], token);
+            context.PulseOutput();
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        });
+
+        try
+        {
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            JobOutputPage partial = await Read(jobs, id, stream: "stdout");
+
+            Assert.Equal(string.Empty, partial.Text);
+            Assert.DoesNotContain('\uFFFD', partial.Text);
+            Assert.Equal(0L, partial.StartOffset);
+            Assert.Equal(0L, partial.NextOffset);
+            Assert.Equal(0, partial.ReturnedBytes);
+            Assert.Equal(2L, partial.TotalBytes);
+            Assert.Equal(2L, partial.RemainingBytes);
+            Assert.True(partial.HasMore);
+            Assert.False(partial.Completed);
+            Assert.Equal("running", partial.JobStateName);
+
+            Task<JobOutputPage> pending = Read(jobs, id, partial.NextOffset, stream: "stdout", waitSeconds: 8);
+            await Task.Delay(200, Cancel);
+            Assert.False(pending.IsCompleted);
+
+            finishCharacter.TrySetResult();
+            JobOutputPage complete = await pending.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+
+            Assert.Equal("\u20AC", complete.Text);
+            Assert.DoesNotContain('\uFFFD', complete.Text);
+            Assert.Equal(partial.NextOffset, complete.StartOffset);
+            Assert.Equal(3L, complete.NextOffset);
+            Assert.Equal(Encoding.UTF8.GetByteCount("\u20AC"), complete.ReturnedBytes);
+            Assert.Equal(3L, complete.TotalBytes);
+            Assert.Equal(0L, complete.RemainingBytes);
+            Assert.False(complete.HasMore);
+            Assert.False(complete.Completed);
+            Assert.Equal("running", complete.JobStateName);
+        }
+        finally
+        {
+            finishCharacter.TrySetResult();
+            jobs.Cancel(id);
+        }
+    }
+
+    [Fact]
+    public async Task ReadOutputAsync_FinishedJobEmitsTrailingInvalidUtf8()
+    {
+        JobManager jobs = CreateJobs();
+        string id = await Start(jobs, async (context, token) =>
+        {
+            context.UseDirectSpools();
+            await AppendSpoolBytesAsync(context.StdoutPath, [0xE2, 0x82], token);
+            return 0;
+        });
+        await AwaitJob(jobs, id);
+
+        JobOutputPage page = await Read(jobs, id, stream: "stdout");
+
+        Assert.Contains('\uFFFD', page.Text);
+        Assert.DoesNotContain('\u20AC', page.Text);
+        Assert.Equal(2L, page.NextOffset);
+        Assert.Equal(2L, page.TotalBytes);
+        Assert.Equal(0L, page.RemainingBytes);
+        Assert.False(page.HasMore);
+        Assert.True(page.Completed);
+        Assert.Equal("succeeded", page.JobStateName);
+    }
+
+    [Fact]
     public async Task ReadOutputAsync_FromEndKeepsUtf8CharactersIntact()
     {
         string tail = "\u00E9\u00DF\u20AC\U0001F642";
@@ -643,8 +726,13 @@ public class JobOutputErgonomicsTests : IDisposable
 
     private static async Task AppendSpoolAsync(string path, string text, CancellationToken cancellationToken)
     {
+        await AppendSpoolBytesAsync(path, Encoding.UTF8.GetBytes(text), cancellationToken);
+    }
+
+    private static async Task AppendSpoolBytesAsync(string path, byte[] bytes, CancellationToken cancellationToken)
+    {
         await using FileStream stream = new(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-        await stream.WriteAsync(Encoding.UTF8.GetBytes(text), cancellationToken);
+        await stream.WriteAsync(bytes, cancellationToken);
     }
 
     private static async Task<JobInfo> AwaitJob(JobManager jobs, string id, TimeSpan? timeout = null)

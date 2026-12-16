@@ -590,7 +590,11 @@ public sealed class JobManager : BackgroundService
             return page;
         }
 
-        if (live.State != JobState.Running || offset < first.TotalBytes)
+        // Progress is NextOffset, not TotalBytes. A running job that reached the live end
+        // withholds a trailing incomplete UTF-8 sequence, so TotalBytes is already ahead
+        // while NextOffset has not moved. Waiting here avoids a tight poll until the
+        // process writes the rest of the character, or the job finishes.
+        if (live.State != JobState.Running || offset < first.NextOffset)
         {
             return page;
         }
@@ -754,9 +758,13 @@ public sealed class JobManager : BackgroundService
         int read = count == 0 ? 0 : ReadAt(spans, start, buffer, count);
         bool toEnd = start + read >= total;
         int safe = Utf8SafeLength(buffer, read, endOfData: finished && toEnd);
-        if (!fromEnd && safe == 0 && read > 0)
+        // A running job at the live end may be mid-character. Leave that 1-3 byte tail
+        // in place so the next read can decode it, instead of emitting U+FFFD and skipping it.
+        // A finished job, or a limit that stops before the live end, still replaces a window
+        // smaller than one character so the reader cannot stall short of EOF.
+        bool withholdLiveTail = !finished && toEnd;
+        if (!fromEnd && safe == 0 && read > 0 && !withholdLiveTail)
         {
-            // Never stall on a window smaller than one character; decode with replacement characters.
             safe = read;
         }
 

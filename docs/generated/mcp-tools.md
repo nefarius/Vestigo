@@ -1441,7 +1441,7 @@ Reads a page of job output. Pass the returned NextOffset to continue. stream is 
 | `fromEnd` | `bool` | no | `false` | Return the last limit bytes instead of reading from offset. |
 | `startLine` | `int?` | no | `null` | 1-based line number to start from. Cannot be combined with fromEnd. |
 | `lineCount` | `int?` | no | `null` | Number of lines to return from startLine. |
-| `waitSeconds` | `int` | no | `0` | When offset is already at the end of a running job, wait this many seconds for new output. Clamped to MaxReadWait. |
+| `waitSeconds` | `int` | no | `0` | When a running read made no progress, wait this many seconds for new output. Clamped to MaxReadWait. |
 
 ## `read_json_path`
 
