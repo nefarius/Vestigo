@@ -12,7 +12,11 @@ SERVICE_START
 SERVICE_STATUS_PROCESS
 SERVICE_NO_CHANGE
 
-// Processes module: interactive-user launch, job objects, window close helper
+// Processes module: interactive-user launch, job objects, window close helper.
+// CreatePipe and SetHandleInformation feed UTF-8 stdin to an interactive child: only the read end is inherited.
+CreatePipe
+SetHandleInformation
+HANDLE_FLAGS
 LockWorkStation
 WTSGetActiveConsoleSessionId
 WTSQueryUserToken

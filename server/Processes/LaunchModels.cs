@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 
 using Vestigo.Jobs;
 
@@ -62,7 +63,16 @@ public sealed record LaunchRequest(
     Action? ReleaseInheritedInput = null,
     SafeHandle? StandardOutput = null,
     Action? ReleaseInheritedOutput = null,
-    int? TargetSessionId = null);
+    int? TargetSessionId = null,
+    string? StandardInputText = null);
+
+/// <summary>UTF-8 without a BOM. Process stdin and PowerShell output use this encoding.</summary>
+internal static class ProcessText
+{
+    public static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+    public static byte[] Utf8Bytes(string text) => Utf8NoBom.GetBytes(text);
+}
 
 /// <summary>Raised when a process cannot be started. <see cref="Code" /> is a stable error code.</summary>
 /// <param name="reason">Optional stable token, such as why no console user is available.</param>

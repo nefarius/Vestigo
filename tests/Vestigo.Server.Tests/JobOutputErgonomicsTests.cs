@@ -1005,7 +1005,7 @@ public class JobOutputErgonomicsTests : IDisposable
     public void JobAndProcessTools_UseStructuredContent()
     {
         AssertStructuredTools(typeof(JobTools), ["cancel_job", "get_job", "list_jobs", "read_job_output", "wait_job"]);
-        AssertStructuredTools(typeof(ProcessTools), ["close_app", "kill_process", "list_processes", "run_process"]);
+        AssertStructuredTools(typeof(ProcessTools), ["close_app", "kill_process", "list_processes", "run_powershell", "run_process"]);
     }
 
     private JobManager CreateJobs() => new(new VestigoOptions(), Path.Combine(_root, Guid.NewGuid().ToString("N")));
