@@ -52,7 +52,8 @@ public sealed record DeployResult(
     bool ReplacedExisting,
     bool RebootRequired,
     string? AsideFile = null,
-    string? AsideCleanup = null);
+    string? AsideCleanup = null,
+    FileInstanceIdentity? PublishedInstance = null);
 
 /// <summary>
 ///     Streams content to a temporary file next to the target, verifies size and hash, then commits with an
@@ -169,8 +170,9 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
             {
                 try
                 {
+                    FileInstanceIdentity? createdIdentity = ReadIdentity(temp);
                     File.Move(temp, target, overwrite: false);
-                    return Ok(new DeployResult(target, size, hash, false, false));
+                    return Ok(new DeployResult(target, size, hash, false, false, PublishedInstance: createdIdentity));
                 }
                 catch (IOException) when (File.Exists(target))
                 {
@@ -196,12 +198,13 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
 
             (long Length, DateTime LastWriteUtc)? beforeReplace = TryReadReplaceStamp(target);
             identityBeforeReplace = ReadIdentity(target);
+            FileInstanceIdentity? stagedIdentity = ReadIdentity(temp);
             BeforeReplaceAttempt?.Invoke();
             replacementAttempted = true;
             try
             {
                 ReplaceFile(temp, target);
-                return Ok(new DeployResult(target, size, hash, true, false));
+                return Ok(new DeployResult(target, size, hash, true, false, PublishedInstance: stagedIdentity));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -415,6 +418,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
                 $"'{target}' is locked and cannot be renamed ({ex.Message}). Retry with deferToReboot=true to replace it at the next reboot.");
         }
 
+        FileInstanceIdentity? stagedIdentity = ReadIdentity(temp);
         try
         {
             File.Move(temp, target, overwrite: false);
@@ -453,7 +457,15 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
             cleanup = "failed";
         }
 
-        return Ok(new DeployResult(target, size, hash, true, false, aside.Length == 0 ? null : aside, aside.Length == 0 ? null : cleanup));
+        return Ok(new DeployResult(
+            target,
+            size,
+            hash,
+            true,
+            false,
+            aside.Length == 0 ? null : aside,
+            aside.Length == 0 ? null : cleanup,
+            stagedIdentity));
     }
 
     internal static string ErrorText(int error) => $"{System.Runtime.InteropServices.Marshal.GetPInvokeErrorMessage(error)} (Win32 {error})";

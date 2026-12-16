@@ -1463,6 +1463,53 @@ public sealed class ConfigSnapshotsTests : IDisposable
     }
 
     [Fact]
+    public async Task Restore_WithRestorePermissions_DoesNotChangeAclOfHardLinkWhenBytesMatch()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Skip("This hard-link check uses the Linux link call.");
+        }
+
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        string link = Path.Combine(_root, "secret-link.txt");
+        if (LinuxHardLink.Link(file, link) != 0)
+        {
+            Assert.Skip("This process cannot create a hard link.");
+        }
+
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-link-meta",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        _acl.Set("secret.txt", widenedSddl);
+
+        ConfigSnapshotRestoreResult restored = Ok(await Manager().RestoreAsync(
+            "sec-link-meta",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("failed", item.Status);
+        Assert.Contains("another name", item.Error);
+        Assert.Equal("original-secret", File.ReadAllText(file));
+        Assert.Equal(widenedSddl, _acl.ReadSddl(file));
+    }
+
+    [Fact]
     public async Task Restore_WithRestorePermissions_RestoresAclWhenStagingFailsAfterRestriction()
     {
         string file = Write("secret.txt", "original-secret"u8.ToArray());

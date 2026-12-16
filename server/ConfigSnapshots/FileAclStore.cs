@@ -95,7 +95,78 @@ public interface IFileAclStore
             return false;
         }
 
+        if (!FileInstanceIdentity.TryGetLinkCount(fullPath, out int links) || links != 1)
+        {
+            error = "The existing file has another name, so its permissions were not changed.";
+            return false;
+        }
+
         return TryApplySddl(fullPath, sddl, out error);
+    }
+
+    /// <summary>
+    ///     Proves <paramref name="sddl" /> can be set on an empty file this method creates, then deletes that same file.
+    ///     The default applies and deletes only while the path is still the created instance.
+    /// </summary>
+    bool TryProveCapturedSddl(string directory, string sddl, out string? error)
+    {
+        error = "Captured permissions could not be restored.";
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            return false;
+        }
+
+        string probe = Path.Combine(directory, ".vestigo-acl-probe-" + Guid.NewGuid().ToString("N") + ".tmp");
+        FileInstanceIdentity? created = null;
+        try
+        {
+            using (FileStream stream = CreateProtectedStageFile(probe))
+            {
+                if (FileInstanceIdentity.TryRead(probe, out FileInstanceIdentity id))
+                {
+                    created = id;
+                }
+            }
+
+            if (created is not { } expected)
+            {
+                return false;
+            }
+
+            return TryApplySddlToInstance(probe, sddl, expected, out error);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (created is { } expected
+                && FileInstanceIdentity.TryRead(probe, out FileInstanceIdentity now)
+                && now == expected)
+            {
+                try
+                {
+                    TryApplyPrivateProtection(probe);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // The matching probe is deleted next.
+                }
+
+                try
+                {
+                    if (File.Exists(probe))
+                    {
+                        File.Delete(probe);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // A leftover empty probe is removed on a later cleanup.
+                }
+            }
+        }
     }
 }
 
@@ -193,6 +264,17 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
         }
 
         return TryApplySddlToInstanceWindows(fullPath, sddl, expected, out error);
+    }
+
+    public bool TryProveCapturedSddl(string directory, string sddl, out string? error)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            error = "Security descriptors are only applied on Windows.";
+            return false;
+        }
+
+        return TryProveCapturedSddlWindows(directory, sddl, out error);
     }
 
     [SupportedOSPlatform("windows")]
@@ -345,6 +427,12 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
                 return false;
             }
 
+            if (!FileInstanceIdentity.TryGetLinkCount(handle, out int links) || links != 1)
+            {
+                error = "The existing file has another name, so its permissions were not changed.";
+                return false;
+            }
+
             FileSecurity security = new();
             security.SetSecurityDescriptorSddlForm(sddl, AccessControlSections.Access);
             if (!TryWriteDacl(handle, security))
@@ -360,6 +448,73 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
         {
             error = "Security descriptor could not be restored.";
             return false;
+        }
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static bool TryProveCapturedSddlWindows(string directory, string sddl, out string? error)
+    {
+        error = "Captured permissions could not be restored.";
+        if (string.IsNullOrWhiteSpace(directory) || string.IsNullOrWhiteSpace(sddl))
+        {
+            return false;
+        }
+
+        string probe = Path.Combine(directory, ".vestigo-acl-probe-" + Guid.NewGuid().ToString("N") + ".tmp");
+        FileStream? stream = null;
+        try
+        {
+            stream = CreateProtectedStageWindows(probe);
+            SafeFileHandle handle = stream.SafeFileHandle;
+            if (handle.IsInvalid || !FileInstanceIdentity.TryRead(handle, out _))
+            {
+                return false;
+            }
+
+            FileSecurity security = new();
+            security.SetSecurityDescriptorSddlForm(sddl, AccessControlSections.Access);
+            if (!TryWriteDacl(handle, security))
+            {
+                error = "Security descriptor could not be restored.";
+                return false;
+            }
+
+            error = null;
+            return true;
+        }
+        catch (Exception ex) when (IsAclFailure(ex))
+        {
+            return false;
+        }
+        finally
+        {
+            if (stream is not null)
+            {
+                // Delete this handle's file. A path delete could remove a different directory entry.
+                TryDeleteOpenFile(stream.SafeFileHandle);
+                stream.Dispose();
+            }
+        }
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static void TryDeleteOpenFile(SafeFileHandle handle)
+    {
+        if (handle.IsInvalid || handle.IsClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            FILE_DISPOSITION_INFO disposition = new() { DeleteFile = true };
+            Span<byte> buffer = stackalloc byte[Marshal.SizeOf<FILE_DISPOSITION_INFO>()];
+            MemoryMarshal.Write(buffer, in disposition);
+            PInvoke.SetFileInformationByHandle(handle, FILE_INFO_BY_HANDLE_CLASS.FileDispositionInfo, buffer);
+        }
+        catch (Exception ex) when (IsAclFailure(ex))
+        {
+            // Leave the empty probe in place rather than deleting a different name.
         }
     }
 
@@ -471,7 +626,7 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
 
     // advapi32!SetSecurityInfo. CsWin32 0.3.371 projects the optional PACL arguments as ACL?,
     // which is only the ACL header and cannot carry the variable-length ACE list.
-    [LibraryImport("ADVAPI32.dll")]
+    [LibraryImport("ADVAPI32.dll", EntryPoint = "SetSecurityInfo")]
     [SupportedOSPlatform("windows6.0.6000")]
     private static unsafe partial uint SetFileSecurityInfo(
         IntPtr handle,
