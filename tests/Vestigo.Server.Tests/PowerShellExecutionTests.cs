@@ -308,6 +308,8 @@ public class PowerShellExecutionTests : IDisposable
             Assert.Equal(5, CountSubmittedTopLevelBlocks(bootstrap.StandardInput));
             Assert.Contains("ConvertFrom-VestigoJsonElement", bootstrap.StandardInput, StringComparison.Ordinal);
             Assert.Contains("[System.Text.Json.JsonDocument]::Parse", bootstrap.StandardInput, StringComparison.Ordinal);
+            Assert.Contains("TryGetUInt64", bootstrap.StandardInput, StringComparison.Ordinal);
+            Assert.Contains("[System.Numerics.BigInteger]::Parse", bootstrap.StandardInput, StringComparison.Ordinal);
             if (mode == PowerShellLaunchPlanner.OutputJson)
             {
                 Assert.Contains("$vestigoDepth = $VestigoJsonDepth + 3", bootstrap.StandardInput, StringComparison.Ordinal);

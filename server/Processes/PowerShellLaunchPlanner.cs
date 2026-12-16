@@ -166,6 +166,10 @@ public static class PowerShellLaunchPlanner
         builder.AppendLine("        'Number' {");
         builder.AppendLine("            [int64]$vestigoInt = 0");
         builder.AppendLine("            if ($Element.TryGetInt64([ref]$vestigoInt)) { return $vestigoInt }");
+        builder.AppendLine("            [uint64]$vestigoUInt = 0");
+        builder.AppendLine("            if ($Element.TryGetUInt64([ref]$vestigoUInt)) { return $vestigoUInt }");
+        builder.AppendLine("            $vestigoRaw = $Element.GetRawText()");
+        builder.AppendLine("            if ($vestigoRaw -match '^-?[0-9]+$') { return [System.Numerics.BigInteger]::Parse($vestigoRaw, [System.Globalization.CultureInfo]::InvariantCulture) }");
         builder.AppendLine("            return $Element.GetDouble()");
         builder.AppendLine("        }");
         builder.AppendLine("        'Object' {");
