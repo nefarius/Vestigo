@@ -87,7 +87,7 @@ public static class EvidenceRedactor
     public static bool IsBinary(ReadOnlySpan<byte> data) => HasPngSignature(data) || ContainsNul(data);
 
     /// <summary>
-    ///     Redacts <paramref name="text"/>. Valid JSON objects and arrays are redacted structurally.
+    ///     Redacts <paramref name="text"/>. Valid JSON and JSONC objects and arrays are redacted structurally.
     ///     Custom <paramref name="patterns"/> are case-sensitive literals.
     /// </summary>
     public static EvidenceRedaction Redact(string? text, IReadOnlyList<string>? patterns = null)
@@ -97,7 +97,7 @@ public static class EvidenceRedactor
             return new EvidenceRedaction(text ?? string.Empty, 0);
         }
 
-        if (TryRedactJson(text, patterns, out string json, out int jsonCount))
+        if (TryRedactJson(text, patterns, out string json, out int jsonCount) == JsonRedactionStatus.Redacted)
         {
             return new EvidenceRedaction(jsonCount == 0 ? text : json, jsonCount);
         }
@@ -110,7 +110,8 @@ public static class EvidenceRedactor
     ///     Redacts text. PNG bytes and other NUL-marked binaries are returned unchanged.
     ///     A UTF-8, UTF-16, or UTF-32 byte order mark is decoded and written back in that encoding
     ///     when a replacement is made. When nothing is redacted, the original buffer is returned
-    ///     so a non-UTF-8 log is not rewritten through UTF-8. False when a match timeout fires;
+    ///     so a non-UTF-8 log is not rewritten through UTF-8. False when redaction cannot complete
+    ///     safely (match timeout, invalid JSON string decoding, or truncated/over-depth JSON);
     ///     the caller must not archive the original bytes.
     /// </summary>
     public static bool TryRedactContent(
@@ -118,10 +119,24 @@ public static class EvidenceRedactor
         bool redact,
         IReadOnlyList<string>? patterns,
         out byte[] stored,
-        out int count)
+        out int count) =>
+        TryRedactContent(data, redact, patterns, out stored, out count, out _);
+
+    /// <summary>
+    ///     Same as <see cref="TryRedactContent(byte[], bool, IReadOnlyList{string}?, out byte[], out int)"/>,
+    ///     returning a stable <paramref name="failureReason"/> when the content must not be archived.
+    /// </summary>
+    public static bool TryRedactContent(
+        byte[] data,
+        bool redact,
+        IReadOnlyList<string>? patterns,
+        out byte[] stored,
+        out int count,
+        out string? failureReason)
     {
         stored = data;
         count = 0;
+        failureReason = null;
         if (!redact || HasPngSignature(data))
         {
             return true;
@@ -129,7 +144,7 @@ public static class EvidenceRedactor
 
         if (TryDecodeMarkedText(data, out string marked, out Encoding encoding))
         {
-            bool markedOk = FinishRedaction(marked, patterns, encoding, emitPreamble: true, out stored, out count);
+            bool markedOk = FinishRedaction(marked, patterns, encoding, emitPreamble: true, out stored, out count, out failureReason);
             if (markedOk && count == 0)
             {
                 stored = data;
@@ -143,7 +158,7 @@ public static class EvidenceRedactor
             return true;
         }
 
-        bool ok = FinishRedaction(Encoding.UTF8.GetString(data), patterns, Encoding.UTF8, emitPreamble: false, out stored, out count);
+        bool ok = FinishRedaction(Encoding.UTF8.GetString(data), patterns, Encoding.UTF8, emitPreamble: false, out stored, out count, out failureReason);
         if (ok && count == 0)
         {
             stored = data;
@@ -192,20 +207,30 @@ public static class EvidenceRedactor
         return current;
     }
 
+    private enum JsonRedactionStatus
+    {
+        NotJson,
+        Redacted,
+        InvalidEncoding,
+        UnsafeJson
+    }
+
     /// <summary>
-    ///     Redacts a JSON object or array structurally, including objects with duplicate property names.
-    ///     False for non-JSON, JSONC, malformed JSON, or a tree deeper than <see cref="MaxJsonDepth"/>
-    ///     so the caller can fall back to text. When nothing changes, <paramref name="redacted"/> is
-    ///     <paramref name="text"/>.
+    ///     Redacts a JSON or JSONC object or array structurally, including objects with duplicate property names.
+    ///     Returns <see cref="JsonRedactionStatus.NotJson"/> for ordinary non-JSON text,
+    ///     <see cref="JsonRedactionStatus.InvalidEncoding"/> when string decoding fails (for example an unpaired
+    ///     UTF-16 surrogate escape), and <see cref="JsonRedactionStatus.UnsafeJson"/> when JSON-shaped input cannot
+    ///     be safely parsed structurally (for example truncated or deeper than <see cref="MaxJsonDepth"/>).
+    ///     When nothing changes, <paramref name="redacted"/> is <paramref name="text"/>.
     /// </summary>
-    private static bool TryRedactJson(string text, IReadOnlyList<string>? patterns, out string redacted, out int count)
+    private static JsonRedactionStatus TryRedactJson(string text, IReadOnlyList<string>? patterns, out string redacted, out int count)
     {
         redacted = text;
         count = 0;
         ReadOnlySpan<char> trimmed = text.AsSpan().Trim();
         if (trimmed.Length == 0 || (trimmed[0] != '{' && trimmed[0] != '['))
         {
-            return false;
+            return JsonRedactionStatus.NotJson;
         }
 
         JsonDocument document;
@@ -215,40 +240,102 @@ public static class EvidenceRedactor
                 text,
                 new JsonDocumentOptions
                 {
-                    CommentHandling = JsonCommentHandling.Disallow,
-                    AllowTrailingCommas = false,
+                    CommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true,
                     MaxDepth = MaxJsonDepth
                 });
         }
         catch (JsonException)
         {
-            return false;
+            return LooksLikeJsonDocument(trimmed)
+                ? JsonRedactionStatus.UnsafeJson
+                : JsonRedactionStatus.NotJson;
         }
 
         using (document)
         {
             if (document.RootElement.ValueKind is not JsonValueKind.Object and not JsonValueKind.Array)
             {
-                return false;
+                return JsonRedactionStatus.NotJson;
             }
 
             ArrayBufferWriter<byte> buffer = new();
             using Utf8JsonWriter writer = new(buffer, JsonWriteOptions);
-            if (!WriteElement(writer, document.RootElement, patterns, depth: 0, isAuthorization: false, ref count))
+            try
+            {
+                if (!WriteElement(writer, document.RootElement, patterns, depth: 0, isAuthorization: false, ref count))
+                {
+                    count = 0;
+                    return JsonRedactionStatus.UnsafeJson;
+                }
+            }
+            catch (InvalidOperationException)
             {
                 count = 0;
-                return false;
+                return JsonRedactionStatus.InvalidEncoding;
             }
 
             writer.Flush();
             if (count == 0)
             {
-                return true;
+                return JsonRedactionStatus.Redacted;
             }
 
             redacted = Encoding.UTF8.GetString(buffer.WrittenSpan);
-            return true;
+            return JsonRedactionStatus.Redacted;
         }
+    }
+
+    private static bool LooksLikeJsonDocument(ReadOnlySpan<char> trimmed)
+    {
+        if (trimmed.Length == 0 || (trimmed[0] != '{' && trimmed[0] != '['))
+        {
+            return false;
+        }
+
+        byte[] utf8 = Encoding.UTF8.GetBytes(trimmed.ToString());
+        Utf8JsonReader reader = new(
+            utf8,
+            new JsonReaderOptions
+            {
+                CommentHandling = JsonCommentHandling.Skip,
+                AllowTrailingCommas = true,
+                MaxDepth = MaxJsonDepth
+            });
+
+        try
+        {
+            if (!reader.Read())
+            {
+                return false;
+            }
+
+            if (reader.TokenType == JsonTokenType.StartObject)
+            {
+                return reader.Read() && reader.TokenType is JsonTokenType.PropertyName or JsonTokenType.EndObject;
+            }
+
+            if (reader.TokenType == JsonTokenType.StartArray)
+            {
+                if (!reader.Read())
+                {
+                    return false;
+                }
+
+                if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray or JsonTokenType.String or JsonTokenType.EndArray)
+                {
+                    return true;
+                }
+
+                return reader.Read();
+            }
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        return false;
     }
 
     private static bool WriteElement(
@@ -319,13 +406,30 @@ public static class EvidenceRedactor
                 return true;
 
             case JsonValueKind.Null:
-                writer.WriteNullValue();
+                WriteNullValue(writer, patterns, ref count);
                 return true;
 
             default:
                 element.WriteTo(writer);
                 return true;
         }
+    }
+
+    private static void WriteNullValue(Utf8JsonWriter writer, IReadOnlyList<string>? patterns, ref int count)
+    {
+        if (patterns is { Count: > 0 })
+        {
+            int local = 0;
+            string replaced = ReplaceLiterals("null", patterns, ref local);
+            if (local > 0)
+            {
+                count += local;
+                writer.WriteStringValue(replaced);
+                return;
+            }
+        }
+
+        writer.WriteNullValue();
     }
 
     private static bool WriteObject(
@@ -347,7 +451,7 @@ public static class EvidenceRedactor
             writer.WritePropertyName(outputName);
             if (SensitiveKey.IsMatch(originalName))
             {
-                WriteSensitivePropertyValue(writer, property.Value, ref count);
+                WriteSensitivePropertyValue(writer, property.Value, patterns, ref count);
                 continue;
             }
 
@@ -362,11 +466,15 @@ public static class EvidenceRedactor
         return true;
     }
 
-    private static void WriteSensitivePropertyValue(Utf8JsonWriter writer, JsonElement value, ref int count)
+    private static void WriteSensitivePropertyValue(
+        Utf8JsonWriter writer,
+        JsonElement value,
+        IReadOnlyList<string>? patterns,
+        ref int count)
     {
         if (value.ValueKind == JsonValueKind.Null)
         {
-            writer.WriteNullValue();
+            WriteNullValue(writer, patterns, ref count);
             return;
         }
 
@@ -495,12 +603,25 @@ public static class EvidenceRedactor
             }
         }
 
+        Dictionary<string, string> resolvedByOriginal = new(StringComparer.Ordinal);
         Dictionary<string, int> nextSuffix = new(StringComparer.Ordinal);
         string[] resolved = new string[entries.Count];
         for (int entryIndex = 0; entryIndex < entries.Count; entryIndex++)
         {
             (string original, string renamed, bool changed) = entries[entryIndex];
-            resolved[entryIndex] = changed ? ReserveUniqueKey(used, nextSuffix, renamed) : original;
+            if (!changed)
+            {
+                resolved[entryIndex] = original;
+                continue;
+            }
+
+            if (!resolvedByOriginal.TryGetValue(original, out string? mapped))
+            {
+                mapped = ReserveUniqueKey(used, nextSuffix, renamed);
+                resolvedByOriginal[original] = mapped;
+            }
+
+            resolved[entryIndex] = mapped;
         }
 
         return resolved;
@@ -628,11 +749,46 @@ public static class EvidenceRedactor
         Encoding encoding,
         bool emitPreamble,
         out byte[] stored,
-        out int count)
+        out int count,
+        out string? failureReason)
     {
         try
         {
-            EvidenceRedaction redaction = Redact(text, patterns);
+            EvidenceRedaction redaction;
+            if (string.IsNullOrEmpty(text))
+            {
+                redaction = new EvidenceRedaction(text ?? string.Empty, 0);
+            }
+            else
+            {
+                JsonRedactionStatus status = TryRedactJson(text, patterns, out string json, out int jsonCount);
+                switch (status)
+                {
+                    case JsonRedactionStatus.Redacted:
+                        redaction = new EvidenceRedaction(jsonCount == 0 ? text : json, jsonCount);
+                        break;
+
+                    case JsonRedactionStatus.InvalidEncoding:
+                        stored = [];
+                        count = 0;
+                        failureReason = "redaction_invalid_json";
+                        return false;
+
+                    case JsonRedactionStatus.UnsafeJson:
+                        stored = [];
+                        count = 0;
+                        failureReason = "redaction_unsafe_json";
+                        return false;
+
+                    default:
+                    {
+                        string plain = RedactPlainText(text, patterns, out int plainCount);
+                        redaction = new EvidenceRedaction(plainCount == 0 ? text : plain, plainCount);
+                        break;
+                    }
+                }
+            }
+
             byte[] body = encoding.GetBytes(redaction.RedactedText);
             if (!emitPreamble)
             {
@@ -647,12 +803,14 @@ public static class EvidenceRedactor
             }
 
             count = redaction.RedactionCount;
+            failureReason = null;
             return true;
         }
         catch (RegexMatchTimeoutException)
         {
             stored = [];
             count = 0;
+            failureReason = "redaction_timeout";
             return false;
         }
     }

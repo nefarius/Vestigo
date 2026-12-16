@@ -848,9 +848,9 @@ public sealed class DiagnosticBundleService
             reason = "bundle_budget";
         }
 
-        if (!EvidenceRedactor.TryRedactContent(slice, redact, patterns, out byte[] stored, out int redactions))
+        if (!EvidenceRedactor.TryRedactContent(slice, redact, patterns, out byte[] stored, out int redactions, out string? redactionFailure))
         {
-            items.Add(Item(archivePath, category, "failed", 0, null, 0, "redaction_timeout"));
+            items.Add(Item(archivePath, category, "failed", 0, null, 0, redactionFailure ?? "redaction_timeout"));
             return;
         }
 

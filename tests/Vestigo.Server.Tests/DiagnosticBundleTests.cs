@@ -544,6 +544,19 @@ public sealed class DiagnosticBundleTests : IDisposable
         Assert.Equal(1, parsedKeys["user-[REDACTED]"]!.GetValue<int>());
         Assert.Equal(2, parsedKeys["user-[REDACTED]#2"]!.GetValue<int>());
         Assert.Equal(EvidenceRedactor.Marker, parsedKeys["secret-[REDACTED]"]!.GetValue<string>());
+
+        EvidenceRedaction nullObject = EvidenceRedactor.Redact("""{"value":null,"password":null,"keep":1}""", ["null"]);
+        Assert.Equal(2, nullObject.RedactionCount);
+        JsonObject parsedNullObj = JsonNode.Parse(nullObject.RedactedText)!.AsObject();
+        Assert.Equal(EvidenceRedactor.Marker, parsedNullObj["value"]!.GetValue<string>());
+        Assert.Equal(EvidenceRedactor.Marker, parsedNullObj["password"]!.GetValue<string>());
+        Assert.Equal(1, parsedNullObj["keep"]!.GetValue<int>());
+
+        EvidenceRedaction nullArray = EvidenceRedactor.Redact("""[null,1]""", ["null"]);
+        Assert.Equal(1, nullArray.RedactionCount);
+        JsonArray parsedNullArray = JsonNode.Parse(nullArray.RedactedText)!.AsArray();
+        Assert.Equal(EvidenceRedactor.Marker, parsedNullArray[0]!.GetValue<string>());
+        Assert.Equal(1, parsedNullArray[1]!.GetValue<int>());
     }
 
     [Fact]
@@ -600,6 +613,15 @@ public sealed class DiagnosticBundleTests : IDisposable
         Assert.DoesNotContain("dup-bearer-token", archived, StringComparison.Ordinal);
         Assert.DoesNotContain("424242", archived, StringComparison.Ordinal);
         Assert.Contains(EvidenceRedactor.Marker, archived, StringComparison.Ordinal);
+
+        using JsonDocument archivedDoc = JsonDocument.Parse(archived);
+        List<(string Name, int Value)> metaEntries = [];
+        foreach (JsonProperty member in archivedDoc.RootElement.GetProperty("meta").EnumerateObject())
+        {
+            metaEntries.Add((member.Name, member.Value.GetInt32()));
+        }
+
+        Assert.Equal([("x", 1), ("x", 2)], metaEntries);
     }
 
     [Fact]
@@ -612,6 +634,22 @@ public sealed class DiagnosticBundleTests : IDisposable
         Assert.Equal(-1, reservedObj["user-[REDACTED]#2"]!.GetValue<int>());
         Assert.Equal(1, reservedObj["user-[REDACTED]"]!.GetValue<int>());
         Assert.Equal(2, reservedObj["user-[REDACTED]#3"]!.GetValue<int>());
+
+        const string repeatedKeyJson = """{"user-alice":1,"user-alice":2,"user-bob":3}""";
+        EvidenceRedaction repeated = EvidenceRedactor.Redact(repeatedKeyJson, ["alice", "bob"]);
+        Assert.Equal(3, repeated.RedactionCount);
+        using (JsonDocument repeatedDoc = JsonDocument.Parse(repeated.RedactedText))
+        {
+            List<(string Name, int Value)> entries = [];
+            foreach (JsonProperty prop in repeatedDoc.RootElement.EnumerateObject())
+            {
+                entries.Add((prop.Name, prop.Value.GetInt32()));
+            }
+
+            Assert.Equal([("user-[REDACTED]", 1), ("user-[REDACTED]", 2), ("user-[REDACTED]#2", 3)], entries);
+            Assert.Equal(2, repeatedDoc.RootElement.GetProperty("user-[REDACTED]").GetInt32());
+            Assert.Equal(3, repeatedDoc.RootElement.GetProperty("user-[REDACTED]#2").GetInt32());
+        }
 
         StringBuilder builder = new();
         builder.Append('{');
@@ -634,6 +672,90 @@ public sealed class DiagnosticBundleTests : IDisposable
         Assert.Equal(8000, redacted.RedactionCount);
         JsonObject parsed = JsonNode.Parse(redacted.RedactedText)!.AsObject();
         Assert.Equal(2000, parsed.Count);
+    }
+
+    [Fact]
+    public async Task Bundle_FailsInvalidSurrogateJsonItemWithoutAbortingBundle()
+    {
+        string note = TextFile("note.txt", "password=hunter2\n");
+        string validSurrogate = TextFile("valid.json", """{"emoji":"\uD83D\uDE00","token":"tok-1"}""");
+        string badValue = TextFile("bad-value.json", """{"secret":"\uD800"}""");
+        string badKey = TextFile("bad-key.json", """{"\uD800":"val"}""");
+
+        Harness harness = Create();
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            files: [note, validSurrogate, badValue, badKey],
+            redact: true,
+            wait: 10);
+
+        Assert.True(result.Success, result.Error);
+        Assert.Equal(JobState.Succeeded, result.Value!.Job.State);
+
+        using ZipArchive zip = ZipFile.OpenRead(ZipPath());
+        JsonNode manifest = JsonNode.Parse(ReadEntry(zip, "manifest.json"))!;
+        Assert.Equal("collected", Status(manifest, EntryPath(manifest, "note.txt")));
+        Assert.Equal("collected", Status(manifest, EntryPath(manifest, "valid.json")));
+        Assert.Equal("failed", Status(manifest, EntryPath(manifest, "bad-value.json")));
+        Assert.Equal("redaction_invalid_json", Reason(manifest, EntryPath(manifest, "bad-value.json")));
+        Assert.Equal("failed", Status(manifest, EntryPath(manifest, "bad-key.json")));
+        Assert.Equal("redaction_invalid_json", Reason(manifest, EntryPath(manifest, "bad-key.json")));
+        Assert.Null(zip.GetEntry(EntryPath(manifest, "bad-value.json")));
+        Assert.Null(zip.GetEntry(EntryPath(manifest, "bad-key.json")));
+
+        JsonNode validParsed = JsonNode.Parse(ReadEntry(zip, EntryPath(manifest, "valid.json")))!;
+        Assert.Equal("\U0001F600", validParsed["emoji"]!.GetValue<string>());
+        Assert.Equal(EvidenceRedactor.Marker, validParsed["token"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Bundle_RejectsTruncatedAndOverDepthJsonWithoutLeakingCredentials()
+    {
+        string truncatedJson = TextFile(
+            "truncated.json",
+            "{\"apiKeys\":[\"key-a\",\"key-b\"],\"pad\":\"" + new string('A', 8192) + "\"}");
+        string deepJson = TextFile(
+            "deep.json",
+            "{\"apiKeys\":[\"deep-a\",\"deep-b\"],\"nest\":" + new string('[', 70) + "1" + new string(']', 70) + "}");
+        string bracketLog = TextFile("app.log", "[2026-12-16 12:00:00] INFO password=log-secret\n");
+        string iniFile = TextFile("settings.ini", "[auth]\npassword=ini-secret\n");
+        string braceLog = TextFile("brace.log", "{timestamp} INFO password=brace-secret\n");
+
+        Harness harness = Create();
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            files: [truncatedJson, deepJson, bracketLog, iniFile, braceLog],
+            maxFileBytes: 4096,
+            redact: true,
+            wait: 10);
+
+        Assert.True(result.Success, result.Error);
+        Assert.Equal(JobState.Succeeded, result.Value!.Job.State);
+
+        using ZipArchive zip = ZipFile.OpenRead(ZipPath());
+        JsonNode manifest = JsonNode.Parse(ReadEntry(zip, "manifest.json"))!;
+        Assert.Equal("failed", Status(manifest, EntryPath(manifest, "truncated.json")));
+        Assert.Equal("redaction_unsafe_json", Reason(manifest, EntryPath(manifest, "truncated.json")));
+        Assert.Null(zip.GetEntry(EntryPath(manifest, "truncated.json")));
+
+        Assert.Equal("failed", Status(manifest, EntryPath(manifest, "deep.json")));
+        Assert.Equal("redaction_unsafe_json", Reason(manifest, EntryPath(manifest, "deep.json")));
+        Assert.Null(zip.GetEntry(EntryPath(manifest, "deep.json")));
+
+        Assert.Equal("collected", Status(manifest, EntryPath(manifest, "app.log")));
+        Assert.DoesNotContain("log-secret", ReadEntry(zip, EntryPath(manifest, "app.log")), StringComparison.Ordinal);
+
+        Assert.Equal("collected", Status(manifest, EntryPath(manifest, "settings.ini")));
+        Assert.DoesNotContain("ini-secret", ReadEntry(zip, EntryPath(manifest, "settings.ini")), StringComparison.Ordinal);
+
+        Assert.Equal("collected", Status(manifest, EntryPath(manifest, "brace.log")));
+        Assert.DoesNotContain("brace-secret", ReadEntry(zip, EntryPath(manifest, "brace.log")), StringComparison.Ordinal);
+
+        string allArchived = string.Join('\n', zip.Entries.Select(item => ReadEntry(zip, item.FullName)));
+        Assert.DoesNotContain("key-a", allArchived, StringComparison.Ordinal);
+        Assert.DoesNotContain("key-b", allArchived, StringComparison.Ordinal);
+        Assert.DoesNotContain("deep-a", allArchived, StringComparison.Ordinal);
+        Assert.DoesNotContain("deep-b", allArchived, StringComparison.Ordinal);
     }
 
     [Fact]
