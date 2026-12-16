@@ -945,6 +945,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
                 bool protectStage = restorePermissions && !string.IsNullOrEmpty(entry.Sddl);
                 bool targetRestricted = false;
+                string? restrictedSddl = null;
                 DeployCommitDisposition? commitFailure = null;
                 await using FileStream stream = OpenRead(blob.Value!);
                 OperationResult<DeployResult> deployed = await _deployer.DeployAsync(
@@ -1006,18 +1007,28 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                     "The staged file could not be restricted before replacement.");
                             }
 
-                            if (File.Exists(entry.FullPath) && !SddlEqual(entry.Sddl, _acl.ReadSddl(entry.FullPath)))
+                            if (File.Exists(entry.FullPath))
                             {
-                                // Restrict an existing target before ReplaceFileW so the replacement never
-                                // inherits a widened live ACL. Failure stops the commit. A later deploy
-                                // failure restores the observed ACL only when this same file is still there.
-                                if (!_acl.TryApplyPrivateProtection(entry.FullPath))
+                                // Read immediately before the restriction. The ACL from the start of the
+                                // restore may already have been replaced by an administrator.
+                                string? currentSddl = _acl.ReadSddl(entry.FullPath);
+                                if (!SddlEqual(entry.Sddl, currentSddl))
                                 {
-                                    return Task.FromResult<string?>(
-                                        "The existing file could not be restricted before replacement.");
-                                }
+                                    if (string.IsNullOrWhiteSpace(currentSddl))
+                                    {
+                                        return Task.FromResult<string?>(
+                                            "The existing file's permissions could not be read before replacement.");
+                                    }
 
-                                targetRestricted = true;
+                                    if (!_acl.TryApplyPrivateProtection(entry.FullPath))
+                                    {
+                                        return Task.FromResult<string?>(
+                                            "The existing file could not be restricted before replacement.");
+                                    }
+
+                                    restrictedSddl = currentSddl;
+                                    targetRestricted = true;
+                                }
                             }
 
                             stagedPermissionsApplied = true;
@@ -1031,7 +1042,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     string? error = deployed.Error;
                     if (targetRestricted)
                     {
-                        error = DescribeRestrictedFailure(entry, live, error, commitFailure);
+                        error = DescribeRestrictedFailure(entry, restrictedSddl, error, commitFailure);
                     }
 
                     string status = deployed.ErrorCode == "conflict" ? "conflict" : "failed";
@@ -2178,7 +2189,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
     private string? DescribeRestrictedFailure(
         SnapshotFileEntry entry,
-        LiveFile live,
+        string? restrictedSddl,
         string? error,
         DeployCommitDisposition? disposition)
     {
@@ -2186,7 +2197,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         // would also observe request cancellation before the previous ACL could be put back.
         if (disposition == DeployCommitDisposition.OriginalRemains)
         {
-            return TryRestoreObservedSddl(entry.FullPath, live.Sddl)
+            return TryRestoreObservedSddl(entry.FullPath, restrictedSddl)
                 ? error
                 : AppendNote(error, "The existing file's permissions were narrowed and could not be restored.");
         }

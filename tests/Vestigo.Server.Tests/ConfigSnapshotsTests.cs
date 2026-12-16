@@ -1065,6 +1065,94 @@ public sealed class ConfigSnapshotsTests : IDisposable
     }
 
     [Fact]
+    public async Task Restore_WithRestorePermissions_RollsBackAclReadImmediatelyBeforeRestriction()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string initialSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        const string replacedSddl = "O:SYG:SYD:(A;;FA;;;BA)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-acl-version",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        Write("secret.txt", "modified-secret"u8.ToArray());
+        _acl.Set("secret.txt", initialSddl);
+        _acl.OnTryApplySddl = (path, _) =>
+        {
+            if (Path.GetFileName(path).StartsWith(".vestigo-upload-", StringComparison.OrdinalIgnoreCase))
+            {
+                _acl.Set("secret.txt", replacedSddl);
+            }
+        };
+
+        string directory = Path.GetDirectoryName(file)!;
+        UnixFileMode directoryMode = OperatingSystem.IsWindows()
+            ? UnixFileMode.None
+            : File.GetUnixFileMode(directory);
+        FileStream? hold = null;
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        FileDeployer deployer = new(new FakeRebootScheduler())
+        {
+            ReplaceFile = (_, _) => throw new IOException("The process cannot access the file.")
+        };
+        using ConfigSnapshotManager manager = new(
+            options,
+            new RootPolicy(options),
+            deployer,
+            _acl,
+            _store,
+            _clock);
+        _acl.OnPrivateProtection = path =>
+        {
+            if (!string.Equals(Path.GetFileName(path), "secret.txt", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (OperatingSystem.IsWindows())
+            {
+                hold ??= new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+                return;
+            }
+
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        };
+
+        try
+        {
+            ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+                "sec-acl-version",
+                paths: null,
+                expectedCurrentHashes: null,
+                force: false,
+                verify: false,
+                restorePermissions: true,
+                cancellationToken: TestContext.Current.CancellationToken));
+
+            ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+            Assert.Equal("failed", item.Status);
+            Assert.Equal(replacedSddl, _acl.ReadSddl(file));
+            Assert.DoesNotContain(initialSddl, _acl.Applied);
+        }
+        finally
+        {
+            hold?.Dispose();
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(directory, directoryMode);
+            }
+        }
+    }
+
+    [Fact]
     public async Task Restore_WithRestorePermissions_DoesNotWidenAclWhenPartialReplacePublishesSnapshot()
     {
         string file = Write("secret.txt", "original-secret"u8.ToArray());
