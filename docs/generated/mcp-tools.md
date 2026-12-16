@@ -528,7 +528,7 @@ No parameters.
 
 ## `get_job`
 
-Returns state, exit code, and output size for one job.
+Returns state, exit code, failure kind, and output size for one job.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1430,13 +1430,18 @@ Reads a page of NDJSON OutputDebugString events from a capture spool. Each line 
 
 ## `read_job_output`
 
-Reads a page of text output from a job. Pass the returned NextOffset to continue.
+Reads a page of job output. Pass the returned NextOffset to continue. stream is combined, stdout, or stderr.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `jobId` | `string` | yes |  | Job identifier. |
-| `offset` | `long` | no | `0` | Byte offset to read from. Use 0 for the beginning. |
+| `offset` | `long` | no | `0` | Byte offset to read from. Use 0 for the beginning. Ignored when fromEnd or startLine is set. |
 | `limit` | `int?` | no | `null` | Maximum bytes to return. Clamped to MaxJobReadBytes. |
+| `stream` | `string` | no | `combined` | combined, stdout, or stderr. |
+| `fromEnd` | `bool` | no | `false` | Return the last limit bytes instead of reading from offset. |
+| `startLine` | `int?` | no | `null` | 1-based line number to start from. Cannot be combined with fromEnd. |
+| `lineCount` | `int?` | no | `null` | Number of lines to return from startLine. |
+| `waitSeconds` | `int` | no | `0` | When a running read made no progress, wait this many seconds for new output. Clamped to MaxReadWait. |
 
 ## `read_json_path`
 
@@ -1638,7 +1643,7 @@ Restores a placement saved by set_window_client_rect. The window and process ide
 
 ## `run_process`
 
-Starts a process as a job. path is a file under a root with Execute access (name:relative\path or absolute), or a bare name such as cmd.exe when AllowPathLookup is enabled. .ps1 files run through pwsh.exe, else powershell.exe. context 'service' runs as the Vestigo service account; 'interactive' runs as the console user on winsta0\default unless desktopSessionId selects a managed test desktop or sessionId targets an explicit Windows session (requires Vestigo:Processes:AllowSessionTargeting). elevated: true uses the linked administrator token. The result reports the process id, Windows session, window station, desktop, and elevation actually used. stdout and stderr go to the job output. wait > 0 waits that many seconds and returns the output tail; wait 0 returns the job id immediately.
+Starts a process as a job. path is a file under a root with Execute access (name:relative\path or absolute), or a bare name such as cmd.exe when AllowPathLookup is enabled. .ps1 files run through pwsh.exe, else powershell.exe. context 'service' runs as the Vestigo service account; 'interactive' runs as the console user on winsta0\default unless desktopSessionId selects a managed test desktop or sessionId targets an explicit Windows session (requires Vestigo:Processes:AllowSessionTargeting). elevated: true uses the linked administrator token. The result reports the process id, Windows session, window station, desktop, and elevation actually used. stdout and stderr go to separate job spools. outputStream selects the tail returned when wait > 0. timeoutSeconds is an execution limit. wait > 0 waits that many seconds and returns the output tail; wait 0 returns after launch is observed, including an immediate launch failure.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1650,7 +1655,9 @@ Starts a process as a job. path is a file under a root with Execute access (name
 | `elevated` | `bool` | no | `false` | Interactive only: run with the elevated linked token. |
 | `desktopSessionId` | `string` | no | `null` | Managed desktop session id from create_desktop_session. Requires context interactive. Omit to keep winsta0\default. |
 | `sessionId` | `int?` | no | `null` | Interactive only: target an explicit WTS session id from list_logon_sessions (including active RDP or disconnected user sessions). Requires Vestigo:Processes:AllowSessionTargeting. Never reconnects, unlocks, or elevates silently. |
-| `wait` | `int` | no | `0` | Seconds to wait (0 to 300) before returning. 0 returns the job id immediately. |
+| `wait` | `int` | no | `0` | Seconds to wait (0 to 300) before returning. 0 returns after launch is observed. |
+| `timeoutSeconds` | `int?` | no | `null` | Execution limit in seconds, from 1 to 3600. The process tree is killed and the job fails with execution_timed_out. |
+| `outputStream` | `string` | no | `combined` | Stream returned when wait > 0: combined, stdout, or stderr. |
 
 ## `run_scheduled_task`
 
@@ -2083,10 +2090,15 @@ Checks the embedded Authenticode signature and, when the file has none, the Wind
 
 ## `wait_job`
 
-Waits up to the given number of seconds for a job to finish and returns its state.
+Waits up to the given number of seconds for a job to finish and returns its state. includeOutput attaches one output page.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `jobId` | `string` | yes |  | Job identifier. |
 | `timeoutSeconds` | `int` | no | `30` | Maximum seconds to wait, 0 to 300. |
+| `includeOutput` | `bool` | no | `false` | When true, attach one page of output. |
+| `stream` | `string` | no | `combined` | combined, stdout, or stderr. Used when includeOutput is true. |
+| `outputOffset` | `long` | no | `0` | Byte offset used when tail is false. |
+| `outputLimit` | `int?` | no | `null` | Maximum bytes of output to attach. Clamped to MaxJobReadBytes. |
+| `tail` | `bool` | no | `true` | When true, attach the end of the stream instead of reading from outputOffset. |
 

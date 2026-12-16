@@ -45,8 +45,12 @@ internal static class InteractiveProcessRunner
 
     public static async Task<int> RunAsync(LaunchRequest request, JobContext output, CancellationToken cancellationToken)
     {
+        // The child writes the split spools directly. Copy newly appended bytes into the combined log
+        // while it runs so stream=combined offsets stay append-only.
+        output.UseDirectSpools();
         using PreparedToken token = OpenUserToken(request.Elevated, request.TargetSessionId);
-        using SafeFileHandle spool = OpenSpool(output.OutputPath);
+        using SafeFileHandle stdoutSpool = OpenSpool(output.StdoutPath);
+        using SafeFileHandle stderrSpool = OpenSpool(output.StderrPath);
         using SafeFileHandle nul = OpenNul();
         using SafeFileHandle job = CreateKillOnCloseJob();
 
@@ -58,9 +62,9 @@ internal static class InteractiveProcessRunner
         using StartedProcess started = StartSuspended(
             token.Handle,
             request,
-            spool,
+            stderrSpool,
             request.StandardInput ?? nul,
-            request.StandardOutput ?? spool,
+            request.StandardOutput ?? stdoutSpool,
             block,
             desktop);
         bool assigned = false;
@@ -91,7 +95,6 @@ internal static class InteractiveProcessRunner
             await Task.Run(() => PInvoke.WaitForSingleObject(started.Process, PInvoke.INFINITE), CancellationToken.None).ConfigureAwait(false);
             await monitorStop.CancelAsync().ConfigureAwait(false);
             await monitor.ConfigureAwait(false);
-
             cancellationToken.ThrowIfCancellationRequested();
             return PInvoke.GetExitCodeProcess(started.Process, out uint exitCode) ? unchecked((int)exitCode) : -1;
         }
@@ -104,23 +107,44 @@ internal static class InteractiveProcessRunner
 
             // KILL_ON_JOB_CLOSE: closing the job (by disposing `job`) ends any descendants still running.
             PInvoke.TerminateJobObject(job, 1);
+            // The process tree is stopped, so the split spools will not grow.
+            // Write the truncation marker here (after exit) so an in-flight UTF-8 character is never split,
+            // and nothing is appended after the marker.
+            if (output.OutputLimitKilled)
+            {
+                output.WriteTruncationMarker();
+            }
+            else
+            {
+                output.MaterializeCombined();
+            }
         }
     }
 
     /// <summary>
-    ///     The child writes the spool file directly, bypassing <see cref="JobContext.Write" />, so poll its size and
-    ///     end the whole job tree once it passes the output limit.
+    ///     The child writes the split spools directly, bypassing <see cref="JobContext.Write" />. Copy newly appended
+    ///     stdout, then stderr, onto the combined log so its offsets stay stable, and end the job tree once the
+    ///     spool passes the output limit.
     /// </summary>
     private static async Task MonitorOutputLimitAsync(JobContext output, SafeFileHandle job, CancellationToken stop)
     {
         try
         {
             using PeriodicTimer timer = new(TimeSpan.FromMilliseconds(250));
+            long seen = output.OutputBytes;
             while (await timer.WaitForNextTickAsync(stop).ConfigureAwait(false))
             {
+                output.SyncDirectSpools();
+                long now = output.OutputBytes;
+                if (now != seen)
+                {
+                    seen = now;
+                    output.PulseOutput();
+                }
+
                 if (output.LimitExceeded)
                 {
-                    output.WriteTruncationMarker();
+                    output.MarkOutputLimitKilled();
                     PInvoke.TerminateJobObject(job, 1);
                     return;
                 }
@@ -202,7 +226,7 @@ internal static class InteractiveProcessRunner
     private static unsafe StartedProcess StartSuspended(
         SafeFileHandle token,
         LaunchRequest request,
-        SafeHandle spool,
+        SafeHandle stderr,
         SafeHandle stdin,
         SafeHandle stdout,
         char[] block,
@@ -211,12 +235,12 @@ internal static class InteractiveProcessRunner
         char[] commandLine = (CommandLineBuilder.Build(request.Executable, request.Arguments) + '\0').ToCharArray();
         HANDLE stdinHandle = (HANDLE)stdin.DangerousGetHandle();
         HANDLE stdoutHandle = (HANDLE)stdout.DangerousGetHandle();
-        HANDLE spoolHandle = (HANDLE)spool.DangerousGetHandle();
-        // CreateProcess rejects a handle list that names the same handle twice. Stdin may be NUL and stdout may be the spool.
+        HANDLE stderrHandle = (HANDLE)stderr.DangerousGetHandle();
+        // CreateProcess rejects a handle list that names the same handle twice. Stdin may be NUL and stdout may equal stderr.
         HANDLE* inherited = stackalloc HANDLE[3];
         int inheritedCount = AddInheritedHandle(inherited, 0, stdinHandle);
         inheritedCount = AddInheritedHandle(inherited, inheritedCount, stdoutHandle);
-        inheritedCount = AddInheritedHandle(inherited, inheritedCount, spoolHandle);
+        inheritedCount = AddInheritedHandle(inherited, inheritedCount, stderrHandle);
 
         // Only these handles are inherited, so concurrent launches cannot leak each other's spool files.
         nuint attributeSize = 0;
@@ -256,7 +280,7 @@ internal static class InteractiveProcessRunner
                 startup.StartupInfo.dwFlags = STARTUPINFOW_FLAGS.STARTF_USESTDHANDLES;
                 startup.StartupInfo.hStdInput = stdinHandle;
                 startup.StartupInfo.hStdOutput = stdoutHandle;
-                startup.StartupInfo.hStdError = spoolHandle;
+                startup.StartupInfo.hStdError = stderrHandle;
                 startup.lpAttributeList = list;
 
                 PROCESS_CREATION_FLAGS flags = PROCESS_CREATION_FLAGS.CREATE_UNICODE_ENVIRONMENT
