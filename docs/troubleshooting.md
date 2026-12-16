@@ -211,6 +211,22 @@ Per-source unknown/errors are not a clean bill of health. Log tails need Read
 roots covering the fixed CBS/DISM paths; missing/disabled event channels can
 return source errors. Failure evidence is bounded and does not prove causation.
 See [Windows servicing diagnostics](windows-servicing.md) for the exact limits.
+
+## Configuration snapshots
+
+The module is off until `Vestigo:Modules:ConfigSnapshots:Enabled` is true, and it requires `Files`. Expired snapshots are removed on a timer. An `IOException`, `UnauthorizedAccessException`, or other non-cancellation failure during that pass is logged as a warning and retried on the next pass. The service keeps running. Shutdown still stops the pass.
+
+- `not_found`: no snapshot with that name is stored. Create it, or check `list_config_snapshots`. A directory that is present but has no readable manifest is `invalid_manifest`.
+- `already_exists`: that name is already stored and `overwrite` was false. Delete it, or create again with `overwrite: true`.
+- `too_many_snapshots`: publishing this snapshot would exceed `ConfigSnapshots:MaxSnapshots` after expired snapshots are removed. Delete one, or wait until one expires.
+- `snapshot_too_large`: the captured bytes would exceed `ConfigSnapshots:MaxSnapshotBytes`. The new snapshot is not stored.
+- `unsupported_version`: the manifest version is not 1, the only version this build reads. The directory stays on disk, and expiry does not delete it.
+- `conflict`: a restore item was refused because a non-empty `expectedCurrentHashes` map omitted that file, or the live SHA-256 (or `absent`) differed. That file stays as it is. Earlier files in the same call may already be restored. Pass the live hash from `diff_config_snapshot`, or `force: true`.
+- `file_changed_during_capture`: the file length or last-write time changed while the bytes were copied. The snapshot is left unpublished. Retry when the file is idle.
+- `path_not_allowed`: `diff_config_snapshot` refused a stored path that is outside a root with `Read` access. Put that root back, or delete the snapshot.
+- `io_error`: the snapshot could not be stored, read, copied, or deleted. Delete and overwrite remove `.replacing-<name>-*` backups before they change the published snapshot. When a backup remains, the call returns `io_error` and leaves the published snapshot in place. Close the handle that holds the directory and retry. Recovery of an interrupted overwrite publishes the newest readable backup for that name, using manifest `CreatedUtc`.
+- `invalid_request`: `restore_config_snapshot` received an empty `paths` list. Omit `paths` to roll back every entry, or pass at least one path.
+
 ## External plugin startup failures
 
 Startup reports disabled, absent, rejected, failed and loaded plugins. Check plugin.json required fields, API 1.0 or 1.1 compatibility, protected ACLs, reparse points, package hashes, published .deps.json/private dependencies and the shared SDK version. An explicitly enabled unavailable module, module/tool name collision, missing or disabled dependency, cycle, DI error, failed activation hook or anonymous HTTP endpoint aborts startup. Plugin exception text is suppressed to protect secrets. See [plugin troubleshooting](plugins.md#authentication-and-failure-policy).

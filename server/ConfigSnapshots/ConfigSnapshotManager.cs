@@ -496,11 +496,11 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     {
         try
         {
-            await PurgeExpiredAsync(stoppingToken).ConfigureAwait(false);
+            await TryPurgeAsync(stoppingToken).ConfigureAwait(false);
             using PeriodicTimer timer = new(TimeSpan.FromMinutes(5));
             while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
             {
-                await PurgeExpiredAsync(stoppingToken).ConfigureAwait(false);
+                await TryPurgeAsync(stoppingToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -510,6 +510,22 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         catch (ObjectDisposedException)
         {
             // Host is stopping.
+        }
+    }
+
+    /// <summary>
+    /// One cleanup pass. <see cref="IOException"/>, <see cref="UnauthorizedAccessException"/>, and any other
+    /// non-cancellation failure are logged and retried on the next tick so a spool fault cannot stop the host.
+    /// </summary>
+    private async Task TryPurgeAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await PurgeExpiredAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException and not ObjectDisposedException)
+        {
+            _logger?.LogWarning(ex, "Configuration snapshot cleanup failed and will be retried");
         }
     }
 

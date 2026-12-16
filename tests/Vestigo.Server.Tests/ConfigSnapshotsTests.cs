@@ -1,7 +1,11 @@
 using System.Reflection;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+
+using Microsoft.Extensions.Logging;
 
 using ModelContextProtocol.Server;
 
@@ -688,6 +692,68 @@ public sealed class ConfigSnapshotsTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task CleanupLoop_LogsSpoolAccessFailureAndKeepsRunning()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        string blocked = Directory.CreateTempSubdirectory("vestigo-snapshot-blocked-").FullName;
+        WarningLogger logger = new();
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        ConfigSnapshotManager manager = new(
+            options,
+            new RootPolicy(options),
+            new FileDeployer(new FakeRebootScheduler()),
+            _acl,
+            blocked,
+            _clock,
+            logger);
+        DenyDirectoryListing(blocked);
+        try
+        {
+            Exception? fault = Record.Exception(() => manager.PurgeExpired());
+            if (fault is null)
+            {
+                Assert.Skip("This process cannot force a snapshot cleanup I/O fault.");
+            }
+
+            Assert.True(fault is IOException or UnauthorizedAccessException, fault.ToString());
+
+            await manager.StartAsync(cancellationToken);
+            Assert.NotNull(manager.ExecuteTask);
+            TimeSpan budget = TimeSpan.FromSeconds(5);
+            using CancellationTokenSource wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            wait.CancelAfter(budget);
+            while (!logger.Saw("cleanup failed"))
+            {
+                if (manager.ExecuteTask!.IsCompleted)
+                {
+                    break;
+                }
+
+                try
+                {
+                    await Task.Delay(25, wait.Token);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+            }
+
+            Assert.False(manager.ExecuteTask!.IsFaulted, manager.ExecuteTask.Exception?.ToString());
+            Assert.True(logger.Saw("cleanup failed"));
+
+            await manager.StopAsync(cancellationToken);
+            Assert.True(manager.ExecuteTask.IsCompletedSuccessfully);
+        }
+        finally
+        {
+            AllowDirectoryListing(blocked);
+            manager.Dispose();
+            Delete(blocked);
+        }
+    }
+
     private ConfigSnapshotManager Manager(VestigoOptions? options = null, string? store = null)
     {
         VestigoOptions resolved = options ?? Options(RootAccess.Read | RootAccess.Write);
@@ -800,6 +866,46 @@ public sealed class ConfigSnapshotsTests : IDisposable
         }
     }
 
+    private static void DenyDirectoryListing(string directory)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            DirectoryInfo info = new(directory);
+            DirectorySecurity security = info.GetAccessControl();
+            security.AddAccessRule(new FileSystemAccessRule(
+                WindowsIdentity.GetCurrent().User!,
+                FileSystemRights.ListDirectory,
+                InheritanceFlags.None,
+                PropagationFlags.None,
+                AccessControlType.Deny));
+            info.SetAccessControl(security);
+            return;
+        }
+
+        File.SetUnixFileMode(directory, UnixFileMode.None);
+    }
+
+    private static void AllowDirectoryListing(string directory)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            DirectoryInfo info = new(directory);
+            DirectorySecurity security = info.GetAccessControl();
+            security.RemoveAccessRule(new FileSystemAccessRule(
+                WindowsIdentity.GetCurrent().User!,
+                FileSystemRights.ListDirectory,
+                InheritanceFlags.None,
+                PropagationFlags.None,
+                AccessControlType.Deny));
+            info.SetAccessControl(security);
+            return;
+        }
+
+        File.SetUnixFileMode(
+            directory,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
     private static void HoldSnapshotDirectory(string directory)
     {
         if (OperatingSystem.IsWindows())
@@ -851,6 +957,40 @@ public sealed class ConfigSnapshotsTests : IDisposable
         }
         catch (IOException)
         {
+        }
+    }
+
+    private sealed class WarningLogger : ILogger<ConfigSnapshotManager>
+    {
+        private readonly Lock _gate = new();
+        private readonly List<string> _messages = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public bool Saw(string text)
+        {
+            lock (_gate)
+            {
+                return _messages.Exists(message => message.Contains(text, StringComparison.Ordinal));
+            }
+        }
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel >= LogLevel.Warning)
+            {
+                lock (_gate)
+                {
+                    _messages.Add(formatter(state, exception));
+                }
+            }
         }
     }
 
