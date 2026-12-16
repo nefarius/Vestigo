@@ -75,7 +75,7 @@ This is local administration without an API token, including when `/mcp` require
 | `Diagnostics:MaxCrashReportFileBytes` | `262144` | Maximum bytes read from one `Report.wer`. Minimum `4096`, maximum `1048576`. |
 | `Diagnostics:MaxDumpBytes` | `536870912` | Maximum dump file size. A larger file is deleted. Minimum `16777216`, maximum `4294967296`. |
 | `Diagnostics:MinDumpFreeBytes` | `1073741824` | Free bytes that must remain on the output volume after reserving `MaxDumpBytes`. Minimum `67108864`, maximum `17179869184`. |
-| `Diagnostics:MaxBundleBytes` | `67108864` | Maximum uncompressed bytes in one `collect_diagnostic_bundle` zip, including the manifest. Minimum `1048576`, maximum `1073741824`. The installer does not own this limit. |
+| `Diagnostics:MaxBundleBytes` | `67108864` | Maximum uncompressed entry bytes in one `collect_diagnostic_bundle` archive, including `manifest.json`. This is not a cap on the compressed on-disk `.zip` size. Minimum `1048576`, maximum `1073741824`. The installer does not own this limit. |
 | `Diagnostics:MinBundleFreeBytes` | `1073741824` | Free bytes that must already be available on the output volume before an evidence bundle is written. Must be zero or greater. The installer does not own this limit. |
 | `Performance:AllowKernelTrace` | `false` | Enables `capture_kernel_latency_summary`. The tool returns `kernel_trace_disabled` until this is true. The MSI exposes it as an unchecked child of Performance. |
 | `Performance:AllowRawEtlCapture` | `false` | Enables `record_wpr_trace`. The tool returns `raw_etl_disabled` until this is true. The MSI exposes it as an unchecked child of Performance. |

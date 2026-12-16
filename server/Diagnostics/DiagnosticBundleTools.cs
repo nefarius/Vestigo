@@ -17,7 +17,8 @@ public sealed class DiagnosticBundleTools(DiagnosticBundleService bundles)
         + "Uncompressed bytes, including the manifest, stop at Vestigo:Diagnostics:MaxBundleBytes. "
         + "Text is redacted by default. PNG screenshots and other binary entries are stored unchanged. "
         + "Software, Services, Processes, EventLog, and Desktop collectors are skipped when that module or gate is off. "
-        + "When the job has finished and the output root also has Read access, the result includes a one-time download ticket. "
+        + "download is returned only when the bundle finishes within wait. It is omitted when wait is 0 or the wait times out, and a later finish does not add a link to that result. "
+        + "When the output root also has Read access, that download URL is included. When no API tokens are configured, the URL has no ticket query parameter. "
         + "wait is seconds from 0 to 300.")]
     public Task<OperationResult<CollectDiagnosticBundleResult>> CollectDiagnosticBundle(
         [Description("New or replaced .zip path in a root with Write access.")] string outputPath,

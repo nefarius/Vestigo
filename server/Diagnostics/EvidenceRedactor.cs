@@ -32,7 +32,7 @@ public static class EvidenceRedactor
         $@"(?i)(?<prefix>\b(?:X-API-Key|Api-Key|ApiKey)[ \t]{{0,16}}[:=][ \t]{{0,16}})(?<secret>""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|\S+)");
 
     private static readonly Regex JsonSecret = Compile(
-        $@"(?i)(?<prefix>""(?:{KeyName})""[ \t]{{0,16}}:[ \t]{{0,16}})(?<secret>""(?:[^""\\]|\\.)*""|[^,\r\n}}]+)");
+        $@"(?i)(?<prefix>""(?:{KeyName})""\s*:\s*)(?<secret>""(?:[^""\\]|\\.)*""|[^,\r\n}}]+)");
 
     private static readonly Regex ConnectionSecret = Compile(
         $@"(?i)(?<prefix>\b(?:Password|Pwd)[ \t]{{0,16}}=[ \t]{{0,16}})(?<secret>""[^""]*""|'[^']*'|[^;\r\n""']+)");
@@ -41,32 +41,7 @@ public static class EvidenceRedactor
         $@"(?im)(?<prefix>^[ \t]{{0,32}}(?:export[ \t]+){{0,1}}[""']?(?:{KeyName})[""']?[ \t]{{0,16}}[=:][ \t]{{0,16}})(?<secret>""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|\S+)");
 
     /// <summary>True for a PNG signature or a buffer that contains a NUL in the first 8 KiB.</summary>
-    public static bool IsBinary(ReadOnlySpan<byte> data)
-    {
-        if (data.Length >= 8
-            && data[0] == 0x89
-            && data[1] == (byte)'P'
-            && data[2] == (byte)'N'
-            && data[3] == (byte)'G'
-            && data[4] == 0x0D
-            && data[5] == 0x0A
-            && data[6] == 0x1A
-            && data[7] == 0x0A)
-        {
-            return true;
-        }
-
-        int scanned = Math.Min(data.Length, 8192);
-        for (int index = 0; index < scanned; index++)
-        {
-            if (data[index] == 0)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    public static bool IsBinary(ReadOnlySpan<byte> data) => HasPngSignature(data) || ContainsNul(data);
 
     /// <summary>Redacts <paramref name="text"/>. Custom <paramref name="patterns"/> are case-sensitive literals.</summary>
     public static EvidenceRedaction Redact(string? text, IReadOnlyList<string>? patterns = null)
@@ -88,8 +63,9 @@ public static class EvidenceRedactor
     }
 
     /// <summary>
-    ///     Redacts UTF-8 text. Binary buffers are returned as the same array with a zero count.
-    ///     False when a match timeout fires; the caller must not archive the original bytes.
+    ///     Redacts text. PNG bytes and other NUL-marked binaries are returned unchanged.
+    ///     A UTF-8, UTF-16, or UTF-32 byte order mark is decoded and written back in that encoding
+    ///     before the NUL heuristic runs. False when a match timeout fires; the caller must not archive the original bytes.
     /// </summary>
     public static bool TryRedactContent(
         byte[] data,
@@ -100,23 +76,22 @@ public static class EvidenceRedactor
     {
         stored = data;
         count = 0;
-        if (!redact || IsBinary(data))
+        if (!redact || HasPngSignature(data))
         {
             return true;
         }
 
-        try
+        if (TryDecodeMarkedText(data, out string marked, out Encoding encoding))
         {
-            EvidenceRedaction redaction = Redact(Encoding.UTF8.GetString(data), patterns);
-            stored = Encoding.UTF8.GetBytes(redaction.RedactedText);
-            count = redaction.RedactionCount;
+            return FinishRedaction(marked, patterns, encoding, emitPreamble: true, out stored, out count);
+        }
+
+        if (ContainsNul(data))
+        {
             return true;
         }
-        catch (RegexMatchTimeoutException)
-        {
-            stored = [];
-            return false;
-        }
+
+        return FinishRedaction(Encoding.UTF8.GetString(data), patterns, Encoding.UTF8, emitPreamble: false, out stored, out count);
     }
 
     private static Regex Compile(string pattern) =>
@@ -140,6 +115,11 @@ public static class EvidenceRedactor
         return replaced;
     }
 
+    /// <summary>
+    ///     Replaces every caller literal in one left-to-right scan of <paramref name="text"/>.
+    ///     Each input character is consumed at most once. At a given offset the longest literal wins.
+    ///     Text inserted for a match, including <see cref="Marker"/>, is never searched.
+    /// </summary>
     private static string ReplaceLiterals(string text, IReadOnlyList<string>? patterns, ref int count)
     {
         if (patterns is null || patterns.Count == 0 || text.Length == 0)
@@ -148,7 +128,7 @@ public static class EvidenceRedactor
         }
 
         int limit = Math.Min(patterns.Count, MaxPatterns);
-        string current = text;
+        List<string> literals = new(limit);
         for (int index = 0; index < limit; index++)
         {
             string pattern = patterns[index];
@@ -157,32 +137,180 @@ public static class EvidenceRedactor
                 continue;
             }
 
-            int start = 0;
-            StringBuilder? builder = null;
-            while (start <= current.Length - pattern.Length)
+            bool duplicate = false;
+            for (int seen = 0; seen < literals.Count; seen++)
             {
-                int found = current.IndexOf(pattern, start, StringComparison.Ordinal);
-                if (found < 0)
+                if (string.Equals(literals[seen], pattern, StringComparison.Ordinal))
                 {
+                    duplicate = true;
                     break;
                 }
-
-                builder ??= new StringBuilder(current.Length);
-                builder.Append(current, start, found - start);
-                builder.Append(Marker);
-                count++;
-                start = found + pattern.Length;
             }
 
-            if (builder is not null)
+            if (!duplicate)
             {
-                builder.Append(current, start, current.Length - start);
-                current = builder.ToString();
+                literals.Add(pattern);
             }
         }
 
-        return current;
+        if (literals.Count == 0)
+        {
+            return text;
+        }
+
+        literals.Sort(static (left, right) =>
+        {
+            int byLength = right.Length.CompareTo(left.Length);
+            return byLength != 0 ? byLength : string.CompareOrdinal(left, right);
+        });
+
+        StringBuilder? builder = null;
+        int cursor = 0;
+        for (int index = 0; index < text.Length;)
+        {
+            int matched = 0;
+            for (int patternIndex = 0; patternIndex < literals.Count; patternIndex++)
+            {
+                string pattern = literals[patternIndex];
+                if (index <= text.Length - pattern.Length
+                    && text.AsSpan(index, pattern.Length).SequenceEqual(pattern))
+                {
+                    matched = pattern.Length;
+                    break;
+                }
+            }
+
+            if (matched == 0)
+            {
+                index++;
+                continue;
+            }
+
+            builder ??= new StringBuilder(text.Length);
+            builder.Append(text, cursor, index - cursor);
+            builder.Append(Marker);
+            count++;
+            index += matched;
+            cursor = index;
+        }
+
+        if (builder is null)
+        {
+            return text;
+        }
+
+        builder.Append(text, cursor, text.Length - cursor);
+        return builder.ToString();
     }
+
+    private static bool FinishRedaction(
+        string text,
+        IReadOnlyList<string>? patterns,
+        Encoding encoding,
+        bool emitPreamble,
+        out byte[] stored,
+        out int count)
+    {
+        try
+        {
+            EvidenceRedaction redaction = Redact(text, patterns);
+            byte[] body = encoding.GetBytes(redaction.RedactedText);
+            if (!emitPreamble)
+            {
+                stored = body;
+            }
+            else
+            {
+                byte[] preamble = encoding.GetPreamble();
+                stored = new byte[preamble.Length + body.Length];
+                preamble.CopyTo(stored, 0);
+                body.CopyTo(stored, preamble.Length);
+            }
+
+            count = redaction.RedactionCount;
+            return true;
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            stored = [];
+            count = 0;
+            return false;
+        }
+    }
+
+    private static bool HasPngSignature(ReadOnlySpan<byte> data) =>
+        data.Length >= 8
+        && data[0] == 0x89
+        && data[1] == (byte)'P'
+        && data[2] == (byte)'N'
+        && data[3] == (byte)'G'
+        && data[4] == 0x0D
+        && data[5] == 0x0A
+        && data[6] == 0x1A
+        && data[7] == 0x0A;
+
+    private static bool ContainsNul(ReadOnlySpan<byte> data)
+    {
+        int scanned = Math.Min(data.Length, 8192);
+        for (int index = 0; index < scanned; index++)
+        {
+            if (data[index] == 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Decodes a BOM-marked UTF-8, UTF-16, or UTF-32 buffer. The preamble is not part of <paramref name="text"/>.</summary>
+    private static bool TryDecodeMarkedText(ReadOnlySpan<byte> data, out string text, out Encoding encoding)
+    {
+        text = string.Empty;
+        encoding = Encoding.UTF8;
+        int preambleLength;
+        if (StartsWith(data, 0x00, 0x00, 0xFE, 0xFF))
+        {
+            encoding = new UTF32Encoding(bigEndian: true, byteOrderMark: true);
+            preambleLength = 4;
+        }
+        else if (StartsWith(data, 0xFF, 0xFE, 0x00, 0x00))
+        {
+            encoding = new UTF32Encoding(bigEndian: false, byteOrderMark: true);
+            preambleLength = 4;
+        }
+        else if (StartsWith(data, 0xEF, 0xBB, 0xBF))
+        {
+            encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true);
+            preambleLength = 3;
+        }
+        else if (StartsWith(data, 0xFE, 0xFF))
+        {
+            encoding = new UnicodeEncoding(bigEndian: true, byteOrderMark: true);
+            preambleLength = 2;
+        }
+        else if (StartsWith(data, 0xFF, 0xFE))
+        {
+            encoding = new UnicodeEncoding(bigEndian: false, byteOrderMark: true);
+            preambleLength = 2;
+        }
+        else
+        {
+            return false;
+        }
+
+        text = encoding.GetString(data[preambleLength..]);
+        return true;
+    }
+
+    private static bool StartsWith(ReadOnlySpan<byte> data, byte first, byte second) =>
+        data.Length >= 2 && data[0] == first && data[1] == second;
+
+    private static bool StartsWith(ReadOnlySpan<byte> data, byte first, byte second, byte third) =>
+        data.Length >= 3 && data[0] == first && data[1] == second && data[2] == third;
+
+    private static bool StartsWith(ReadOnlySpan<byte> data, byte first, byte second, byte third, byte fourth) =>
+        data.Length >= 4 && data[0] == first && data[1] == second && data[2] == third && data[3] == fourth;
 
     private static bool IsAlreadyRedacted(string secret)
     {

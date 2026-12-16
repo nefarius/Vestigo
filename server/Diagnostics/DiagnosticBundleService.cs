@@ -175,6 +175,11 @@ public sealed class DiagnosticBundleService
         try
         {
             waited = await _jobs.WaitAsync(started.Value!.Id, TimeSpan.FromSeconds(wait), cancellationToken).ConfigureAwait(false);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                _jobs.Cancel(started.Value!.Id);
+                throw new OperationCanceledException(cancellationToken);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -196,7 +201,14 @@ public sealed class DiagnosticBundleService
         FileLink? download = null;
         if (Guard(request.OutputPath, RootAccess.Read).Success)
         {
-            download = _links?.TryCreateDownload(full);
+            try
+            {
+                download = _links?.TryCreateDownload(full);
+            }
+            catch (InvalidOperationException)
+            {
+                download = null;
+            }
         }
 
         return OperationResult<CollectDiagnosticBundleResult>.Ok(new CollectDiagnosticBundleResult(
@@ -275,10 +287,10 @@ public sealed class DiagnosticBundleService
 
                 if (request.JobIds is { Count: > 0 })
                 {
-                    foreach (string id in request.JobIds)
+                    for (int index = 0; index < request.JobIds.Count; index++)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        CollectJob(archive, items, ref used, contentLimit, id, redact, patterns, hashes);
+                        CollectJob(archive, items, ref used, contentLimit, index, request.JobIds[index], redact, patterns, hashes);
                     }
                 }
 
@@ -293,10 +305,10 @@ public sealed class DiagnosticBundleService
 
                 if (request.EventLogs is { Count: > 0 })
                 {
-                    foreach (DiagnosticEventLogSpec spec in request.EventLogs)
+                    for (int index = 0; index < request.EventLogs.Count; index++)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        CollectEvent(archive, items, ref used, contentLimit, spec, redact, patterns, hashes, cancellationToken);
+                        CollectEvent(archive, items, ref used, contentLimit, index, request.EventLogs[index], redact, patterns, hashes, cancellationToken);
                     }
                 }
 
@@ -332,10 +344,12 @@ public sealed class DiagnosticBundleService
 
             cancellationToken.ThrowIfCancellationRequested();
             string hash = HashFile(temporary);
+            long bundleBytes = new FileInfo(temporary).Length;
+            cancellationToken.ThrowIfCancellationRequested();
             Publish(temporary, destination, request.Overwrite);
             published = true;
             outcome.Published = true;
-            outcome.Bytes = new FileInfo(destination).Length;
+            outcome.Bytes = bundleBytes;
             outcome.Sha256 = hash;
             output.WriteLine("bytes " + outcome.Bytes);
             output.WriteLine("sha256 " + hash);
@@ -513,13 +527,15 @@ public sealed class DiagnosticBundleService
         List<DiagnosticBundleItem> items,
         ref long used,
         long contentLimit,
+        int index,
         string id,
         bool redact,
         IReadOnlyList<string>? patterns,
         bool hashes)
     {
         string safe = SafeToken(id);
-        string infoPath = "jobs/" + safe + "/info.json";
+        string prefix = "jobs/" + index.ToString("D2", System.Globalization.CultureInfo.InvariantCulture) + "-" + safe;
+        string infoPath = prefix + "/info.json";
         OperationResult<JobInfo> info = _jobs.Get(id);
         if (!info.Success)
         {
@@ -528,32 +544,79 @@ public sealed class DiagnosticBundleService
         }
 
         StoreText(archive, items, ref used, contentLimit, infoPath, "job", Json(info.Value), redact, patterns, hashes, truncate: false, priorReason: null);
-        string outputPath = "jobs/" + safe + "/output.txt";
-        long offset = 0;
+        string outputPath = prefix + "/output.txt";
+        long readBytes = 0;
+        bool hasMore = false;
+        bool pageTruncated = false;
+        bool reachedCap = false;
         StringBuilder text = new();
-        while (text.Length < DiagnosticBundleLimits.MaxJobOutputBytes)
+        while (readBytes < DiagnosticBundleLimits.MaxJobOutputBytes)
         {
-            int take = (int)Math.Min(16 * 1024, DiagnosticBundleLimits.MaxJobOutputBytes - text.Length);
-            OperationResult<JobOutputPage> page = _jobs.ReadOutput(id, offset, take);
+            int room = (int)(DiagnosticBundleLimits.MaxJobOutputBytes - readBytes);
+            int take = Math.Min(16 * 1024, Math.Max(room, 4));
+            OperationResult<JobOutputPage> page;
+            try
+            {
+                page = _jobs.ReadOutput(id, readBytes, take);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                items.Add(Item(outputPath, "job", "failed", 0, null, 0, "job_output_expired"));
+                return;
+            }
+
             if (!page.Success || page.Value is null || page.Value.Text.Length == 0)
             {
                 break;
             }
 
-            text.Append(page.Value.Text);
-            if (page.Value.NextOffset <= offset)
+            JobOutputPage output = page.Value;
+            int returnedBytes = Encoding.UTF8.GetByteCount(output.Text);
+            string chunk = output.Text;
+            bool trimmed = false;
+            if (returnedBytes > room)
+            {
+                chunk = TakeUtf8Prefix(output.Text, room);
+                trimmed = true;
+            }
+
+            if (chunk.Length == 0)
+            {
+                hasMore = true;
+                pageTruncated = true;
+                reachedCap = true;
+                break;
+            }
+
+            text.Append(chunk);
+            if (trimmed)
+            {
+                hasMore = true;
+                pageTruncated = true;
+                reachedCap = true;
+                break;
+            }
+
+            if (output.NextOffset <= readBytes)
             {
                 break;
             }
 
-            offset = page.Value.NextOffset;
-            if (page.Value.Completed)
+            readBytes = output.NextOffset;
+            if (readBytes >= DiagnosticBundleLimits.MaxJobOutputBytes)
+            {
+                hasMore = !output.Completed;
+                reachedCap = !output.Completed;
+                break;
+            }
+
+            if (output.Completed)
             {
                 break;
             }
         }
 
-        bool truncated = offset < info.Value!.OutputBytes || text.Length >= DiagnosticBundleLimits.MaxJobOutputBytes && offset < info.Value.OutputBytes;
+        bool truncated = hasMore || pageTruncated || reachedCap;
         StoreText(archive, items, ref used, contentLimit, outputPath, "job", Encoding.UTF8.GetBytes(text.ToString()), redact, patterns, hashes, truncate: true, priorReason: truncated ? "max_job_output" : null);
     }
 
@@ -631,13 +694,18 @@ public sealed class DiagnosticBundleService
         List<DiagnosticBundleItem> items,
         ref long used,
         long contentLimit,
+        int index,
         DiagnosticEventLogSpec spec,
         bool redact,
         IReadOnlyList<string>? patterns,
         bool hashes,
         CancellationToken cancellationToken)
     {
-        string archivePath = "events/" + SafeToken(spec.Channel) + ".json";
+        string archivePath = "events/"
+            + index.ToString("D2", System.Globalization.CultureInfo.InvariantCulture)
+            + "-"
+            + SafeToken(spec.Channel)
+            + ".json";
         if (!ModuleEnabled("EventLog"))
         {
             items.Add(Item(archivePath, "event", "skipped", 0, null, 0, "module_disabled"));
@@ -648,6 +716,22 @@ public sealed class DiagnosticBundleService
         {
             items.Add(Item(archivePath, "event", "failed", 0, null, 0, "invalid_channel"));
             return;
+        }
+
+        if (spec.Channel.EndsWith(".evtx", StringComparison.OrdinalIgnoreCase))
+        {
+            PathCheck located = _roots.ResolveExisting(spec.Channel, RootAccess.Read);
+            if (!located.Success)
+            {
+                items.Add(Item(archivePath, "event", "failed", 0, null, 0, located.ErrorCode ?? "invalid_path"));
+                return;
+            }
+
+            if (IsProtected(located.FullPath!))
+            {
+                items.Add(Item(archivePath, "event", "failed", 0, null, 0, "access_denied"));
+                return;
+            }
         }
 
         if (_events is null)
@@ -663,7 +747,17 @@ public sealed class DiagnosticBundleService
             return;
         }
 
-        StoreText(archive, items, ref used, contentLimit, archivePath, "event", Json(queried.Value), redact, patterns, hashes, truncate: false, priorReason: null);
+        string? limitReason = null;
+        if (queried.Value!.Truncated || queried.Value.ScanLimitReached)
+        {
+            limitReason = queried.Value.Truncated && queried.Value.ScanLimitReached
+                ? "result_limit_and_scan_limit"
+                : queried.Value.Truncated
+                    ? "result_limit"
+                    : "scan_limit_reached";
+        }
+
+        StoreText(archive, items, ref used, contentLimit, archivePath, "event", Json(queried.Value), redact, patterns, hashes, truncate: false, priorReason: limitReason);
     }
 
     private async Task CollectScreenshotAsync(
@@ -909,9 +1003,19 @@ public sealed class DiagnosticBundleService
             return "files accepts at most 50 paths.";
         }
 
+        if (request.Files is not null && request.Files.Any(path => string.IsNullOrWhiteSpace(path)))
+        {
+            return "files entries must be paths.";
+        }
+
         if (request.EventLogs is { Count: > DiagnosticBundleLimits.MaxEventLogs })
         {
             return "eventLogs accepts at most 10 channels.";
+        }
+
+        if (request.EventLogs is not null && request.EventLogs.Any(spec => spec is null || string.IsNullOrWhiteSpace(spec.Channel)))
+        {
+            return "eventLogs entries must include a channel.";
         }
 
         if (request.RedactPatterns is { Count: > DiagnosticBundleLimits.MaxRedactPatterns })
@@ -919,7 +1023,12 @@ public sealed class DiagnosticBundleService
             return "redactPatterns accepts at most 32 literals.";
         }
 
-        if (request.RedactPatterns is not null && request.RedactPatterns.Any(pattern => pattern is { Length: > DiagnosticBundleLimits.MaxRedactPatternLength }))
+        if (request.RedactPatterns is not null && request.RedactPatterns.Any(pattern => string.IsNullOrWhiteSpace(pattern)))
+        {
+            return "redactPatterns entries must be literals.";
+        }
+
+        if (request.RedactPatterns is not null && request.RedactPatterns.Any(pattern => pattern.Length > DiagnosticBundleLimits.MaxRedactPatternLength))
         {
             return "Each redactPatterns literal must be at most 256 characters.";
         }
@@ -1005,6 +1114,41 @@ public sealed class DiagnosticBundleService
         }
 
         return end <= 0 ? [] : bytes[..end];
+    }
+
+    private static string TakeUtf8Prefix(string text, int maxBytes)
+    {
+        if (maxBytes <= 0 || text.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        int bytes = 0;
+        int chars = 0;
+        while (chars < text.Length)
+        {
+            int width = text[chars] <= 0x7F
+                ? 1
+                : char.IsHighSurrogate(text[chars])
+                    ? 4
+                    : text[chars] <= 0x7FF
+                        ? 2
+                        : 3;
+            if (width == 4 && chars + 1 >= text.Length)
+            {
+                break;
+            }
+
+            if (bytes + width > maxBytes)
+            {
+                break;
+            }
+
+            bytes += width;
+            chars += width == 4 ? 2 : 1;
+        }
+
+        return text[..chars];
     }
 
     private static string FileLeaf(string requested)
