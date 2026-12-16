@@ -2235,6 +2235,35 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Assert.False(new FileInfo(file).GetAccessControl().AreAccessRulesProtected);
     }
 
+    [Fact]
+    public void WindowsAclStore_BaselineIsTheDescriptorSuppliedToTheWrite()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Windows ACLs only.");
+        }
+
+        string file = Write("acl-baseline.txt", "data"u8.ToArray());
+        WindowsFileAclStore store = new()
+        {
+            AfterPrivateDaclWrite = _ =>
+            {
+                FileSecurity widened = new();
+                widened.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+                widened.AddAccessRule(new FileSystemAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                    FileSystemRights.FullControl,
+                    AccessControlType.Allow));
+                new FileInfo(file).SetAccessControl(widened);
+            }
+        };
+        Assert.True(FileInstanceIdentity.TryRead(file, out FileInstanceIdentity id));
+        Assert.True(store.TryApplyPrivateProtectionToInstance(file, id, out string? applied));
+        Assert.False(string.IsNullOrWhiteSpace(applied));
+        string live = new FileInfo(file).GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+        Assert.False(store.SameDiscretionaryAcl(applied, live));
+    }
+
     private ConfigSnapshotManager Manager(VestigoOptions? options = null, string? store = null)
     {
         VestigoOptions resolved = options ?? Options(RootAccess.Read | RootAccess.Write);

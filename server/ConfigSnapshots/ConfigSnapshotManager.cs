@@ -2531,8 +2531,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     private bool TemporaryRestrictionStillCurrent(string path, string? preparedSddl) =>
         string.IsNullOrWhiteSpace(preparedSddl) || SddlEqual(preparedSddl, _acl.ReadSddl(path));
 
-    private static bool SddlEqual(string? left, string? right) =>
-        string.Equals(left?.Trim(), right?.Trim(), StringComparison.OrdinalIgnoreCase);
+    private bool SddlEqual(string? left, string? right) => _acl.SameDiscretionaryAcl(left, right);
 
     private static bool TryApplyAttributes(string path, string? stored)
     {

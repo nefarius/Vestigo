@@ -82,8 +82,8 @@ public interface IFileAclStore
     }
 
     /// <summary>
-    ///     Applies the private ACL and reports the descriptor that write applied.
-    ///     A later check compares the live ACL with <paramref name="appliedSddl" />. A separate path read is not the baseline.
+    ///     Applies the private ACL and reports the descriptor supplied to that write.
+    ///     A later check compares the live ACL with <paramref name="appliedSddl" />. A read after the write is not the baseline.
     /// </summary>
     bool TryApplyPrivateProtectionToInstance(string fullPath, FileInstanceIdentity expected, out string? appliedSddl)
     {
@@ -96,6 +96,12 @@ public interface IFileAclStore
         appliedSddl = ReadSddl(fullPath);
         return true;
     }
+
+    /// <summary>
+    ///     Compares discretionary ACLs as text. Windows canonicalizes the two forms.
+    /// </summary>
+    bool SameDiscretionaryAcl(string? left, string? right) =>
+        string.Equals(left?.Trim(), right?.Trim(), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     ///     Writes <paramref name="sddl" /> only when <paramref name="fullPath" /> is still <paramref name="expected" />.
@@ -268,7 +274,7 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
             return true;
         }
 
-        return TryApplyPrivateProtectionToInstanceWindows(fullPath, expected, out _);
+        return TryApplyPrivateProtectionToInstanceWindows(fullPath, expected, afterWrite: null, out _);
     }
 
     public bool TryApplyPrivateProtectionToInstance(string fullPath, FileInstanceIdentity expected, out string? appliedSddl)
@@ -279,8 +285,38 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
             return true;
         }
 
-        return TryApplyPrivateProtectionToInstanceWindows(fullPath, expected, out appliedSddl);
+        return TryApplyPrivateProtectionToInstanceWindows(fullPath, expected, AfterPrivateDaclWrite, out appliedSddl);
     }
+
+    /// <summary>
+    ///     Compares discretionary ACLs. Windows parses both forms so equivalent descriptors match
+    ///     even when their SDDL text differs.
+    /// </summary>
+    public bool SameDiscretionaryAcl(string? left, string? right)
+    {
+        if (string.Equals(left?.Trim(), right?.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!OperatingSystem.IsWindows()
+            || string.IsNullOrWhiteSpace(left)
+            || string.IsNullOrWhiteSpace(right))
+        {
+            return false;
+        }
+
+        string? canonicalLeft = CanonicalDaclSddl(left);
+        string? canonicalRight = CanonicalDaclSddl(right);
+        return canonicalLeft is not null
+            && canonicalRight is not null
+            && string.Equals(canonicalLeft, canonicalRight, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    ///     Test hook that runs after the private DACL is written and before the written descriptor is returned.
+    /// </summary>
+    internal Action<SafeFileHandle>? AfterPrivateDaclWrite { get; set; }
 
     public bool TryApplySddlToInstance(string fullPath, string sddl, FileInstanceIdentity expected, out string? error)
     {
@@ -426,6 +462,7 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
     private static bool TryApplyPrivateProtectionToInstanceWindows(
         string fullPath,
         FileInstanceIdentity expected,
+        Action<SafeFileHandle>? afterWrite,
         out string? appliedSddl)
     {
         appliedSddl = null;
@@ -439,14 +476,42 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
             return false;
         }
 
-        if (!TryWriteDacl(handle, BuildPrivateFileSecurity()))
+        FileSecurity security = BuildPrivateFileSecurity();
+        string? written;
+        try
+        {
+            written = security.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+        }
+        catch (Exception ex) when (IsAclFailure(ex))
         {
             return false;
         }
 
-        // Read the descriptor from the handle that wrote it. A later path read is not the baseline.
-        appliedSddl = ReadSddl(handle);
+        if (string.IsNullOrWhiteSpace(written) || !TryWriteDacl(handle, security))
+        {
+            return false;
+        }
+
+        // The baseline is the descriptor supplied to the write. A change made after this
+        // point, including one that lands before a later read, is not the baseline.
+        afterWrite?.Invoke(handle);
+        appliedSddl = written;
         return true;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static string? CanonicalDaclSddl(string sddl)
+    {
+        try
+        {
+            FileSecurity security = new();
+            security.SetSecurityDescriptorSddlForm(sddl, AccessControlSections.Access);
+            return security.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+        }
+        catch (Exception ex) when (IsAclFailure(ex))
+        {
+            return null;
+        }
     }
 
     [SupportedOSPlatform("windows6.0.6000")]
