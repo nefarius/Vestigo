@@ -580,9 +580,20 @@ public sealed class JobManager : BackgroundService
             return OperationResult<JobInfo>.Fail("job_not_found", $"Job '{id}' does not exist.");
         }
 
-        if (entry.Task is { } task)
+        if (!entry.Completion.Task.IsCompleted)
         {
-            await Task.WhenAny(task, Task.Delay(timeout, cancellationToken)).ConfigureAwait(false);
+            // Completion is signaled from RunAsync's finally, so a wait that observes the entry
+            // before Task is assigned still blocks until the job finishes.
+            using CancellationTokenSource delay = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            Task pause = Task.Delay(timeout, delay.Token);
+            try
+            {
+                await Task.WhenAny(entry.Completion.Task, pause).ConfigureAwait(false);
+            }
+            finally
+            {
+                delay.Cancel();
+            }
         }
 
         return OperationResult<JobInfo>.Ok(entry.Snapshot());
@@ -1194,6 +1205,7 @@ public sealed class JobManager : BackgroundService
             }
 
             entry.Context.PulseOutput();
+            entry.Completion.TrySetResult();
         }
     }
 
@@ -1249,6 +1261,9 @@ public sealed class JobManager : BackgroundService
         public DateTimeOffset StartedAt { get; } = DateTimeOffset.UtcNow;
 
         public Task? Task { get; set; }
+
+        /// <summary>Completes when the job finishes, including cancellation and failure.</summary>
+        public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public JobState State => (JobState)Volatile.Read(ref _state);
 

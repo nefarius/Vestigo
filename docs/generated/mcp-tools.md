@@ -2144,7 +2144,7 @@ Waits until a condition stays true, or until the timeout elapses. kind is proces
 | `pid` | `int?` | no | `null` | Process id. For process_exited, a later start time means the original process exited. |
 | `processName` | `string` | no | `null` | Process name, with or without .exe. Case-insensitive. |
 | `sessionId` | `int?` | no | `null` | Windows session id. For windows, this filters the enumerated session and does not retarget the helper. |
-| `expectedStartTimeUtc` | `DateTimeOffset?` | no | `null` | Process start time. For process_exited, a different start time on this pid means the original process exited. |
+| `expectedStartTimeUtc` | `DateTimeOffset?` | no | `null` | Process start time. For process_exited this requires pid. A different start time on that pid means the original process exited. An unreadable start time does not. |
 | `serviceName` | `string` | no | `null` | Windows service name. |
 | `expectedState` | `string` | no | `null` | stopped, start_pending, stop_pending, running, continue_pending, pause_pending, or paused. |
 | `path` | `string` | no | `null` | root:relative\path or an absolute path inside a root with Read access. |

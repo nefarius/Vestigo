@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -9,6 +10,7 @@ using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Server;
 
 using Vestigo.Configuration;
+using Vestigo.Desktop;
 using Vestigo.Jobs;
 using Vestigo.Modules;
 using Vestigo.Security;
@@ -149,7 +151,7 @@ public sealed class WaitConditionTests : IDisposable
         Assert.False(result.Value!.Satisfied);
         Assert.True(result.Value.TimedOut);
         Assert.Equal(1000, result.Value.ElapsedMs);
-        Assert.Equal(11, result.Value.ChecksPerformed);
+        Assert.Equal(10, result.Value.ChecksPerformed);
         Assert.Equal(0, result.Value.StableForMs);
         Assert.NotNull(result.Value.Diagnostics);
         Assert.Contains("path_exists", result.Value.Diagnostics, StringComparison.Ordinal);
@@ -918,6 +920,386 @@ public sealed class WaitConditionTests : IDisposable
         Assert.DoesNotContain("Processes", ModuleRegistry.ResolveEnabled(Options()), StringComparer.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task SlowWindowProbe_IsBoundedByTimeoutAndReportsTimedOut()
+    {
+        BlockingWindows windows = new();
+        WaitConditionService service = Create(windows: windows, time: TimeProvider.System, realDelay: true);
+        Stopwatch watch = Stopwatch.StartNew();
+        Task<OperationResult<WaitConditionResult>> waiting = service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "window_present",
+            ProcessName = "notepad",
+            TimeoutSeconds = 1,
+            PollIntervalMs = 500
+        }, Cancel);
+
+        Task finished = await Task.WhenAny(waiting, Task.Delay(TimeSpan.FromSeconds(5), Cancel));
+        Assert.Same(waiting, finished);
+        OperationResult<WaitConditionResult> result = await waiting;
+        watch.Stop();
+
+        Assert.True(result.Success, result.Error);
+        Assert.False(result.Value!.Satisfied);
+        Assert.True(result.Value.TimedOut);
+        Assert.InRange(watch.Elapsed, TimeSpan.FromMilliseconds(500), TimeSpan.FromSeconds(5));
+        Assert.True(windows.ObservedCancellation);
+        Assert.InRange(windows.SeenTimeout, TimeSpan.FromMilliseconds(1), TimeSpan.FromSeconds(1));
+    }
+
+    [Fact]
+    public async Task DeadlineMatch_IsKeptWhenTheProbeSucceedsAsTheTimerFires()
+    {
+        MatchingWindows windows = new();
+        WaitConditionService service = Create(windows: windows, time: new ImmediateDeadlineTime());
+
+        OperationResult<WaitConditionResult> result = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "window_present",
+            ProcessName = "notepad",
+            TimeoutSeconds = 1,
+            PollIntervalMs = 500
+        }, Cancel);
+
+        Assert.True(result.Success, result.Error);
+        Assert.True(result.Value!.Satisfied);
+        Assert.False(result.Value.TimedOut);
+        Assert.Equal(42, Assert.IsType<WindowWaitObservation>(result.Value.Observed).Pid);
+    }
+
+    [Fact]
+    public async Task SlowProbe_CallerCancellationIsNotATimeout()
+    {
+        BlockingWindows windows = new();
+        using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(Cancel);
+        WaitConditionService service = Create(windows: windows, time: TimeProvider.System, realDelay: true);
+        cts.CancelAfter(TimeSpan.FromMilliseconds(200));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "window_present",
+            ProcessName = "notepad",
+            TimeoutSeconds = 30,
+            PollIntervalMs = 500
+        }, cts.Token));
+        Assert.True(windows.ObservedCancellation);
+    }
+
+    [Fact]
+    public async Task JobTerminal_WaitsWhenTheJobTaskIsNotVisibleYet()
+    {
+        TaskCompletionSource<bool> release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        JobManager jobs = CreateJobs();
+        WaitConditionService service = Create(jobs: jobs, time: TimeProvider.System, realDelay: true);
+        OperationResult<JobInfo> running = jobs.Start("test", "block", async (_, token) =>
+        {
+            await release.Task.WaitAsync(token);
+            return 0;
+        });
+        Assert.True(running.Success, running.Error);
+        HideJobTask(jobs, running.Value!.Id);
+
+        Task<OperationResult<WaitConditionResult>> waiting = service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "job_terminal",
+            JobId = running.Value.Id,
+            TimeoutSeconds = 5
+        }, Cancel);
+        try
+        {
+            Task completed = await Task.WhenAny(waiting, Task.Delay(TimeSpan.FromMilliseconds(200), Cancel));
+            Assert.NotSame(waiting, completed);
+            release.TrySetResult(true);
+            OperationResult<WaitConditionResult> result = await waiting.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            Assert.True(result.Success, result.Error);
+            Assert.True(result.Value!.Satisfied);
+            Assert.False(result.Value.TimedOut);
+            Assert.Equal("succeeded", Assert.IsType<JobWaitObservation>(result.Value.Observed).StateName);
+        }
+        finally
+        {
+            release.TrySetResult(true);
+            jobs.Cancel(running.Value.Id);
+            await jobs.WaitAsync(running.Value.Id, TimeSpan.FromSeconds(5), CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task PathPoll_ReChecksReadRootAfterSymlinkEscape()
+    {
+        const string secret = "SUPER_SECRET_PAYLOAD";
+        string outside = Path.Combine(_outside, "secret.txt");
+        File.WriteAllText(outside, secret);
+        string link = Work("link.txt");
+        int step = 0;
+        WaitConditionService service = Create(delay: (span, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            _clock.Advance(span);
+            step++;
+            if (step == 1)
+            {
+                if (File.Exists(link))
+                {
+                    File.Delete(link);
+                }
+
+                File.CreateSymbolicLink(link, outside);
+            }
+
+            return Task.CompletedTask;
+        });
+
+        OperationResult<WaitConditionResult> exists = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "path_exists",
+            Path = "work:link.txt",
+            EntryType = "file",
+            TimeoutSeconds = 5,
+            PollIntervalMs = 500
+        }, Cancel);
+        OperationResult<WaitConditionResult> content = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "file_content_match",
+            Path = "work:link.txt",
+            Pattern = secret,
+            TimeoutSeconds = 5,
+            PollIntervalMs = 500
+        }, Cancel);
+
+        Assert.False(exists.Success);
+        Assert.Equal("outside_root", exists.ErrorCode);
+        Assert.DoesNotContain(secret, exists.Error, StringComparison.Ordinal);
+        Assert.False(content.Success);
+        Assert.Equal("outside_root", content.ErrorCode);
+        Assert.DoesNotContain(secret, content.Error ?? "", StringComparison.Ordinal);
+        Assert.True(step >= 1);
+    }
+
+    [Fact]
+    public async Task PathAbsent_AccessFailureIsNotAbsence()
+    {
+        string missing = Work("not-created.txt");
+        WaitConditionService.PathEntryLookup missingLookup = WaitConditionService.DescribeEntry(missing);
+        Assert.True(missingLookup.Absent);
+        Assert.False(missingLookup.Failed);
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string dir = Work("sealed");
+        Directory.CreateDirectory(dir);
+        string hidden = Path.Combine(dir, "hidden.txt");
+        File.WriteAllText(hidden, "secret");
+        try
+        {
+            File.SetUnixFileMode(dir, UnixFileMode.None);
+            WaitConditionService.PathEntryLookup lookup = WaitConditionService.DescribeEntry(hidden);
+            Assert.True(lookup.Failed);
+            Assert.False(lookup.Absent);
+            Assert.False(File.Exists(hidden));
+
+            WaitConditionService service = Create();
+            OperationResult<WaitConditionResult> absent = await service.WaitAsync(new WaitConditionRequest
+            {
+                Kind = "path_absent",
+                Path = "work:sealed/hidden.txt",
+                TimeoutSeconds = 1,
+                PollIntervalMs = 500
+            }, Cancel);
+            OperationResult<WaitConditionResult> exists = await service.WaitAsync(new WaitConditionRequest
+            {
+                Kind = "path_exists",
+                Path = "work:sealed/hidden.txt",
+                TimeoutSeconds = 1,
+                PollIntervalMs = 500
+            }, Cancel);
+
+            Assert.False(absent.Success && absent.Value!.Satisfied);
+            Assert.False(exists.Success && exists.Value!.Satisfied);
+            if (absent.Success)
+            {
+                Assert.True(absent.Value!.TimedOut);
+                Assert.Contains("could not be read", absent.Value.Diagnostics, StringComparison.OrdinalIgnoreCase);
+            }
+            else
+            {
+                Assert.False(string.Equals(absent.ErrorCode, "ok", StringComparison.Ordinal));
+            }
+        }
+        finally
+        {
+            File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [Fact]
+    public async Task ProcessExited_RejectsExpectedStartTimeWithoutPid()
+    {
+        FakeProcesses processes = new();
+        processes.Items.Add(new ProcessSnapshot(42, "notepad", 1, DateTimeOffset.UnixEpoch));
+        WaitConditionService service = Create(processes: processes);
+
+        OperationResult<WaitConditionResult> result = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "process_exited",
+            ProcessName = "notepad",
+            ExpectedStartTimeUtc = DateTimeOffset.UnixEpoch
+        }, Cancel);
+
+        Assert.False(result.Success);
+        Assert.Equal("invalid_request", result.ErrorCode);
+        Assert.Contains("pid", result.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, processes.Calls);
+    }
+
+    [Fact]
+    public async Task ProcessName_IsNormalizedOnceForTheProbeAndTheMatch()
+    {
+        DateTimeOffset start = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        FakeProcesses processes = new();
+        processes.Items.Add(new ProcessSnapshot(42, "notepad", 1, start));
+        WaitConditionService service = Create(processes: processes);
+
+        OperationResult<WaitConditionResult> process = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "process_started",
+            ProcessName = " Notepad.exe "
+        }, Cancel);
+
+        Assert.True(process.Success, process.Error);
+        Assert.True(process.Value!.Satisfied);
+        Assert.Equal("Notepad", processes.QueriedName);
+        Assert.Equal(42, Assert.IsType<ProcessWaitObservation>(process.Value.Observed).Pid);
+
+        FakeWindows windows = new();
+        windows.Items.Add(new WindowSnapshot(42, "cmd", "Other", "Console", 1));
+        WaitConditionService windowService = Create(windows: windows);
+        OperationResult<WaitConditionResult> wrongName = await windowService.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "window_present",
+            Pid = 42,
+            ProcessName = " Notepad.exe ",
+            TimeoutSeconds = 1,
+            PollIntervalMs = 500
+        }, Cancel);
+        windows.Items[0] = new WindowSnapshot(42, "notepad", "Hello", "Notepad", 1);
+        OperationResult<WaitConditionResult> rightName = await windowService.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "window_present",
+            Pid = 42,
+            ProcessName = " Notepad.exe ",
+            PollIntervalMs = 500
+        }, Cancel);
+
+        Assert.True(wrongName.Value!.TimedOut);
+        Assert.False(wrongName.Value.Satisfied);
+        Assert.True(rightName.Value!.Satisfied);
+        Assert.Equal(42, rightName.Value.Observed is WindowWaitObservation seen ? seen.Pid : null);
+        Assert.Equal("Notepad", windows.LastQuery!.ProcessName);
+        Assert.Equal(42, windows.LastQuery.Pid);
+    }
+
+    [Fact]
+    public async Task ProcessExited_UnreadableStartTimeStaysPending()
+    {
+        DateTimeOffset expected = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        FakeProcesses processes = new();
+        processes.Items.Add(new ProcessSnapshot(42, "notepad", 1, null));
+        WaitConditionService service = Create(processes: processes);
+
+        OperationResult<WaitConditionResult> pending = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "process_exited",
+            Pid = 42,
+            ExpectedStartTimeUtc = expected,
+            TimeoutSeconds = 1,
+            PollIntervalMs = 500
+        }, Cancel);
+        processes.Items[0] = new ProcessSnapshot(42, "notepad", 1, expected.AddMinutes(1));
+        OperationResult<WaitConditionResult> reused = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "process_exited",
+            Pid = 42,
+            ExpectedStartTimeUtc = expected
+        }, Cancel);
+        processes.Items.Clear();
+        OperationResult<WaitConditionResult> gone = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "process_exited",
+            Pid = 42,
+            ExpectedStartTimeUtc = expected
+        }, Cancel);
+
+        Assert.True(pending.Success, pending.Error);
+        Assert.True(pending.Value!.TimedOut);
+        Assert.False(pending.Value.Satisfied);
+        Assert.Contains("start time", pending.Value.Diagnostics, StringComparison.OrdinalIgnoreCase);
+        ProcessWaitObservation observed = Assert.IsType<ProcessWaitObservation>(pending.Value.Observed);
+        Assert.True(observed.Present);
+        Assert.Null(observed.StartTimeUtc);
+        Assert.True(reused.Value!.Satisfied);
+        Assert.False(reused.Value.TimedOut);
+        Assert.True(gone.Value!.Satisfied);
+        Assert.False(Assert.IsType<ProcessWaitObservation>(gone.Value.Observed).Present);
+    }
+
+    [Fact]
+    public void WindowSelector_PidAndProcessName_DoesNotUseOrSemantics()
+    {
+        WindowSelector selector = DesktopWindowWaitProbe.CreateSelector(new WindowWaitQuery(
+            "interactive",
+            42,
+            " Notepad.exe ",
+            "Hello",
+            "Notepad",
+            1));
+        WindowSelector orSemantics = new(
+            [42],
+            ["notepad"],
+            null,
+            null,
+            true,
+            false,
+            WindowSelector.DefaultLimit);
+
+        Assert.Equal([42], selector.Pids);
+        Assert.Empty(selector.ProcessNames);
+        int crowded = 0;
+        for (int pid = 1; pid <= WindowSelector.DefaultLimit; pid++)
+        {
+            if (orSemantics.MatchesProcess(pid, "notepad"))
+            {
+                crowded++;
+            }
+
+            if (pid != 42)
+            {
+                Assert.False(selector.MatchesProcess(pid, "notepad"));
+            }
+        }
+
+        Assert.Equal(WindowSelector.DefaultLimit, crowded);
+        Assert.True(selector.MatchesProcess(42, "cmd"));
+    }
+
+    private static void HideJobTask(JobManager jobs, string id)
+    {
+        FieldInfo jobsField = typeof(JobManager).GetField("_jobs", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        object map = jobsField.GetValue(jobs)!;
+        object?[] args = [id, null];
+        bool found = (bool)map.GetType().GetMethod("TryGetValue")!.Invoke(map, args)!;
+        Assert.True(found);
+        object entry = args[1]!;
+        PropertyInfo task = entry.GetType().GetProperty("Task")!;
+        Assert.NotNull(task.GetValue(entry));
+        task.SetValue(entry, null);
+        object completion = entry.GetType().GetProperty("Completion")!.GetValue(entry)!;
+        Task completionTask = (Task)completion.GetType().GetProperty("Task")!.GetValue(completion)!;
+        Assert.False(completionTask.IsCompleted);
+    }
+
     private WaitConditionService Create(
         EnabledModules? enabled = null,
         bool inferModules = false,
@@ -1004,9 +1386,12 @@ public sealed class WaitConditionTests : IDisposable
 
         public int Calls { get; private set; }
 
+        public string? QueriedName { get; private set; }
+
         public IReadOnlyList<ProcessSnapshot> Query(string? processName, int? pid, int? sessionId)
         {
             Calls++;
+            QueriedName = processName;
             return Items.ToArray();
         }
     }
@@ -1042,12 +1427,65 @@ public sealed class WaitConditionTests : IDisposable
 
         public int Calls { get; private set; }
 
-        public Task<OperationResult<WindowWaitList>> ListAsync(WindowWaitQuery query, CancellationToken cancellationToken)
+        public WindowWaitQuery? LastQuery { get; private set; }
+
+        public Task<OperationResult<WindowWaitList>> ListAsync(WindowWaitQuery query, TimeSpan timeout, CancellationToken cancellationToken)
         {
             Calls++;
+            LastQuery = query;
             cancellationToken.ThrowIfCancellationRequested();
             return Task.FromResult(OperationResult<WindowWaitList>.Ok(new WindowWaitList(Items.ToArray(), Truncated)));
         }
+    }
+
+    private sealed class BlockingWindows : IWindowWaitProbe
+    {
+        public bool ObservedCancellation { get; private set; }
+
+        public TimeSpan SeenTimeout { get; private set; }
+
+        public async Task<OperationResult<WindowWaitList>> ListAsync(WindowWaitQuery query, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            SeenTimeout = timeout;
+            try
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                ObservedCancellation = true;
+                throw;
+            }
+
+            return OperationResult<WindowWaitList>.Ok(new WindowWaitList([], false));
+        }
+    }
+
+    private sealed class MatchingWindows : IWindowWaitProbe
+    {
+        public Task<OperationResult<WindowWaitList>> ListAsync(WindowWaitQuery query, TimeSpan timeout, CancellationToken cancellationToken) =>
+            Task.FromResult(OperationResult<WindowWaitList>.Ok(
+                new WindowWaitList([new WindowSnapshot(42, "notepad", "Hello", "Notepad", 1)], false)));
+    }
+
+    private sealed class ImmediateDeadlineTime : TimeProvider
+    {
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            callback(state);
+            return new IdleTimer();
+        }
+    }
+
+    private sealed class IdleTimer : ITimer
+    {
+        public bool Change(TimeSpan dueTime, TimeSpan period) => false;
+
+        public void Dispose()
+        {
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private sealed class FakeTcp : ITcpConnectProbe

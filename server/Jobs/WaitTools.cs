@@ -25,7 +25,7 @@ public sealed class WaitTools(WaitConditionService waits)
         [Description("Process id. For process_exited, a later start time means the original process exited.")] int? pid = null,
         [Description("Process name, with or without .exe. Case-insensitive.")] string? processName = null,
         [Description("Windows session id. For windows, this filters the enumerated session and does not retarget the helper.")] int? sessionId = null,
-        [Description("Process start time. For process_exited, a different start time on this pid means the original process exited.")] DateTimeOffset? expectedStartTimeUtc = null,
+        [Description("Process start time. For process_exited this requires pid. A different start time on that pid means the original process exited. An unreadable start time does not.")] DateTimeOffset? expectedStartTimeUtc = null,
         [Description("Windows service name.")] string? serviceName = null,
         [Description("stopped, start_pending, stop_pending, running, continue_pending, pause_pending, or paused.")] string? expectedState = null,
         [Description("root:relative\\path or an absolute path inside a root with Read access.")] string? path = null,

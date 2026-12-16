@@ -188,7 +188,7 @@ public sealed record WindowWaitList(IReadOnlyList<WindowSnapshot> Windows, bool 
 /// <summary>Lists windows for <c>window_present</c> and <c>window_absent</c>.</summary>
 public interface IWindowWaitProbe
 {
-    Task<OperationResult<WindowWaitList>> ListAsync(WindowWaitQuery query, CancellationToken cancellationToken);
+    Task<OperationResult<WindowWaitList>> ListAsync(WindowWaitQuery query, TimeSpan timeout, CancellationToken cancellationToken);
 }
 
 /// <summary>Process listing backed by <see cref="ProcessControl" />. Name matching is exact aside from <c>.exe</c>.</summary>
@@ -298,27 +298,54 @@ public sealed class SocketTcpConnectProbe : ITcpConnectProbe
 /// <summary>Window listing through <see cref="DesktopInventory" />. Hidden top-level windows count as present.</summary>
 public sealed class DesktopWindowWaitProbe(DesktopInventory inventory) : IWindowWaitProbe
 {
-    public async Task<OperationResult<WindowWaitList>> ListAsync(WindowWaitQuery query, CancellationToken cancellationToken)
+    public Task<OperationResult<WindowWaitList>> ListAsync(WindowWaitQuery query, TimeSpan timeout, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(query);
         if (!ProcessTools.TryParseContext(query.Context, out LaunchContext launch))
         {
-            return OperationResult<WindowWaitList>.Fail("invalid_request", "context must be 'service' or 'interactive'.");
+            return Task.FromResult(OperationResult<WindowWaitList>.Fail("invalid_request", "context must be 'service' or 'interactive'."));
         }
 
-        WindowSelector selector = new(
-            query.Pid is int id ? [id] : [],
-            string.IsNullOrWhiteSpace(query.ProcessName) ? [] : [query.ProcessName.Trim()],
+        return ListSelectedAsync(query, launch, timeout, cancellationToken);
+    }
+
+    /// <summary>
+    ///     Builds the helper filter. <see cref="WindowSelector" /> treats pid and process name as alternatives,
+    ///     so a combined filter passes only the pid. The pid already narrows the 500-row cap; the caller still
+    ///     checks <see cref="WindowWaitQuery.ProcessName" /> on the returned rows.
+    /// </summary>
+    internal static WindowSelector CreateSelector(WindowWaitQuery query)
+    {
+        bool hasPid = query.Pid is int;
+        string? processName = string.IsNullOrWhiteSpace(query.ProcessName) ? null : query.ProcessName.Trim();
+        return new WindowSelector(
+            hasPid ? [query.Pid!.Value] : [],
+            hasPid || processName is null ? [] : [processName],
             string.IsNullOrWhiteSpace(query.TitleRegex) ? null : query.TitleRegex,
             string.IsNullOrWhiteSpace(query.ClassName) ? null : query.ClassName.Trim(),
             true,
             false,
             WindowSelector.DefaultLimit);
+    }
+
+    private async Task<OperationResult<WindowWaitList>> ListSelectedAsync(
+        WindowWaitQuery query,
+        LaunchContext launch,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        WindowSelector selector = CreateSelector(query);
+        using CancellationTokenSource budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (timeout > TimeSpan.Zero)
+        {
+            budget.CancelAfter(timeout);
+        }
+
         OperationResult<WindowListResult> listed = await inventory.ListWindowsAsync(
             selector,
             launch,
             elevated: false,
-            cancellationToken).ConfigureAwait(false);
+            budget.Token).ConfigureAwait(false);
         if (!listed.Success)
         {
             if (listed.ErrorCode == "invalid_request" &&
@@ -336,9 +363,14 @@ public sealed class DesktopWindowWaitProbe(DesktopInventory inventory) : IWindow
             return OperationResult<WindowWaitList>.Ok(new WindowWaitList([], value.Truncated));
         }
 
-        WindowSnapshot[] windows = value.Windows
-            .Select(window => new WindowSnapshot(window.ProcessId, window.ProcessName, window.Title, window.ClassName, value.SessionId))
-            .ToArray();
-        return OperationResult<WindowWaitList>.Ok(new WindowWaitList(windows, value.Truncated));
+        IEnumerable<WindowSnapshot> windows = value.Windows
+            .Select(window => new WindowSnapshot(window.ProcessId, window.ProcessName, window.Title, window.ClassName, value.SessionId));
+        if (query.Pid is int && !string.IsNullOrWhiteSpace(query.ProcessName))
+        {
+            string processName = query.ProcessName.Trim();
+            windows = windows.Where(window => CloseSelector.NamesEqual(processName, window.ProcessName));
+        }
+
+        return OperationResult<WindowWaitList>.Ok(new WindowWaitList(windows.ToArray(), value.Truncated));
     }
 }
