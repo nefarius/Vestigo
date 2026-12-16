@@ -890,6 +890,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
 
         bool clearedReadOnly = false;
+        FileInstanceIdentity? clearedReadOnlyInstance = null;
         bool committed = false;
         try
         {
@@ -958,6 +959,11 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 if (live.Exists)
                 {
                     clearedReadOnly = ClearReadOnly(entry.FullPath);
+                    if (clearedReadOnly
+                        && FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity cleared))
+                    {
+                        clearedReadOnlyInstance = cleared;
+                    }
                 }
 
                 bool protectStage = restorePermissions && !string.IsNullOrEmpty(entry.Sddl);
@@ -1225,9 +1231,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
         finally
         {
-            if (clearedReadOnly && !committed && File.Exists(entry.FullPath))
+            if (clearedReadOnly && !committed)
             {
-                RestoreReadOnly(entry.FullPath);
+                RestoreReadOnlyIfSameInstance(entry.FullPath, clearedReadOnlyInstance);
             }
         }
     }
@@ -2518,6 +2524,19 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             // The deployer reports a locked or read-only target itself.
             return false;
         }
+    }
+
+    private static void RestoreReadOnlyIfSameInstance(string path, FileInstanceIdentity? expected)
+    {
+        if (expected is not { } pinned
+            || !File.Exists(path)
+            || !FileInstanceIdentity.TryRead(path, out FileInstanceIdentity now)
+            || now != pinned)
+        {
+            return;
+        }
+
+        RestoreReadOnly(path);
     }
 
     private static void RestoreReadOnly(string path)

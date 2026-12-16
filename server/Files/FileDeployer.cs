@@ -460,13 +460,13 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
     {
         string aside = $"{target}.vestigo-old-{Guid.NewGuid():N}";
         FileInstanceIdentity? beforeMove = ReadIdentity(target);
-        if (identityBeforeReplace is not { } prepared
-            || beforeMove is not { } current
-            || current != prepared)
+        if (identityBeforeReplace is { } prepared
+            && beforeMove is { } current
+            && current != prepared)
         {
-            // Length and last-write time can match a different file. Rename only the instance
-            // that was confirmed before replacement.
-            reportCommitFailure?.Invoke(ClassifyExistingTarget(identityBeforeReplace, beforeMove));
+            // A readable identity that differs is a different file. An identity that cannot be
+            // read is not that proof: a locked file can still be renamed aside.
+            reportCommitFailure?.Invoke(new DeployCommitReport(DeployCommitDisposition.OriginalMissing, null));
             return Fail(
                 "conflict",
                 "The existing file changed after it was confirmed, so it was left unchanged.");

@@ -1799,6 +1799,7 @@ public sealed class ConfigSnapshotsTests : IDisposable
 
         byte[] modified = "modified-secret"u8.ToArray();
         File.WriteAllBytes(file, modified);
+        File.SetAttributes(file, File.GetAttributes(file) | FileAttributes.ReadOnly);
         string successor = Write("successor.txt", modified);
         _acl.Set("secret.txt", widenedSddl);
 
@@ -1828,6 +1829,7 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Assert.Contains("changed after its permissions were prepared", item.Error);
         Assert.Equal("modified-secret", File.ReadAllText(file));
         Assert.Equal(successorSddl, _acl.ReadSddl(file));
+        Assert.False(File.GetAttributes(file).HasFlag(FileAttributes.ReadOnly));
     }
 
     [Fact]
@@ -1895,6 +1897,7 @@ public sealed class ConfigSnapshotsTests : IDisposable
         }
 
         Write("secret.txt", "modified-secret"u8.ToArray());
+        File.SetAttributes(file, File.GetAttributes(file) | FileAttributes.ReadOnly);
         _acl.Set("secret.txt", widenedSddl);
 
         VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
@@ -1926,6 +1929,7 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Assert.DoesNotContain("snapshot bytes are in place", item.Error);
         Assert.Equal(widenedSddl, _acl.ReadSddl(file));
         Assert.Equal("modified-secret", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
+        Assert.True(File.GetAttributes(file).HasFlag(FileAttributes.ReadOnly));
     }
 
     [Fact]

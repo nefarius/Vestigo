@@ -265,7 +265,7 @@ public sealed class FilesModule : VestigoModule
         {
             "unknown_root" or "not_found" => StatusCodes.Status404NotFound,
             "access_denied" => StatusCodes.Status403Forbidden,
-            "already_exists" or "is_directory" => StatusCodes.Status409Conflict,
+            "already_exists" or "is_directory" or "conflict" => StatusCodes.Status409Conflict,
             "too_large" => StatusCodes.Status413PayloadTooLarge,
             "hash_mismatch" => StatusCodes.Status422UnprocessableEntity,
             "file_locked" => StatusCodes.Status423Locked,
