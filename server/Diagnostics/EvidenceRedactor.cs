@@ -97,9 +97,9 @@ public static class EvidenceRedactor
             return new EvidenceRedaction(text ?? string.Empty, 0);
         }
 
-        if (TryRedactJson(text, patterns, out string json, out int jsonCount) == JsonRedactionStatus.Redacted)
+        if (TryRedactJson(text, patterns, out string json, out int jsonCount, out bool rewritten) == JsonRedactionStatus.Redacted)
         {
-            return new EvidenceRedaction(jsonCount == 0 ? text : json, jsonCount);
+            return new EvidenceRedaction(rewritten || jsonCount > 0 ? json : text, jsonCount);
         }
 
         string plain = RedactPlainText(text, patterns, out int count);
@@ -132,11 +132,26 @@ public static class EvidenceRedactor
         IReadOnlyList<string>? patterns,
         out byte[] stored,
         out int count,
-        out string? failureReason)
+        out string? failureReason) =>
+        TryRedactContent(data, redact, patterns, out stored, out count, out failureReason, out _);
+
+    /// <summary>
+    ///     Same as <see cref="TryRedactContent(byte[], bool, IReadOnlyList{string}?, out byte[], out int, out string?)"/>,
+    ///     also reporting whether the payload was handled as structured JSON/JSONC.
+    /// </summary>
+    public static bool TryRedactContent(
+        byte[] data,
+        bool redact,
+        IReadOnlyList<string>? patterns,
+        out byte[] stored,
+        out int count,
+        out string? failureReason,
+        out bool isStructuredJson)
     {
         stored = data;
         count = 0;
         failureReason = null;
+        isStructuredJson = false;
         if (!redact || HasPngSignature(data))
         {
             return true;
@@ -144,8 +159,17 @@ public static class EvidenceRedactor
 
         if (TryDecodeMarkedText(data, out string marked, out Encoding encoding))
         {
-            bool markedOk = FinishRedaction(marked, patterns, encoding, emitPreamble: true, out stored, out count, out failureReason);
-            if (markedOk && count == 0)
+            bool markedOk = FinishRedaction(
+                marked,
+                patterns,
+                encoding,
+                emitPreamble: true,
+                out stored,
+                out count,
+                out failureReason,
+                out bool markedRewritten,
+                out isStructuredJson);
+            if (markedOk && count == 0 && !markedRewritten)
             {
                 stored = data;
             }
@@ -158,8 +182,17 @@ public static class EvidenceRedactor
             return true;
         }
 
-        bool ok = FinishRedaction(Encoding.UTF8.GetString(data), patterns, Encoding.UTF8, emitPreamble: false, out stored, out count, out failureReason);
-        if (ok && count == 0)
+        bool ok = FinishRedaction(
+            Encoding.UTF8.GetString(data),
+            patterns,
+            Encoding.UTF8,
+            emitPreamble: false,
+            out stored,
+            out count,
+            out failureReason,
+            out bool rewritten,
+            out isStructuredJson);
+        if (ok && count == 0 && !rewritten)
         {
             stored = data;
         }
@@ -221,18 +254,26 @@ public static class EvidenceRedactor
     ///     <see cref="JsonRedactionStatus.InvalidEncoding"/> when string decoding fails (for example an unpaired
     ///     UTF-16 surrogate escape), and <see cref="JsonRedactionStatus.UnsafeJson"/> when JSON-shaped input cannot
     ///     be safely parsed structurally (for example truncated or deeper than <see cref="MaxJsonDepth"/>).
-    ///     When nothing changes, <paramref name="redacted"/> is <paramref name="text"/>.
+    ///     When nothing changes and no JSONC comments were stripped, <paramref name="redacted"/> is <paramref name="text"/>
+    ///     and <paramref name="rewritten"/> is false.
     /// </summary>
-    private static JsonRedactionStatus TryRedactJson(string text, IReadOnlyList<string>? patterns, out string redacted, out int count)
+    private static JsonRedactionStatus TryRedactJson(
+        string text,
+        IReadOnlyList<string>? patterns,
+        out string redacted,
+        out int count,
+        out bool rewritten)
     {
         redacted = text;
         count = 0;
-        ReadOnlySpan<char> trimmed = text.AsSpan().Trim();
-        if (trimmed.Length == 0 || (trimmed[0] != '{' && trimmed[0] != '['))
+        rewritten = false;
+        ReadOnlySpan<char> leading = SkipLeadingWhitespaceAndJsonComments(text.AsSpan());
+        if (leading.Length == 0 || (leading[0] != '{' && leading[0] != '['))
         {
             return JsonRedactionStatus.NotJson;
         }
 
+        bool hasComments = false;
         JsonDocument document;
         try
         {
@@ -240,16 +281,31 @@ public static class EvidenceRedactor
                 text,
                 new JsonDocumentOptions
                 {
-                    CommentHandling = JsonCommentHandling.Skip,
+                    CommentHandling = JsonCommentHandling.Disallow,
                     AllowTrailingCommas = true,
                     MaxDepth = MaxJsonDepth
                 });
         }
         catch (JsonException)
         {
-            return LooksLikeJsonDocument(trimmed)
-                ? JsonRedactionStatus.UnsafeJson
-                : JsonRedactionStatus.NotJson;
+            try
+            {
+                document = JsonDocument.Parse(
+                    text,
+                    new JsonDocumentOptions
+                    {
+                        CommentHandling = JsonCommentHandling.Skip,
+                        AllowTrailingCommas = true,
+                        MaxDepth = MaxJsonDepth
+                    });
+                hasComments = true;
+            }
+            catch (JsonException)
+            {
+                return LooksLikeJsonDocument(leading)
+                    ? JsonRedactionStatus.UnsafeJson
+                    : JsonRedactionStatus.NotJson;
+            }
         }
 
         using (document)
@@ -276,24 +332,65 @@ public static class EvidenceRedactor
             }
 
             writer.Flush();
-            if (count == 0)
+            if (count == 0 && !hasComments)
             {
                 return JsonRedactionStatus.Redacted;
             }
 
+            rewritten = true;
             redacted = Encoding.UTF8.GetString(buffer.WrittenSpan);
             return JsonRedactionStatus.Redacted;
         }
     }
 
-    private static bool LooksLikeJsonDocument(ReadOnlySpan<char> trimmed)
+    private static ReadOnlySpan<char> SkipLeadingWhitespaceAndJsonComments(ReadOnlySpan<char> text)
     {
-        if (trimmed.Length == 0 || (trimmed[0] != '{' && trimmed[0] != '['))
+        int index = 0;
+        while (index < text.Length)
+        {
+            if (char.IsWhiteSpace(text[index]))
+            {
+                index++;
+                continue;
+            }
+
+            if (index + 1 < text.Length && text[index] == '/' && text[index + 1] == '/')
+            {
+                index += 2;
+                while (index < text.Length && text[index] != '\n' && text[index] != '\r')
+                {
+                    index++;
+                }
+
+                continue;
+            }
+
+            if (index + 1 < text.Length && text[index] == '/' && text[index + 1] == '*')
+            {
+                int end = text[(index + 2)..].IndexOf("*/", StringComparison.Ordinal);
+                if (end < 0)
+                {
+                    return ReadOnlySpan<char>.Empty;
+                }
+
+                index += 2 + end + 2;
+                continue;
+            }
+
+            break;
+        }
+
+        return text[index..];
+    }
+
+    private static bool LooksLikeJsonDocument(ReadOnlySpan<char> leading)
+    {
+        if (leading.Length == 0 || (leading[0] != '{' && leading[0] != '['))
         {
             return false;
         }
 
-        byte[] utf8 = Encoding.UTF8.GetBytes(trimmed.ToString());
+        byte[] utf8 = Encoding.UTF8.GetBytes(leading.ToString());
         Utf8JsonReader reader = new(
             utf8,
             new JsonReaderOptions
@@ -322,12 +419,24 @@ public static class EvidenceRedactor
                     return false;
                 }
 
-                if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray or JsonTokenType.String or JsonTokenType.EndArray)
+                if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
                 {
                     return true;
                 }
 
-                return reader.Read();
+                if (reader.TokenType == JsonTokenType.EndArray)
+                {
+                    return false;
+                }
+
+                // A single scalar closed by ']' with trailing non-JSON text (e.g. INI "[123]\nmode=normal")
+                // stays on the plain-text path; EOF before ']' or a second element indicates JSON-shaped input.
+                if (!reader.Read())
+                {
+                    return true;
+                }
+
+                return reader.TokenType != JsonTokenType.EndArray;
             }
         }
         catch (JsonException)
@@ -750,8 +859,12 @@ public static class EvidenceRedactor
         bool emitPreamble,
         out byte[] stored,
         out int count,
-        out string? failureReason)
+        out string? failureReason,
+        out bool rewritten,
+        out bool isStructuredJson)
     {
+        rewritten = false;
+        isStructuredJson = false;
         try
         {
             EvidenceRedaction redaction;
@@ -761,11 +874,13 @@ public static class EvidenceRedactor
             }
             else
             {
-                JsonRedactionStatus status = TryRedactJson(text, patterns, out string json, out int jsonCount);
+                JsonRedactionStatus status = TryRedactJson(text, patterns, out string json, out int jsonCount, out bool jsonRewritten);
                 switch (status)
                 {
                     case JsonRedactionStatus.Redacted:
-                        redaction = new EvidenceRedaction(jsonCount == 0 ? text : json, jsonCount);
+                        isStructuredJson = true;
+                        rewritten = jsonRewritten;
+                        redaction = new EvidenceRedaction(jsonRewritten || jsonCount > 0 ? json : text, jsonCount);
                         break;
 
                     case JsonRedactionStatus.InvalidEncoding:

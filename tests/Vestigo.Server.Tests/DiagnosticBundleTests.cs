@@ -759,6 +759,137 @@ public sealed class DiagnosticBundleTests : IDisposable
     }
 
     [Fact]
+    public void Redactor_HandlesLeadingJsoncCommentsStripsCommentSecretsAndKeepsNumericIniOnTextPath()
+    {
+        string leadingJsonc = "// header comment with secret=top-secret\n/* block comment */\n{\"apiKeys\":[\"key-1\",\"key-2\"],\"mode\":\"ok\"}";
+        Assert.True(EvidenceRedactor.TryRedactContent(
+            Encoding.UTF8.GetBytes(leadingJsonc),
+            redact: true,
+            patterns: ["top-secret"],
+            out byte[] leadingStored,
+            out int leadingCount,
+            out string? leadingFailure,
+            out bool leadingStructured));
+        Assert.Null(leadingFailure);
+        Assert.True(leadingStructured);
+        Assert.True(leadingCount >= 1);
+        string leadingText = Encoding.UTF8.GetString(leadingStored);
+        Assert.DoesNotContain("top-secret", leadingText, StringComparison.Ordinal);
+        Assert.DoesNotContain("key-1", leadingText, StringComparison.Ordinal);
+        Assert.DoesNotContain("key-2", leadingText, StringComparison.Ordinal);
+        JsonNode leadingParsed = JsonNode.Parse(leadingText)!;
+        Assert.Equal(EvidenceRedactor.Marker, leadingParsed["apiKeys"]!.GetValue<string>());
+        Assert.Equal("ok", leadingParsed["mode"]!.GetValue<string>());
+
+        string commentOnlySecret = "{\n  // caller-only-secret\n  \"mode\": \"normal\"\n}";
+        Assert.True(EvidenceRedactor.TryRedactContent(
+            Encoding.UTF8.GetBytes(commentOnlySecret),
+            redact: true,
+            patterns: ["caller-only-secret"],
+            out byte[] commentOnlyStored,
+            out int commentOnlyCount,
+            out string? commentOnlyFailure,
+            out bool commentOnlyStructured));
+        Assert.Null(commentOnlyFailure);
+        Assert.True(commentOnlyStructured);
+        Assert.Equal(0, commentOnlyCount);
+        string commentOnlyText = Encoding.UTF8.GetString(commentOnlyStored);
+        Assert.DoesNotContain("caller-only-secret", commentOnlyText, StringComparison.Ordinal);
+        Assert.Equal("normal", JsonNode.Parse(commentOnlyText)!["mode"]!.GetValue<string>());
+
+        // Comment-free unchanged JSON remains byte-exact.
+        byte[] exactJson = Encoding.UTF8.GetBytes("{\"mode\":\"normal\",  \"n\": 1}");
+        Assert.True(EvidenceRedactor.TryRedactContent(
+            exactJson,
+            redact: true,
+            patterns: ["unused-literal"],
+            out byte[] exactStored,
+            out int exactCount,
+            out string? exactFailure,
+            out bool exactStructured));
+        Assert.Null(exactFailure);
+        Assert.True(exactStructured);
+        Assert.Equal(0, exactCount);
+        Assert.Equal(exactJson, exactStored);
+
+        // Truncated JSONC with leading comment still fails closed.
+        string truncatedLeadingJsonc = "// header\n{\"apiKeys\":[\"key-1\"";
+        Assert.False(EvidenceRedactor.TryRedactContent(
+            Encoding.UTF8.GetBytes(truncatedLeadingJsonc),
+            redact: true,
+            patterns: null,
+            out _,
+            out _,
+            out string? truncatedFailure,
+            out _));
+        Assert.Equal("redaction_unsafe_json", truncatedFailure);
+
+        // Numeric and quoted INI section headers stay on the plain-text path.
+        string numericIni = "[123]\nmode=normal\npassword=num-ini-secret\n";
+        Assert.True(EvidenceRedactor.TryRedactContent(
+            Encoding.UTF8.GetBytes(numericIni),
+            redact: true,
+            patterns: null,
+            out byte[] numericStored,
+            out int numericCount,
+            out string? numericFailure,
+            out bool numericStructured));
+        Assert.Null(numericFailure);
+        Assert.False(numericStructured);
+        Assert.Equal(1, numericCount);
+        Assert.DoesNotContain("num-ini-secret", Encoding.UTF8.GetString(numericStored), StringComparison.Ordinal);
+
+        string quotedIni = "[\"section\"]\npassword=quoted-ini-secret\n";
+        Assert.True(EvidenceRedactor.TryRedactContent(
+            Encoding.UTF8.GetBytes(quotedIni),
+            redact: true,
+            patterns: null,
+            out byte[] quotedStored,
+            out int quotedCount,
+            out string? quotedFailure,
+            out bool quotedStructured));
+        Assert.Null(quotedFailure);
+        Assert.False(quotedStructured);
+        Assert.Equal(1, quotedCount);
+        Assert.DoesNotContain("quoted-ini-secret", Encoding.UTF8.GetString(quotedStored), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Bundle_SkipsRedactedJsonThatExpandsPastBundleBudgetInsteadOfTruncatingMidJson()
+    {
+        // Fill almost the entire content budget (MaxBundleBytes minus the 1/8 manifest reserve) with a plain
+        // text file, then add a compact JSON file that fits the remaining bytes before redaction but expands
+        // past the budget once indented and literal-redacted with [REDACTED].
+        int maxBundleBytes = 64 * 1024;
+        int contentBudget = maxBundleBytes - (maxBundleBytes / 8);
+        string filler = TextFile("filler.txt", new string('x', contentBudget - 36));
+        string compactJson = TextFile("small.json", "{\"a\":\"z\",\"b\":\"z\",\"c\":\"z\"}");
+
+        Harness harness = Create(configure: options =>
+        {
+            options.Diagnostics.MaxBundleBytes = maxBundleBytes;
+        });
+
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            files: [filler, compactJson],
+            maxFileBytes: maxBundleBytes,
+            redact: true,
+            redactPatterns: ["z"],
+            wait: 10);
+
+        Assert.True(result.Success, result.Error);
+        Assert.Equal(JobState.Succeeded, result.Value!.Job.State);
+
+        using ZipArchive zip = ZipFile.OpenRead(ZipPath());
+        JsonNode manifest = JsonNode.Parse(ReadEntry(zip, "manifest.json"))!;
+        Assert.Equal("collected", Status(manifest, EntryPath(manifest, "filler.txt")));
+        Assert.Equal("skipped", Status(manifest, EntryPath(manifest, "small.json")));
+        Assert.Equal("bundle_budget", Reason(manifest, EntryPath(manifest, "small.json")));
+        Assert.Null(zip.GetEntry(EntryPath(manifest, "small.json")));
+    }
+
+    [Fact]
     public async Task Bundle_WritesManifestHashesAndRedactsText()
     {
         string note = TextFile("note.txt", "password=hunter2\nAuthorization: Bearer abc.def\n");

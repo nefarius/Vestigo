@@ -848,7 +848,7 @@ public sealed class DiagnosticBundleService
             reason = "bundle_budget";
         }
 
-        if (!EvidenceRedactor.TryRedactContent(slice, redact, patterns, out byte[] stored, out int redactions, out string? redactionFailure))
+        if (!EvidenceRedactor.TryRedactContent(slice, redact, patterns, out byte[] stored, out int redactions, out string? redactionFailure, out bool isStructuredJson))
         {
             items.Add(Item(archivePath, category, "failed", 0, null, 0, redactionFailure ?? "redaction_timeout"));
             return;
@@ -856,6 +856,12 @@ public sealed class DiagnosticBundleService
 
         if (stored.LongLength > contentLimit - used)
         {
+            if (isStructuredJson || !truncate)
+            {
+                items.Add(Item(archivePath, category, "skipped", 0, null, 0, "bundle_budget"));
+                return;
+            }
+
             stored = TrimUtf8(stored, (int)(contentLimit - used));
             reason = "bundle_budget";
         }
