@@ -305,7 +305,13 @@ public class PowerShellExecutionTests : IDisposable
         foreach (string mode in new[] { PowerShellLaunchPlanner.OutputText, PowerShellLaunchPlanner.OutputJson })
         {
             PowerShellBootstrap bootstrap = PowerShellLaunchPlanner.Create("Write-Output 1", null, """{"Name":"a"}""", mode, 4, "continue");
-            Assert.Equal(4, CountSubmittedTopLevelBlocks(bootstrap.StandardInput));
+            Assert.Equal(5, CountSubmittedTopLevelBlocks(bootstrap.StandardInput));
+            Assert.Contains("ConvertFrom-VestigoJsonElement", bootstrap.StandardInput, StringComparison.Ordinal);
+            Assert.Contains("[System.Text.Json.JsonDocument]::Parse", bootstrap.StandardInput, StringComparison.Ordinal);
+            if (mode == PowerShellLaunchPlanner.OutputJson)
+            {
+                Assert.Contains("$vestigoDepth = $VestigoJsonDepth + 3", bootstrap.StandardInput, StringComparison.Ordinal);
+            }
         }
     }
 
