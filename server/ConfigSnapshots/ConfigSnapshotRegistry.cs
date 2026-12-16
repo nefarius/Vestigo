@@ -850,15 +850,15 @@ public sealed partial class ConfigSnapshotManager
             List<(SnapshotRegistryEntry Entry, HashRank Rank)> legacyMatches = [];
             foreach (SnapshotRegistryEntry entry in entries)
             {
-                if (RegistryPathMatches(entry, key))
-                {
-                    rawLegacyMatches.Add(entry);
-                }
-
                 HashRank rank = RankLegacyExpectedKey(key, entry, entries);
                 if (rank != HashRank.None)
                 {
                     legacyMatches.Add((entry, rank));
+                    rawLegacyMatches.Add(entry);
+                }
+                else if (RegistryPathMatches(entry, key))
+                {
+                    rawLegacyMatches.Add(entry);
                 }
             }
 

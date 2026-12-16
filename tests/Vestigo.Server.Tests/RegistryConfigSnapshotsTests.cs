@@ -913,6 +913,39 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
         Assert.All(crossCollisionHash.Items, entry => Assert.Equal("conflict", entry.Status));
         Assert.Equal(firstNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part", @"Tail\Flag").Data);
         Assert.Equal(secondNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag").Data);
+
+        // Explicit :: vs view-qualified legacy spelling (Part + Tail\Flag\32 [64] vs Part::Tail + Flag [32]) must fail closed.
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part", @"Tail\Flag\32", "REG_DWORD", firstOriginal, RegistryViewKind.Registry64);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "REG_DWORD", secondOriginal, RegistryViewKind.Registry32);
+        Ok(await manager.CreateAsync(
+            "explicit-vs-view-legacy",
+            files: null,
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken,
+            registryValues:
+            [
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso\Part", @"Tail\Flag\32", "64"),
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "32")
+            ]));
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part", @"Tail\Flag\32", "REG_DWORD", firstNow, RegistryViewKind.Registry64);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "REG_DWORD", secondNow, RegistryViewKind.Registry32);
+
+        ConfigSnapshotRestoreResult viewQualifiedCollisionHash = Ok(await manager.RestoreAsync(
+            "explicit-vs-view-legacy",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string>
+            {
+                [@"HKLM\SOFTWARE\Contoso\Part::Tail\Flag\32"] = Convert.ToHexString(SHA256.HashData(firstNow))
+            },
+            force: false,
+            restorePermissions: false,
+            verify: false,
+            cancellationToken)).Value!;
+        Assert.Equal(2, viewQualifiedCollisionHash.Items.Count);
+        Assert.All(viewQualifiedCollisionHash.Items, entry => Assert.Equal("conflict", entry.Status));
+        Assert.Equal(firstNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part", @"Tail\Flag\32", RegistryViewKind.Registry64).Data);
+        Assert.Equal(secondNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", RegistryViewKind.Registry32).Data);
     }
 
     [Fact]
