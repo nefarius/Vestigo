@@ -606,8 +606,17 @@ public sealed class JobManager : BackgroundService
         // complete that same wait without returning text. Re-arm before the confirming
         // read so a write during that read is still observed, then wait only on a signal
         // that this read did not raise itself.
+        long waitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        TimeSpan remaining = wait;
         while (live.State == JobState.Running && first.ReturnedBytes == 0 && ready.IsCompletedSuccessfully)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            remaining = wait - System.Diagnostics.Stopwatch.GetElapsedTime(waitStarted);
+            if (remaining <= TimeSpan.Zero)
+            {
+                return page;
+            }
+
             ready = live.Context.WaitForOutputAsync(cancellationToken);
             page = ReadOutput(id, offset, limit, stream, fromEnd, startLine, lineCount);
             if (!page.Success || page.Value is not { } confirmed)
@@ -623,9 +632,15 @@ public sealed class JobManager : BackgroundService
             return page;
         }
 
+        remaining = wait - System.Diagnostics.Stopwatch.GetElapsedTime(waitStarted);
+        if (remaining <= TimeSpan.Zero)
+        {
+            return page;
+        }
+
         try
         {
-            await ready.WaitAsync(wait, cancellationToken).ConfigureAwait(false);
+            await ready.WaitAsync(remaining, cancellationToken).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
