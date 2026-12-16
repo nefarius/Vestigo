@@ -363,12 +363,15 @@ SystemInformation
 UpdateServiceManager
 
 // Registry module: metadata and bounded value reads. RegOpenKeyEx uses REG_OPTION_OPEN_LINK
-// so a symbolic link is inspected before its target is opened.
+// so a symbolic link is inspected before its target is opened. Snapshot restore writes with
+// RegSetValueEx or RegDeleteValue and refuses a REG_LINK anywhere on the write path.
 RegOpenKeyEx
 RegQueryInfoKey
 RegEnumKeyEx
 RegEnumValue
 RegQueryValueEx
+RegSetValueEx
+RegDeleteValue
 REG_OPEN_CREATE_OPTIONS
 REG_SAM_FLAGS
 REG_VALUE_TYPE

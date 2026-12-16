@@ -172,6 +172,11 @@ public static class ModuleRegistry
             capabilities.Add("ConfigSnapshots (file snapshot and rollback inside Write roots)");
         }
 
+        if (options.Registry.AllowSnapshotRestore && enabled.Any(module => module.Name == "Registry"))
+        {
+            capabilities.Add("Registry snapshot restore (writes allow-listed registry values)");
+        }
+
         bool debugOutput = enabled.Any(module => module.Name == "DebugOutput");
         bool desktop = enabled.Any(module => module.Name == "Desktop");
         bool desktopScreenshots = desktop && options.Desktop.AllowScreenshots;
