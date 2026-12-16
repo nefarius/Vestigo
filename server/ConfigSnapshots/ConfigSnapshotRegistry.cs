@@ -767,31 +767,29 @@ public sealed partial class ConfigSnapshotManager
         SnapshotRegistryEntry entry,
         IReadOnlyList<SnapshotRegistryEntry> entries)
     {
-        if (TryParseRegistrySelector(key, out string keyPath, out string valueName, out string? view))
+        if (TryParseStructuredRegistrySelector(key, out string structuredKey, out string structuredValue, out string? structuredView))
         {
-            if (!string.Equals(entry.ValueName, valueName, StringComparison.OrdinalIgnoreCase))
+            return RankParsedSelector(entry, structuredKey, structuredValue, structuredView);
+        }
+
+        if (TryParseExplicitRegistryCandidates(key, out List<RegistrySelectorCandidate> candidates))
+        {
+            _ = MatchExplicitRegistryCandidates(candidates, entries, out bool ambiguous);
+            if (ambiguous)
             {
                 return HashRank.None;
             }
 
-            if (view is not null && !string.Equals(entry.View, view, StringComparison.OrdinalIgnoreCase))
+            foreach (RegistrySelectorCandidate candidate in candidates)
             {
-                return HashRank.None;
+                HashRank rank = RankParsedSelector(entry, candidate.KeyPath, candidate.ValueName, candidate.View);
+                if (rank != HashRank.None)
+                {
+                    return rank;
+                }
             }
 
-            bool requested = string.Equals(entry.RequestedPath, keyPath, StringComparison.OrdinalIgnoreCase);
-            bool canonical = string.Equals(entry.CanonicalPath, keyPath, StringComparison.OrdinalIgnoreCase);
-            if (!requested && !canonical)
-            {
-                return HashRank.None;
-            }
-
-            if (view is not null)
-            {
-                return requested ? HashRank.ViewRequested : HashRank.ViewCanonical;
-            }
-
-            return requested ? HashRank.PlainRequested : HashRank.PlainCanonical;
+            return HashRank.None;
         }
 
         string requestedJoined = entry.RequestedPath + "\\" + entry.ValueName;
@@ -826,6 +824,37 @@ public sealed partial class ConfigSnapshotManager
         }
 
         return HashRank.None;
+    }
+
+    private static HashRank RankParsedSelector(
+        SnapshotRegistryEntry entry,
+        string keyPath,
+        string valueName,
+        string? view)
+    {
+        if (!string.Equals(entry.ValueName, valueName, StringComparison.OrdinalIgnoreCase))
+        {
+            return HashRank.None;
+        }
+
+        if (view is not null && !string.Equals(entry.View, view, StringComparison.OrdinalIgnoreCase))
+        {
+            return HashRank.None;
+        }
+
+        bool requested = string.Equals(entry.RequestedPath, keyPath, StringComparison.OrdinalIgnoreCase);
+        bool canonical = string.Equals(entry.CanonicalPath, keyPath, StringComparison.OrdinalIgnoreCase);
+        if (!requested && !canonical)
+        {
+            return HashRank.None;
+        }
+
+        if (view is not null)
+        {
+            return requested ? HashRank.ViewRequested : HashRank.ViewCanonical;
+        }
+
+        return requested ? HashRank.PlainRequested : HashRank.PlainCanonical;
     }
 
     private static bool IsKeyNotFound(string? errorCode) =>

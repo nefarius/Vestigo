@@ -701,6 +701,105 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
     }
 
     [Fact]
+    public async Task Restore_RejectsCollidingDoubleColonKeyAndValueNamesAndSupportsStructuredJsonSelector()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        byte[] firstOriginal = [1, 0, 0, 0];
+        byte[] secondOriginal = [2, 0, 0, 0];
+        byte[] firstNow = [3, 0, 0, 0];
+        byte[] secondNow = [4, 0, 0, 0];
+        MemoryRegistry registry = new();
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part", "Tail::Flag", "REG_DWORD", firstOriginal);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "REG_DWORD", secondOriginal);
+        ConfigSnapshotManager manager = Manager(registry, Options(allow: true, @"HKLM\SOFTWARE\Contoso"));
+        Ok(await manager.CreateAsync(
+            "double-colon",
+            files: null,
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken,
+            registryValues:
+            [
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso\Part", "Tail::Flag", "64"),
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "64")
+            ]));
+
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part", "Tail::Flag", "REG_DWORD", firstNow);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "REG_DWORD", secondNow);
+
+        // Colliding :: selector must fail closed before any writes.
+        OperationResult<ConfigSnapshotRestoreResult> ambiguous = await manager.RestoreAsync(
+            "double-colon",
+            [@"HKLM\SOFTWARE\Contoso\Part::Tail::Flag::64"],
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken);
+        Assert.Equal("ambiguous_selector", ambiguous.ErrorCode);
+        Assert.Equal(firstNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part", "Tail::Flag").Data);
+        Assert.Equal(secondNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag").Data);
+
+        // Colliding :: key in expectedCurrentHashes must not match either entry.
+        ConfigSnapshotRestoreResult ambiguousHash = Ok(await manager.RestoreAsync(
+            "double-colon",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string>
+            {
+                [@"HKLM\SOFTWARE\Contoso\Part::Tail::Flag::64"] = Convert.ToHexString(SHA256.HashData(firstNow))
+            },
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        Assert.All(ambiguousHash.Items, entry => Assert.Equal("conflict", entry.Status));
+        Assert.Equal(firstNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part", "Tail::Flag").Data);
+        Assert.Equal(secondNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag").Data);
+
+        // Structured JSON selector disambiguates both paths and expectedCurrentHashes cleanly.
+        const string secondSelector = """{"path":"HKLM\\SOFTWARE\\Contoso\\Part::Tail","valueName":"Flag","view":"64"}""";
+        ConfigSnapshotRestoreResult structured = Ok(await manager.RestoreAsync(
+            "double-colon",
+            [secondSelector],
+            expectedCurrentHashes: new Dictionary<string, string>
+            {
+                [secondSelector] = Convert.ToHexString(SHA256.HashData(secondNow))
+            },
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        ConfigSnapshotRestoreItem restored = Assert.Single(structured.Items);
+        Assert.Equal("restored", restored.Status);
+        Assert.Equal("Flag", restored.ValueName);
+        Assert.Equal(firstNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part", "Tail::Flag").Data);
+        Assert.Equal(secondOriginal, registry.Read(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag").Data);
+
+        // When only the key with '::' is captured, the :: selector resolves uniquely.
+        Ok(await manager.CreateAsync(
+            "double-colon-single",
+            files: null,
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken,
+            registryValues:
+            [
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "64")
+            ]));
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "REG_DWORD", secondNow);
+        ConfigSnapshotRestoreResult unique = Ok(await manager.RestoreAsync(
+            "double-colon-single",
+            [@"HKLM\SOFTWARE\Contoso\Part::Tail::Flag::64"],
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        Assert.Equal("restored", Assert.Single(unique.Items).Status);
+        Assert.Equal(secondOriginal, registry.Read(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag").Data);
+    }
+
+    [Fact]
     public async Task Restore_TreatsAMissingKeyAsUnchangedWhenTheValueWasAbsent()
     {
         CancellationToken cancellationToken = TestContext.Current.CancellationToken;

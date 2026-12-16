@@ -1583,15 +1583,34 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 }
             }
 
-            if (TryParseRegistrySelector(path, out string keyPath, out string valueName, out string? selectorView))
+            if (TryParseStructuredRegistrySelector(path, out string structuredKey, out string structuredValue, out string? structuredView))
             {
                 foreach (SnapshotRegistryEntry candidate in registry)
                 {
-                    if (!RegistrySelectorMatches(candidate, keyPath, valueName, selectorView))
+                    if (!RegistrySelectorMatches(candidate, structuredKey, structuredValue, structuredView))
                     {
                         continue;
                     }
 
+                    matched = true;
+                    if (!values.Contains(candidate))
+                    {
+                        values.Add(candidate);
+                    }
+                }
+            }
+            else if (TryParseExplicitRegistryCandidates(path, out List<RegistrySelectorCandidate> explicitCandidates))
+            {
+                List<SnapshotRegistryEntry> explicitMatches = MatchExplicitRegistryCandidates(explicitCandidates, registry, out bool explicitAmbiguous);
+                if (explicitAmbiguous)
+                {
+                    return Fail<SnapshotSelection>(
+                        "ambiguous_selector",
+                        $"Registry selector '{path}' matches more than one value because a key or value name contains '::'. Use a JSON selector such as {{\"path\":\"...\",\"valueName\":\"...\",\"view\":\"64\"}}.");
+                }
+
+                foreach (SnapshotRegistryEntry candidate in explicitMatches)
+                {
                     matched = true;
                     if (!values.Contains(candidate))
                     {
@@ -1652,18 +1671,127 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         && (string.Equals(entry.RequestedPath, keyPath, StringComparison.OrdinalIgnoreCase)
             || string.Equals(entry.CanonicalPath, keyPath, StringComparison.OrdinalIgnoreCase));
 
+    private readonly record struct RegistrySelectorCandidate(string KeyPath, string ValueName, string? View);
+
+    /// <summary>
+    ///     Parses an unambiguous JSON registry selector:
+    ///     <c>{"path":"HKLM\\SOFTWARE\\...","valueName":"...","view":"64"}</c> (<c>valueName</c> and <c>view</c> are optional).
+    /// </summary>
+    private static bool TryParseStructuredRegistrySelector(string path, out string keyPath, out string valueName, out string? view)
+    {
+        keyPath = string.Empty;
+        valueName = string.Empty;
+        view = null;
+        if (path.Length < 2 || path[0] != '{' || path[^1] != '}')
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(path);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            string? parsedPath = null;
+            string parsedValueName = string.Empty;
+            string? parsedView = null;
+            foreach (JsonProperty property in document.RootElement.EnumerateObject())
+            {
+                if (string.Equals(property.Name, "path", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (property.Value.ValueKind != JsonValueKind.String)
+                    {
+                        return false;
+                    }
+
+                    parsedPath = property.Value.GetString();
+                }
+                else if (string.Equals(property.Name, "valueName", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (property.Value.ValueKind == JsonValueKind.Null)
+                    {
+                        parsedValueName = string.Empty;
+                    }
+                    else if (property.Value.ValueKind == JsonValueKind.String)
+                    {
+                        parsedValueName = property.Value.GetString() ?? string.Empty;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                }
+                else if (string.Equals(property.Name, "view", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (property.Value.ValueKind == JsonValueKind.Null)
+                    {
+                        parsedView = null;
+                    }
+                    else if (property.Value.ValueKind == JsonValueKind.String)
+                    {
+                        string? rawView = property.Value.GetString()?.Trim();
+                        if (string.IsNullOrEmpty(rawView))
+                        {
+                            parsedView = null;
+                        }
+                        else if (string.Equals(rawView, "32", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(rawView, "registry32", StringComparison.OrdinalIgnoreCase))
+                        {
+                            parsedView = "32";
+                        }
+                        else if (string.Equals(rawView, "64", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(rawView, "registry64", StringComparison.OrdinalIgnoreCase))
+                        {
+                            parsedView = "64";
+                        }
+                        else
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            if (string.IsNullOrEmpty(parsedPath))
+            {
+                return false;
+            }
+
+            keyPath = parsedPath;
+            valueName = parsedValueName;
+            view = parsedView;
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>
     ///     Accepts <c>keyPath::valueName</c>, <c>keyPath::valueName::32</c>, <c>keyPath::valueName::64</c>,
     ///     or <c>32:keyPath::valueName</c> / <c>64:keyPath::valueName</c>. An empty value name is the default value,
     ///     so <c>keyPath::::32</c> selects that default in view 32. A value literally named <c>::32</c> is
     ///     <c>keyPath::::32::32</c> or <c>32:keyPath::::32</c>.
+    ///     Enumerates every <c>::</c> split point so keys containing <c>::</c> can be matched and collisions with
+    ///     value names containing <c>::</c> are detected before any write.
     /// </summary>
-    private static bool TryParseRegistrySelector(string path, out string keyPath, out string valueName, out string? view)
+    private static bool TryParseExplicitRegistryCandidates(string path, out List<RegistrySelectorCandidate> candidates)
     {
-        keyPath = string.Empty;
-        valueName = string.Empty;
-        view = null;
+        candidates = [];
         string text = path;
+        string? view = null;
         if (text.Contains("::", StringComparison.Ordinal)
             && text.Length > 3
             && text[2] == ':'
@@ -1674,23 +1802,56 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             text = text[3..];
         }
 
-        int split = text.IndexOf("::", StringComparison.Ordinal);
-        if (split <= 0)
+        if (view is null
+            && TrySplitExplicitView(text, out string withoutSuffix, out string suffixView)
+            && withoutSuffix.Contains("::", StringComparison.Ordinal))
         {
-            return false;
-        }
-
-        keyPath = text[..split];
-        string rest = text[(split + 2)..];
-        if (view is null && TrySplitExplicitView(rest, out string bareName, out string suffixView))
-        {
-            valueName = bareName;
+            text = withoutSuffix;
             view = suffixView;
-            return true;
         }
 
-        valueName = rest;
-        return keyPath.Length > 0;
+        int searchFrom = 1;
+        while (searchFrom < text.Length)
+        {
+            int split = text.IndexOf("::", searchFrom, StringComparison.Ordinal);
+            if (split < 0)
+            {
+                break;
+            }
+
+            candidates.Add(new RegistrySelectorCandidate(text[..split], text[(split + 2)..], view));
+            searchFrom = split + 1;
+        }
+
+        return candidates.Count > 0;
+    }
+
+    private static List<SnapshotRegistryEntry> MatchExplicitRegistryCandidates(
+        IReadOnlyList<RegistrySelectorCandidate> candidates,
+        IReadOnlyList<SnapshotRegistryEntry> registry,
+        out bool ambiguous)
+    {
+        List<SnapshotRegistryEntry> matches = [];
+        HashSet<string> identities = new(StringComparer.OrdinalIgnoreCase);
+        foreach (RegistrySelectorCandidate candidate in candidates)
+        {
+            foreach (SnapshotRegistryEntry entry in registry)
+            {
+                if (!RegistrySelectorMatches(entry, candidate.KeyPath, candidate.ValueName, candidate.View))
+                {
+                    continue;
+                }
+
+                identities.Add(entry.CanonicalPath + "\0" + entry.ValueName);
+                if (!matches.Contains(entry))
+                {
+                    matches.Add(entry);
+                }
+            }
+        }
+
+        ambiguous = identities.Count > 1;
+        return matches;
     }
 
     /// <summary>
