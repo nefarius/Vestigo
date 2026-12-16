@@ -195,6 +195,17 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
 
             if (!existed)
             {
+                // A prepared file that is no longer at this path must not be treated as a fresh create.
+                // Publishing here would report success while the restricted original remains elsewhere.
+                if (confirmPreparedTarget is not null)
+                {
+                    string? preparedDenial = confirmPreparedTarget();
+                    if (preparedDenial is not null)
+                    {
+                        return Fail("conflict", preparedDenial);
+                    }
+                }
+
                 try
                 {
                     File.Move(temp, target, overwrite: false);

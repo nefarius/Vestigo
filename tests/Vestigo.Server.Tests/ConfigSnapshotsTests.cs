@@ -897,6 +897,51 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Assert.Empty(Ok(manager.List()));
     }
 
+    private static void SkipIfLinuxRenameIsNotDenied(string directory)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string probe = Path.Combine(directory, ".vestigo-rename-probe");
+        string moved = probe + ".moved";
+        File.WriteAllBytes(probe, "probe"u8.ToArray());
+        UnixFileMode mode = File.GetUnixFileMode(directory);
+        File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        bool denied;
+        try
+        {
+            try
+            {
+                File.Move(probe, moved);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+
+            denied = File.Exists(probe) && !File.Exists(moved);
+        }
+        finally
+        {
+            File.SetUnixFileMode(directory, mode);
+            if (File.Exists(moved))
+            {
+                File.Delete(moved);
+            }
+
+            if (File.Exists(probe))
+            {
+                File.Delete(probe);
+            }
+        }
+
+        if (!denied)
+        {
+            Assert.Skip("This process can rename a file in a directory without write permission.");
+        }
+    }
+
     private static string[] DottedReplacingBackups(string store) =>
         Directory.GetDirectories(store, ".replacing-*")
             .Where(path => Path.GetFileName(path).StartsWith(".replacing-cfg.-", StringComparison.OrdinalIgnoreCase))
@@ -1084,6 +1129,7 @@ public sealed class ConfigSnapshotsTests : IDisposable
         // Replace throws, and the target cannot be renamed aside, so deployment fails after the
         // live ACL was narrowed. Linux does not honor FileShare.None as a rename lock.
         string directory = Path.GetDirectoryName(file)!;
+        SkipIfLinuxRenameIsNotDenied(directory);
         UnixFileMode directoryMode = OperatingSystem.IsWindows()
             ? UnixFileMode.None
             : File.GetUnixFileMode(directory);
@@ -1177,6 +1223,7 @@ public sealed class ConfigSnapshotsTests : IDisposable
         };
 
         string directory = Path.GetDirectoryName(file)!;
+        SkipIfLinuxRenameIsNotDenied(directory);
         UnixFileMode directoryMode = OperatingSystem.IsWindows()
             ? UnixFileMode.None
             : File.GetUnixFileMode(directory);
@@ -2200,6 +2247,61 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Assert.Contains("no longer the temporary restriction", item.Error);
         Assert.Equal("modified-secret", File.ReadAllText(file));
         Assert.Equal(tightenedSddl, _acl.ReadSddl(file));
+    }
+
+    [Fact]
+    public async Task Restore_WithRestorePermissions_DoesNotPublishWhenThePreparedFileIsRenamedAway()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-renamed-away",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        byte[] modified = "modified-secret"u8.ToArray();
+        File.WriteAllBytes(file, modified);
+        _acl.Set("secret.txt", widenedSddl);
+        string moved = file + ".moved";
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        FileDeployer deployer = new(new FakeRebootScheduler())
+        {
+            BeforeCommit = () => File.Move(file, moved)
+        };
+        using ConfigSnapshotManager manager = new(options, new RootPolicy(options), deployer, _acl, _store, _clock);
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "sec-renamed-away",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string> { [Alias("secret.txt")] = Sha(modified) },
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("conflict", item.Status);
+        Assert.Contains("changed after its permissions were prepared", item.Error);
+        Assert.False(File.Exists(file));
+        Assert.Equal("modified-secret", File.ReadAllText(moved));
+    }
+
+    [Fact]
+    public void AclComparison_IgnoresAutoInheritFlagsButNotProtectionOrAces()
+    {
+        WindowsFileAclStore store = new();
+        Assert.True(store.SameDiscretionaryAcl("D:PAI(A;;FA;;;SY)", "D:P(A;;FA;;;SY)"));
+        Assert.True(store.SameDiscretionaryAcl("D:PARAI(A;;FA;;;SY)(A;;FA;;;BA)", "D:P(A;;FA;;;SY)(A;;FA;;;BA)"));
+        Assert.False(store.SameDiscretionaryAcl("D:AI(A;;FA;;;SY)", "D:P(A;;FA;;;SY)"));
+        Assert.False(store.SameDiscretionaryAcl("D:PAI(A;;FA;;;WD)", "D:P(A;;FA;;;SY)"));
     }
 
     [Fact]

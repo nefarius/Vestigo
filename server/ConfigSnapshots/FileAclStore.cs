@@ -367,6 +367,8 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
 
     private static bool DaclTextMatches(string? left, string? right)
     {
+        left = WithoutAutoInherit(left);
+        right = WithoutAutoInherit(right);
         if (string.Equals(left?.Trim(), right?.Trim(), StringComparison.OrdinalIgnoreCase))
         {
             return true;
@@ -379,11 +381,58 @@ public sealed partial class WindowsFileAclStore : IFileAclStore
             return false;
         }
 
-        string? canonicalLeft = CanonicalDaclSddl(left);
-        string? canonicalRight = CanonicalDaclSddl(right);
+        string? canonicalLeft = WithoutAutoInherit(CanonicalDaclSddl(left));
+        string? canonicalRight = WithoutAutoInherit(CanonicalDaclSddl(right));
         return canonicalLeft is not null
             && canonicalRight is not null
             && string.Equals(canonicalLeft, canonicalRight, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    ///     Drops <c>SE_DACL_AUTO_INHERITED</c> and <c>SE_DACL_AUTO_INHERIT_REQ</c> from the DACL control flags.
+    ///     A protected write can leave those flags set on an inherited file. ACE entries and the protection flag stay.
+    /// </summary>
+    private static string? WithoutAutoInherit(string? sddl)
+    {
+        if (string.IsNullOrWhiteSpace(sddl))
+        {
+            return sddl;
+        }
+
+        int marker = sddl.IndexOf("D:", StringComparison.Ordinal);
+        if (marker < 0)
+        {
+            return sddl;
+        }
+
+        int flags = marker + 2;
+        int open = sddl.IndexOf('(', flags);
+        if (open < 0)
+        {
+            return sddl;
+        }
+
+        string control = StripAutoInheritFlags(sddl[flags..open]);
+        return string.Concat(sddl.AsSpan(0, flags), control, sddl.AsSpan(open));
+    }
+
+    private static string StripAutoInheritFlags(string flags)
+    {
+        System.Text.StringBuilder kept = new(flags.Length);
+        for (int i = 0; i < flags.Length; i++)
+        {
+            if (i + 1 < flags.Length
+                && flags[i] == 'A'
+                && (flags[i + 1] == 'I' || flags[i + 1] == 'R'))
+            {
+                i++;
+                continue;
+            }
+
+            kept.Append(flags[i]);
+        }
+
+        return kept.ToString();
     }
 
     /// <summary>
