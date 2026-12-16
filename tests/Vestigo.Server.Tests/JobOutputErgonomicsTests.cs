@@ -305,6 +305,61 @@ public class JobOutputErgonomicsTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadOutputAsync_LineRangeWaitsUntilSkippedIncompleteCharacterArrives()
+    {
+        JobManager jobs = CreateJobs();
+        TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource finishCharacter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        string id = await Start(jobs, async (context, token) =>
+        {
+            context.UseDirectSpools();
+            await AppendSpoolAsync(context.StdoutPath, "one\n", token);
+            await AppendSpoolBytesAsync(context.StdoutPath, [0xE2, 0x82], token);
+            ready.TrySetResult();
+            await finishCharacter.Task.WaitAsync(token);
+            await AppendSpoolBytesAsync(context.StdoutPath, [0xAC], token);
+            context.PulseOutput();
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        });
+
+        try
+        {
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            Task<JobOutputPage> pending = Read(
+                jobs,
+                id,
+                stream: "stdout",
+                startLine: 2,
+                lineCount: 1,
+                waitSeconds: 8);
+            await Task.Delay(200, Cancel);
+            Assert.False(pending.IsCompleted);
+
+            finishCharacter.TrySetResult();
+            JobOutputPage page = await pending.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            long incompleteAt = Encoding.UTF8.GetByteCount("one\n");
+
+            Assert.Equal("\u20AC", page.Text);
+            Assert.DoesNotContain('\uFFFD', page.Text);
+            Assert.Equal(incompleteAt, page.StartOffset);
+            Assert.Equal(incompleteAt + Encoding.UTF8.GetByteCount("\u20AC"), page.NextOffset);
+            Assert.Equal(Encoding.UTF8.GetByteCount("\u20AC"), page.ReturnedBytes);
+            Assert.Equal(page.StartOffset + page.ReturnedBytes, page.NextOffset);
+            Assert.Equal(1, page.LineCount);
+            Assert.Equal(2, page.LineStart);
+            Assert.False(page.Completed);
+            Assert.Equal("running", page.JobStateName);
+            Assert.Equal("stdout", page.Stream);
+        }
+        finally
+        {
+            finishCharacter.TrySetResult();
+            jobs.Cancel(id);
+        }
+    }
+
+    [Fact]
     public async Task ReadOutputAsync_FinishedJobEmitsTrailingInvalidUtf8()
     {
         JobManager jobs = CreateJobs();
@@ -385,6 +440,57 @@ public class JobOutputErgonomicsTests : IDisposable
         Assert.Equal("stdout", page.Stream);
         Assert.DoesNotContain("one", page.Text, StringComparison.Ordinal);
         Assert.DoesNotContain("four", page.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ReadOutputAsync_LineRangeReportsOffsetsFromTheFirstCapturedByte()
+    {
+        const string text = "one\ntwo\nthree\n";
+        const string slice = "one\ntwo\n";
+        JobManager jobs = CreateJobs();
+        string id = await Start(jobs, (context, _) =>
+        {
+            context.WriteStdout(text);
+            return Task.FromResult(0);
+        });
+        await AwaitJob(jobs, id);
+
+        JobOutputPage page = await Read(jobs, id, stream: "stdout", startLine: 1, lineCount: 2);
+        int sliceBytes = Encoding.UTF8.GetByteCount(slice);
+
+        Assert.Equal(slice, page.Text);
+        Assert.Equal(0L, page.StartOffset);
+        Assert.Equal(sliceBytes, page.ReturnedBytes);
+        Assert.Equal(page.StartOffset + page.ReturnedBytes, page.NextOffset);
+        Assert.Equal((long)sliceBytes, page.NextOffset);
+        Assert.Equal(Encoding.UTF8.GetByteCount(text), page.TotalBytes);
+        Assert.Equal(2, page.LineCount);
+        Assert.Equal(1, page.LineStart);
+        Assert.Equal("stdout", page.Stream);
+    }
+
+    [Fact]
+    public async Task ReadOutputAsync_LineRangeCountsLinesAfterBudgetUtf8Trim()
+    {
+        const string text = "one\n\u20ACX";
+        JobManager jobs = CreateJobs();
+        string id = await Start(jobs, (context, _) =>
+        {
+            context.WriteStdout(text);
+            return Task.FromResult(0);
+        });
+        await AwaitJob(jobs, id);
+
+        JobOutputPage page = await Read(jobs, id, limit: 5, stream: "stdout", startLine: 1);
+
+        Assert.Equal("one\n", page.Text);
+        Assert.DoesNotContain('\uFFFD', page.Text);
+        Assert.DoesNotContain('\u20AC', page.Text);
+        Assert.Equal(1, page.LineCount);
+        Assert.Equal(4, page.ReturnedBytes);
+        Assert.Equal(0L, page.StartOffset);
+        Assert.Equal(4L, page.NextOffset);
+        Assert.Equal("succeeded", page.JobStateName);
     }
 
     [Fact]

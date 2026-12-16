@@ -598,15 +598,15 @@ public sealed class JobManager : BackgroundService
             return page;
         }
 
-        // Progress is NextOffset, not TotalBytes. A running job that reached the live end
-        // withholds a trailing incomplete UTF-8 sequence, so TotalBytes is already ahead
-        // while NextOffset has not moved. Waiting here avoids a tight poll until the
-        // process writes the rest of the character, or the job finishes.
+        // Progress is returned bytes. A line-range read can skip earlier lines and withhold
+        // a trailing incomplete UTF-8 sequence, so NextOffset moves while ReturnedBytes stays
+        // 0. A running byte read at the live end does the same. Waiting here avoids a tight
+        // poll until the process writes the rest of the character, or the job finishes.
         // Bytes that land after the subscription are copied by the read above and can
-        // complete that same wait without moving NextOffset. Re-arm before the confirming
+        // complete that same wait without returning text. Re-arm before the confirming
         // read so a write during that read is still observed, then wait only on a signal
         // that this read did not raise itself.
-        while (live.State == JobState.Running && offset >= first.NextOffset && ready.IsCompletedSuccessfully)
+        while (live.State == JobState.Running && first.ReturnedBytes == 0 && ready.IsCompletedSuccessfully)
         {
             ready = live.Context.WaitForOutputAsync(cancellationToken);
             page = ReadOutput(id, offset, limit, stream, fromEnd, startLine, lineCount);
@@ -618,7 +618,7 @@ public sealed class JobManager : BackgroundService
             first = confirmed;
         }
 
-        if (live.State != JobState.Running || offset < first.NextOffset)
+        if (live.State != JobState.Running || first.ReturnedBytes > 0)
         {
             return page;
         }
@@ -705,6 +705,25 @@ public sealed class JobManager : BackgroundService
         byte lead = buffer[index];
         int expected = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
         return continuation + 1 < expected ? index : length;
+    }
+
+    private static int CountRetainedLines(ReadOnlySpan<byte> data)
+    {
+        int lines = 0;
+        for (int index = 0; index < data.Length; index++)
+        {
+            if (data[index] == (byte)'\n')
+            {
+                lines++;
+            }
+        }
+
+        if (data.Length > 0 && data[data.Length - 1] != (byte)'\n')
+        {
+            lines++;
+        }
+
+        return lines;
     }
 
     private static OperationResult<JobOutputPage>? ValidateRead(string stream, long offset, bool fromEnd, int? startLine, int? lineCount)
@@ -813,7 +832,8 @@ public sealed class JobManager : BackgroundService
         int line = 1;
         int totalLines = 0;
         int taken = 0;
-        long windowStart = total;
+        // Negative until the first captured byte. Later lines must not move it.
+        long windowStart = -1;
         bool lineOpen = false;
         bool capturing = false;
         bool capturedAny = false;
@@ -853,7 +873,7 @@ public sealed class JobManager : BackgroundService
                     }
                     else
                     {
-                        if (!capturedAny)
+                        if (windowStart < 0)
                         {
                             windowStart = at;
                         }
@@ -880,16 +900,10 @@ public sealed class JobManager : BackgroundService
             position += read;
         }
 
-        bool openLineCaptured = capturedAny;
-        if (capturedAny)
-        {
-            taken++;
-        }
-
         byte[] data = window.ToArray();
         int safe = data.Length;
-        // readEnd is the first byte after the retained slice. It equals the live length
-        // when this range consumed the spool through the current end.
+        // readEnd is the first byte after the captured slice. windowStart is the first
+        // captured byte, so this equals the live length when the range reached the end.
         long readEnd = data.Length == 0 ? total : windowStart + data.Length;
         bool withholdLiveTail = !finished && readEnd == total;
         if (budgetFull || withholdLiveTail)
@@ -904,16 +918,9 @@ public sealed class JobManager : BackgroundService
             }
         }
 
-        if (withholdLiveTail && safe < data.Length && openLineCaptured)
-        {
-            // The trimmed suffix is the incomplete tail of the open line. Drop that line
-            // when none of its bytes remain, so LineCount matches the retained slice.
-            bool openLineFullyWithheld = safe == 0 || data[safe - 1] == (byte)'\n';
-            if (openLineFullyWithheld)
-            {
-                taken--;
-            }
-        }
+        // Capture counts the line before UTF-8 trimming. A live tail and a budget cut
+        // can both drop that trailing incomplete sequence, so count the bytes returned.
+        taken = CountRetainedLines(data.AsSpan(0, safe));
 
         string text = Encoding.UTF8.GetString(data, 0, safe);
         // An empty capture starts at the live end. A withheld tail still starts at the
