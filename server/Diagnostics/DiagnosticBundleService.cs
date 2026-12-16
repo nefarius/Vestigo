@@ -33,7 +33,7 @@ public interface IDiagnosticScreenshotSource
     Task<OperationResult<byte[]>> CaptureAsync(
         string? display,
         string? windowHandle,
-        string stagingDirectory,
+        DirectoryInfo stagingDirectory,
         CancellationToken cancellationToken);
 }
 
@@ -811,7 +811,11 @@ public sealed class DiagnosticBundleService
             return;
         }
 
-        OperationResult<byte[]> captured = await _screenshots.CaptureAsync(request.Display, request.WindowHandle, directory, cancellationToken).ConfigureAwait(false);
+        OperationResult<byte[]> captured = await _screenshots.CaptureAsync(
+            request.Display,
+            request.WindowHandle,
+            new DirectoryInfo(directory),
+            cancellationToken).ConfigureAwait(false);
         if (!captured.Success || captured.Value is not { Length: > 0 })
         {
             items.Add(Item(path, "screenshot", "failed", 0, null, 0, captured.ErrorCode ?? "screenshot_failed"));
@@ -1312,13 +1316,14 @@ public sealed class DiagnosticBundleService
         public async Task<OperationResult<byte[]>> CaptureAsync(
             string? display,
             string? windowHandle,
-            string stagingDirectory,
+            DirectoryInfo stagingDirectory,
             CancellationToken cancellationToken)
         {
             string target = !string.IsNullOrWhiteSpace(windowHandle)
                 ? ScreenCaptureTarget.Window
                 : !string.IsNullOrWhiteSpace(display) ? ScreenCaptureTarget.Display : ScreenCaptureTarget.Desktop;
-            string pngPath = Path.Combine(stagingDirectory, ".vestigo-bundle-" + Guid.NewGuid().ToString("N") + ".png");
+            string fileName = ".vestigo-bundle-" + Guid.NewGuid().ToString("N") + ".png";
+            string pngPath = Path.Join(stagingDirectory.FullName, fileName);
             try
             {
                 ScreenCaptureRequest request = new(

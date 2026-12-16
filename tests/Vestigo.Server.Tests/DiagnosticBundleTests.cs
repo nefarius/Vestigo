@@ -1834,7 +1834,7 @@ public sealed class DiagnosticBundleTests : IDisposable
 
     private sealed class FakeShots(byte[] png) : IDiagnosticScreenshotSource
     {
-        public Task<OperationResult<byte[]>> CaptureAsync(string? display, string? windowHandle, string stagingDirectory, CancellationToken cancellationToken) =>
+        public Task<OperationResult<byte[]>> CaptureAsync(string? display, string? windowHandle, DirectoryInfo stagingDirectory, CancellationToken cancellationToken) =>
             Task.FromResult(OperationResult<byte[]>.Ok(png));
     }
 }
