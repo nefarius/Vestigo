@@ -2,6 +2,8 @@ using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 using Microsoft.Extensions.Logging.Abstractions;
@@ -218,6 +220,122 @@ public sealed class DiagnosticBundleTests : IDisposable
         Assert.Equal("Authorization: Bearer [REDACTED]", parsed["message"]!.GetValue<string>());
         Assert.Equal("Authorization: Basic [REDACTED]", parsed["note"]!.GetValue<string>());
         Assert.Equal("X-API-Key: [REDACTED]", parsed["header"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void Redactor_RedactsSecretKeysWithIdentifierAffixes()
+    {
+        AssertAssignment("DB_PASSWORD=dummy-val-1", "DB_PASSWORD=[REDACTED]");
+        AssertAssignment("STRIPE_API_KEY=dummy-val-1", "STRIPE_API_KEY=[REDACTED]");
+        AssertAssignment("PASSWORD_FILE=dummy-val-1", "PASSWORD_FILE=[REDACTED]");
+        AssertAssignment("export DB_PASSWORD=dummy-val-1", "export DB_PASSWORD=[REDACTED]");
+
+        AssertJsonProperty("""{"authToken":"dummy-val-1"}""", "authToken");
+        AssertJsonProperty("""{"accessToken":"dummy-val-1"}""", "accessToken");
+        AssertJsonProperty("""{"dbPassword":"dummy-val-1"}""", "dbPassword");
+        AssertJsonProperty("""{"stripe_api_key":"dummy-val-1"}""", "stripe_api_key");
+        AssertJsonProperty("""{"tokenValue":"dummy-val-1"}""", "tokenValue");
+        AssertJsonProperty("""{"dbPasswordHash":"dummy-val-1"}""", "dbPasswordHash");
+
+        static void AssertAssignment(string input, string expected)
+        {
+            EvidenceRedaction redacted = EvidenceRedactor.Redact(input);
+            Assert.Equal(1, redacted.RedactionCount);
+            Assert.Equal(expected, redacted.RedactedText);
+            Assert.DoesNotContain("dummy-val-1", redacted.RedactedText, StringComparison.Ordinal);
+        }
+
+        static void AssertJsonProperty(string json, string property)
+        {
+            EvidenceRedaction redacted = EvidenceRedactor.Redact(json);
+            Assert.Equal(1, redacted.RedactionCount);
+            Assert.DoesNotContain("dummy-val-1", redacted.RedactedText, StringComparison.Ordinal);
+            JsonNode parsed = JsonNode.Parse(redacted.RedactedText)!;
+            Assert.Equal(EvidenceRedactor.Marker, parsed[property]!.GetValue<string>());
+        }
+    }
+
+    [Fact]
+    public async Task Redactor_RedactsJsonEscapedLiteralsInServiceSoftwareAndEventEntries()
+    {
+        const string literal = """amp&plus+apos'quot"end""";
+        string strict = JsonEncodedText.Encode(literal).ToString();
+        string relaxed = JsonEncodedText.Encode(literal, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString();
+        Assert.Contains("\\u0026", strict, StringComparison.Ordinal);
+        Assert.Contains("\\u002B", strict, StringComparison.Ordinal);
+        Assert.Contains("\\u0027", strict, StringComparison.Ordinal);
+        Assert.Contains("\\u0022", strict, StringComparison.Ordinal);
+        Assert.Equal("""amp&plus+apos'quot\"end""", relaxed);
+
+        EvidenceRedaction plain = EvidenceRedactor.Redact("note " + literal + " end", [literal]);
+        Assert.Equal("note " + EvidenceRedactor.Marker + " end", plain.RedactedText);
+        Assert.Equal(1, plain.RedactionCount);
+
+        string strictService = "{\"name\":\"Fixture\",\"displayName\":\"" + strict + "\"}";
+        EvidenceRedaction strictRedacted = EvidenceRedactor.Redact(strictService, [literal]);
+        Assert.DoesNotContain(strict, strictRedacted.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(literal, strictRedacted.RedactedText, StringComparison.Ordinal);
+        JsonNode strictParsed = JsonNode.Parse(strictRedacted.RedactedText)!;
+        Assert.Equal(EvidenceRedactor.Marker, strictParsed["displayName"]!.GetValue<string>());
+
+        string relaxedEvent = "{\"message\":\"" + relaxed + "\"}";
+        EvidenceRedaction relaxedRedacted = EvidenceRedactor.Redact(relaxedEvent, [literal]);
+        Assert.DoesNotContain(relaxed, relaxedRedacted.RedactedText, StringComparison.Ordinal);
+        JsonNode relaxedParsed = JsonNode.Parse(relaxedRedacted.RedactedText)!;
+        Assert.Equal(EvidenceRedactor.Marker, relaxedParsed["message"]!.GetValue<string>());
+
+        List<string> capped = [];
+        for (int index = 0; index < EvidenceRedactor.MaxPatterns - 1; index++)
+        {
+            capped.Add("filler-" + index.ToString("00", System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        capped.Add(literal);
+        Assert.Equal(EvidenceRedactor.MaxPatterns, capped.Count);
+        string strictSoftware = "{\"name\":\"Bundle Fixture\",\"uninstallString\":\"" + strict + "\"}";
+        EvidenceRedaction cappedRedacted = EvidenceRedactor.Redact(strictSoftware, capped);
+        Assert.DoesNotContain(strict, cappedRedacted.RedactedText, StringComparison.Ordinal);
+        JsonNode cappedParsed = JsonNode.Parse(cappedRedacted.RedactedText)!;
+        Assert.Equal(EvidenceRedactor.Marker, cappedParsed["uninstallString"]!.GetValue<string>());
+
+        Harness harness = Create(
+            embeddedLiteral: literal,
+            softwarePublisher: "Amp & Plus + Apos'",
+            configure: options =>
+            {
+                options.Modules["Software"] = new ModuleSettings { Enabled = true };
+                options.Modules["Services"] = new ModuleSettings { Enabled = true };
+                options.Modules["EventLog"] = new ModuleSettings { Enabled = true };
+            });
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            includeSoftware: true,
+            includeServices: true,
+            eventLogs: [new DiagnosticEventLogSpec("Application")],
+            redactPatterns: [literal],
+            wait: 10);
+
+        Assert.True(result.Success, result.Error);
+        using ZipArchive archive = ZipFile.OpenRead(ZipPath());
+        string software = ReadEntry(archive, "system/software.json");
+        string services = ReadEntry(archive, "system/services.json");
+        string eventJson = ReadEntry(archive, "events/00-Application.json");
+        AssertRedactedEntry(software, "items", "uninstallString");
+        AssertRedactedEntry(services, "items", "displayName");
+        AssertRedactedEntry(eventJson, "events", "message");
+        Assert.Contains("Amp & Plus + Apos'", software, StringComparison.Ordinal);
+        Assert.DoesNotContain("\\u0026", software, StringComparison.Ordinal);
+        Assert.DoesNotContain("\\u002B", software, StringComparison.Ordinal);
+        Assert.DoesNotContain("\\u0027", software, StringComparison.Ordinal);
+
+        void AssertRedactedEntry(string json, string arrayName, string property)
+        {
+            Assert.DoesNotContain(literal, json, StringComparison.Ordinal);
+            Assert.DoesNotContain(relaxed, json, StringComparison.Ordinal);
+            Assert.DoesNotContain(strict, json, StringComparison.Ordinal);
+            JsonNode parsed = JsonNode.Parse(json)!;
+            Assert.Equal(EvidenceRedactor.Marker, parsed[arrayName]![0]![property]!.GetValue<string>());
+        }
     }
 
     [Fact]
@@ -875,7 +993,9 @@ public sealed class DiagnosticBundleTests : IDisposable
         bool link = true,
         Action<VestigoOptions>? configure = null,
         ISystemPlatform? platform = null,
-        IDiagnosticEventSource? events = null)
+        IDiagnosticEventSource? events = null,
+        string? embeddedLiteral = null,
+        string softwarePublisher = "Fixture")
     {
         VestigoOptions options = new()
         {
@@ -904,10 +1024,10 @@ public sealed class DiagnosticBundleTests : IDisposable
             issuer,
             capabilities: null,
             identity,
-            new FakeSoftware(),
-            new FakeServices(),
+            new FakeSoftware(embeddedLiteral ?? "password=hunter2", softwarePublisher),
+            new FakeServices(embeddedLiteral ?? "password=hunter2"),
             eventLogs: null,
-            events ?? new FakeEvents(),
+            events ?? new FakeEvents(message: embeddedLiteral),
             desktop: null,
             new FakeShots(Png("password=hunter2")),
             NullLogger<DiagnosticBundleService>.Instance);
@@ -1013,7 +1133,7 @@ public sealed class DiagnosticBundleTests : IDisposable
         public void WriteUac(UacSettings settings) { }
     }
 
-    private sealed class FakeSoftware : ISoftwareInventory
+    private sealed class FakeSoftware(string uninstall = "password=hunter2", string publisher = "Fixture") : ISoftwareInventory
     {
         public IReadOnlyList<InstalledSoftware> List() =>
         [
@@ -1022,11 +1142,11 @@ public sealed class DiagnosticBundleTests : IDisposable
                 "{fixture}",
                 "Bundle Fixture",
                 "1.0",
-                "Fixture",
+                publisher,
                 null,
                 null,
                 null,
-                "password=hunter2",
+                uninstall,
                 null,
                 null,
                 1,
@@ -1042,11 +1162,11 @@ public sealed class DiagnosticBundleTests : IDisposable
         ];
     }
 
-    private sealed class FakeServices : IServiceControl
+    private sealed class FakeServices(string displayName = "password=hunter2") : IServiceControl
     {
         public IReadOnlyList<ServiceInfo> List(ServiceKind kind) =>
         [
-            new ServiceInfo("Fixture", "password=hunter2", "win32", "WIN32_OWN_PROCESS", "running", "auto", @"C:\fixture.exe", "LocalSystem", [])
+            new ServiceInfo("Fixture", displayName, "win32", "WIN32_OWN_PROCESS", "running", "auto", @"C:\fixture.exe", "LocalSystem", [])
         ];
 
         public ServiceInfo? Get(string name) => null;
@@ -1056,12 +1176,12 @@ public sealed class DiagnosticBundleTests : IDisposable
         public void SetStartType(string name, ServiceStartType startType) { }
     }
 
-    private sealed class FakeEvents(bool truncated = false, bool scanLimitReached = false) : IDiagnosticEventSource
+    private sealed class FakeEvents(bool truncated = false, bool scanLimitReached = false, string? message = null) : IDiagnosticEventSource
     {
         public OperationResult<EventQueryResult> Query(DiagnosticEventLogSpec spec, CancellationToken cancellationToken) =>
             OperationResult<EventQueryResult>.Ok(new EventQueryResult(
                 "*",
-                [new EventEntry(1, "Fixture", "Error", DateTimeOffset.UnixEpoch, 10, "HOST", 4, "Authorization: Bearer abc.def", null)],
+                [new EventEntry(1, "Fixture", "Error", DateTimeOffset.UnixEpoch, 10, "HOST", 4, message ?? "Authorization: Bearer abc.def", null)],
                 truncated,
                 scanLimitReached));
     }

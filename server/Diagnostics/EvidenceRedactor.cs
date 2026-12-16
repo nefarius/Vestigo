@@ -1,4 +1,6 @@
 using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace Vestigo.Diagnostics;
@@ -22,6 +24,9 @@ public static class EvidenceRedactor
     private const string KeyName =
         "password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|connection[_-]?string|private[_-]?key";
 
+    /// <summary>Identifier characters that may sit before or after <see cref="KeyName"/>. The hyphen stays at the end so it is literal.</summary>
+    private const string KeyAffix = "[A-Za-z0-9_.-]*";
+
     private const string UnquotedSecret = @"[^\s""',;}\]]+";
 
     private static readonly Regex Bearer = Compile(
@@ -34,13 +39,13 @@ public static class EvidenceRedactor
         $@"(?i)(?<prefix>\b(?:X-API-Key|Api-Key|ApiKey)[ \t]{{0,16}}[:=][ \t]{{0,16}})(?<secret>""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|{UnquotedSecret})");
 
     private static readonly Regex JsonSecret = Compile(
-        $@"(?i)(?<prefix>""(?:{KeyName})""\s*:\s*)(?<secret>""(?:[^""\\]|\\.)*""|[^,\r\n}}]+)");
+        $@"(?i)(?<prefix>""{KeyAffix}(?:{KeyName}){KeyAffix}""\s*:\s*)(?<secret>""(?:[^""\\]|\\.)*""|[^,\r\n}}]+)");
 
     private static readonly Regex ConnectionSecret = Compile(
         $@"(?i)(?<prefix>\b(?:Password|Pwd)[ \t]{{0,16}}=[ \t]{{0,16}})(?<secret>""[^""]*""|'[^']*'|[^;\r\n""']+)");
 
     private static readonly Regex AssignmentSecret = Compile(
-        $@"(?im)(?<prefix>^[ \t]{{0,32}}(?:export[ \t]+){{0,1}}[""']?(?:{KeyName})[""']?[ \t]{{0,16}}[=:][ \t]{{0,16}})(?<secret>""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|\S+)");
+        $@"(?im)(?<prefix>^[ \t]{{0,32}}(?:export[ \t]+){{0,1}}[""']?{KeyAffix}(?:{KeyName}){KeyAffix}[""']?[ \t]{{0,16}}[=:][ \t]{{0,16}})(?<secret>""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|\S+)");
 
     /// <summary>True for a PNG signature or a buffer that contains a NUL in the first 8 KiB.</summary>
     public static bool IsBinary(ReadOnlySpan<byte> data) => HasPngSignature(data) || ContainsNul(data);
@@ -135,6 +140,8 @@ public static class EvidenceRedactor
     ///     Replaces every caller literal in one left-to-right scan of <paramref name="text"/>.
     ///     Each input character is consumed at most once. At a given offset the longest literal wins.
     ///     Text inserted for a match, including <see cref="Marker"/>, is never searched.
+    ///     Each accepted caller literal also contributes its JSON-escaped forms. Those derived forms
+    ///     do not count toward <see cref="MaxPatterns"/>.
     /// </summary>
     private static string ReplaceLiterals(string text, IReadOnlyList<string>? patterns, ref int count)
     {
@@ -144,7 +151,7 @@ public static class EvidenceRedactor
         }
 
         int limit = Math.Min(patterns.Count, MaxPatterns);
-        List<string> literals = new(limit);
+        List<string> literals = new(limit * 3);
         for (int index = 0; index < limit; index++)
         {
             string pattern = patterns[index];
@@ -153,20 +160,9 @@ public static class EvidenceRedactor
                 continue;
             }
 
-            bool duplicate = false;
-            for (int seen = 0; seen < literals.Count; seen++)
-            {
-                if (string.Equals(literals[seen], pattern, StringComparison.Ordinal))
-                {
-                    duplicate = true;
-                    break;
-                }
-            }
-
-            if (!duplicate)
-            {
-                literals.Add(pattern);
-            }
+            AddLiteral(literals, pattern);
+            AddLiteral(literals, JsonEncodedText.Encode(pattern, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString());
+            AddLiteral(literals, JsonEncodedText.Encode(pattern).ToString());
         }
 
         if (literals.Count == 0)
@@ -217,6 +213,24 @@ public static class EvidenceRedactor
 
         builder.Append(text, cursor, text.Length - cursor);
         return builder.ToString();
+    }
+
+    private static void AddLiteral(List<string> literals, string candidate)
+    {
+        if (candidate.Length == 0 || candidate == Marker)
+        {
+            return;
+        }
+
+        for (int seen = 0; seen < literals.Count; seen++)
+        {
+            if (string.Equals(literals[seen], candidate, StringComparison.Ordinal))
+            {
+                return;
+            }
+        }
+
+        literals.Add(candidate);
     }
 
     private static bool FinishRedaction(
