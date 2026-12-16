@@ -65,6 +65,7 @@ LocalFree
 FILE_ID_BOTH_DIR_INFO
 FILE_ATTRIBUTE_TAG_INFO
 FILE_ID_DESCRIPTOR
+FILE_ID_INFO
 
 // RemoteDebugger module: Authenticode verification of the downloaded installer
 WinVerifyTrust

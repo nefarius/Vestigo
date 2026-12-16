@@ -946,7 +946,8 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 bool protectStage = restorePermissions && !string.IsNullOrEmpty(entry.Sddl);
                 bool targetRestricted = false;
                 string? restrictedSddl = null;
-                DeployCommitDisposition? commitFailure = null;
+                FileInstanceIdentity? restrictedIdentity = null;
+                DeployCommitReport? commitFailure = null;
                 await using FileStream stream = OpenRead(blob.Value!);
                 OperationResult<DeployResult> deployed = await _deployer.DeployAsync(
                     stream,
@@ -1020,6 +1021,12 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                             "The existing file's permissions could not be read before replacement.");
                                     }
 
+                                    if (!FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity currentIdentity))
+                                    {
+                                        return Task.FromResult<string?>(
+                                            "The existing file could not be identified before replacement.");
+                                    }
+
                                     if (!_acl.TryApplyPrivateProtection(entry.FullPath))
                                     {
                                         return Task.FromResult<string?>(
@@ -1027,6 +1034,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                     }
 
                                     restrictedSddl = currentSddl;
+                                    restrictedIdentity = currentIdentity;
                                     targetRestricted = true;
                                 }
                             }
@@ -1036,13 +1044,13 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                         }
                         : null,
                     beforeCleanupStagedFile: protectStage ? path => _acl.TryApplyPrivateProtection(path) : null,
-                    reportCommitFailure: disposition => commitFailure = disposition).ConfigureAwait(false);
+                    reportCommitFailure: report => commitFailure = report).ConfigureAwait(false);
                 if (!deployed.Success)
                 {
                     string? error = deployed.Error;
                     if (targetRestricted)
                     {
-                        error = DescribeRestrictedFailure(entry, restrictedSddl, error, commitFailure);
+                        error = DescribeRestrictedFailure(entry, restrictedSddl, restrictedIdentity, error, commitFailure);
                     }
 
                     string status = deployed.ErrorCode == "conflict" ? "conflict" : "failed";
@@ -2190,13 +2198,24 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     private string? DescribeRestrictedFailure(
         SnapshotFileEntry entry,
         string? restrictedSddl,
+        FileInstanceIdentity? restrictedIdentity,
         string? error,
-        DeployCommitDisposition? disposition)
+        DeployCommitReport? report)
     {
-        // The deployer records which file remains. Re-hashing would skip a locked original and
-        // would also observe request cancellation before the previous ACL could be put back.
+        // Identity, not the path or a change in length or timestamp, decides which ACL is safe to write.
+        // A locked original cannot be opened again; that case still rolls back when the deployer did not
+        // observe a different file.
+        DeployCommitDisposition? disposition = report?.Disposition;
+        FileInstanceIdentity? reported = report?.Instance;
         if (disposition == DeployCommitDisposition.OriginalRemains)
         {
+            if (!OriginalInstanceRemains(entry.FullPath, restrictedIdentity, reported))
+            {
+                return AppendNote(
+                    error,
+                    "The previous permissions were not restored because the original file is no longer the one at that path.");
+            }
+
             return TryRestoreObservedSddl(entry.FullPath, restrictedSddl)
                 ? error
                 : AppendNote(error, "The existing file's permissions were narrowed and could not be restored.");
@@ -2204,6 +2223,13 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
         if (disposition == DeployCommitDisposition.SnapshotPublished)
         {
+            if (!PublishedInstanceRemains(entry.FullPath, restrictedIdentity, reported))
+            {
+                return AppendNote(
+                    error,
+                    "The snapshot bytes are in place with restricted permissions; the captured permissions could not be applied.");
+            }
+
             bool captured = TryRestoreObservedSddl(entry.FullPath, entry.Sddl);
             return AppendNote(
                 error,
@@ -2215,6 +2241,37 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         return AppendNote(
             error,
             "The previous permissions were not restored because the original file is no longer the one at that path.");
+    }
+
+    private static bool OriginalInstanceRemains(
+        string path,
+        FileInstanceIdentity? expected,
+        FileInstanceIdentity? reported)
+    {
+        if (expected is not { } pinned)
+        {
+            return false;
+        }
+
+        if (FileInstanceIdentity.TryRead(path, out FileInstanceIdentity now))
+        {
+            return now == pinned && (reported is null || reported == pinned);
+        }
+
+        return reported is null || reported == pinned;
+    }
+
+    private static bool PublishedInstanceRemains(
+        string path,
+        FileInstanceIdentity? previous,
+        FileInstanceIdentity? published)
+    {
+        if (published is not { } staged || (previous is { } prior && prior == staged))
+        {
+            return false;
+        }
+
+        return FileInstanceIdentity.TryRead(path, out FileInstanceIdentity now) && now == staged;
     }
 
     private static string AppendNote(string? error, string note) =>

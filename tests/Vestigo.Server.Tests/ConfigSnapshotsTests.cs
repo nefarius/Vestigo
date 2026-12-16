@@ -1209,6 +1209,141 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Assert.DoesNotContain(widenedSddl, _acl.Applied);
     }
 
+    [Fact]
+    public async Task Restore_WithRestorePermissions_KeepsObservedAclWhenSameFileChangesInPlace()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-inplace",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        Write("secret.txt", "modified-secret"u8.ToArray());
+        _acl.Set("secret.txt", widenedSddl);
+
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        FileDeployer deployer = new(new FakeRebootScheduler())
+        {
+            ReplaceFile = (_, target) =>
+            {
+                File.WriteAllBytes(target, "inplace-secret"u8.ToArray());
+                File.SetLastWriteTimeUtc(target, DateTime.UtcNow.AddHours(2));
+                throw new IOException("Replace edited the file in place.");
+            }
+        };
+        using ConfigSnapshotManager manager = new(
+            options,
+            new RootPolicy(options),
+            deployer,
+            _acl,
+            _store,
+            _clock);
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "sec-inplace",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("failed", item.Status);
+        Assert.DoesNotContain("no longer the one at that path", item.Error);
+        Assert.DoesNotContain("could not be restored", item.Error);
+        Assert.Equal(widenedSddl, _acl.ReadSddl(file));
+        Assert.Equal("inplace-secret", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task Restore_WithRestorePermissions_DoesNotApplyObservedAclToADifferentFile()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-other-file",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        Write("secret.txt", "modified-secret"u8.ToArray());
+        _acl.Set("secret.txt", widenedSddl);
+
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        FileDeployer deployer = new(new FakeRebootScheduler())
+        {
+            ReplaceFile = (_, target) =>
+            {
+                // Create the replacement while the original still exists so it gets its own inode.
+                // Deleting first can reuse the original inode on Linux.
+                string other = target + ".other";
+                File.WriteAllBytes(other, "someone-elses-file"u8.ToArray());
+                File.Delete(target);
+                File.Move(other, target);
+                throw new IOException("Another writer replaced the file.");
+            }
+        };
+        using ConfigSnapshotManager manager = new(
+            options,
+            new RootPolicy(options),
+            deployer,
+            _acl,
+            _store,
+            _clock);
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "sec-other-file",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("failed", item.Status);
+        Assert.Contains("no longer the one at that path", item.Error);
+        Assert.DoesNotContain(widenedSddl, _acl.Applied);
+        Assert.NotEqual(widenedSddl, _acl.ReadSddl(file));
+        Assert.Equal("someone-elses-file", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public void FileInstanceIdentity_SameFileSurvivesRewrite_NewFileDoesNot()
+    {
+        string file = Write("identity.txt", "one"u8.ToArray());
+        Assert.True(FileInstanceIdentity.TryRead(file, out FileInstanceIdentity first));
+        File.WriteAllBytes(file, "one-rewritten-longer"u8.ToArray());
+        File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddHours(1));
+        Assert.True(FileInstanceIdentity.TryRead(file, out FileInstanceIdentity second));
+        Assert.Equal(first, second);
+        string other = Write("identity-other.txt", "two"u8.ToArray());
+        Assert.True(FileInstanceIdentity.TryRead(other, out FileInstanceIdentity third));
+        Assert.NotEqual(first, third);
+        File.Delete(file);
+        File.Move(other, file);
+        Assert.True(FileInstanceIdentity.TryRead(file, out FileInstanceIdentity moved));
+        Assert.Equal(third, moved);
+        Assert.NotEqual(first, moved);
+    }
+
     private ConfigSnapshotManager Manager(VestigoOptions? options = null, string? store = null)
     {
         VestigoOptions resolved = options ?? Options(RootAccess.Read | RootAccess.Write);
