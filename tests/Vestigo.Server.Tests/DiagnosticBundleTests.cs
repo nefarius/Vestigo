@@ -376,6 +376,77 @@ public sealed class DiagnosticBundleTests : IDisposable
     }
 
     [Fact]
+    public void Redactor_RedactsJsonStructuresAndPreservesValidJson()
+    {
+        const string literal = """p&ss+word'"1""";
+        const string json = """
+            {
+              "apiKeys": ["key-a", "key-b"],
+              "dbPassword": {"user": "u", "pass": "p"},
+              "pinToken": 123456,
+              "message": "normal",
+              "note": "p&ss+word'\"1",
+              "untouched": null,
+              "already": "[REDACTED]"
+            }
+            """;
+
+        EvidenceRedaction redacted = EvidenceRedactor.Redact(json, [literal]);
+        Assert.True(redacted.RedactionCount >= 4);
+        Assert.DoesNotContain("key-a", redacted.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("key-b", redacted.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("123456", redacted.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(literal, redacted.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("p&ss+word", redacted.RedactedText, StringComparison.Ordinal);
+
+        JsonNode parsed = JsonNode.Parse(redacted.RedactedText)!;
+        Assert.Equal(EvidenceRedactor.Marker, parsed["apiKeys"]!.GetValue<string>());
+        Assert.Equal(EvidenceRedactor.Marker, parsed["dbPassword"]!.GetValue<string>());
+        Assert.Equal(EvidenceRedactor.Marker, parsed["pinToken"]!.GetValue<string>());
+        Assert.Equal("normal", parsed["message"]!.GetValue<string>());
+        Assert.Equal(EvidenceRedactor.Marker, parsed["note"]!.GetValue<string>());
+        Assert.Null(parsed["untouched"]);
+        Assert.Equal(EvidenceRedactor.Marker, parsed["already"]!.GetValue<string>());
+
+        byte[] clean = """{"message":"hello","ok":true}"""u8.ToArray();
+        Assert.True(EvidenceRedactor.TryRedactContent(clean, redact: true, patterns: null, out byte[] stored, out int count));
+        Assert.Equal(0, count);
+        Assert.Same(clean, stored);
+    }
+
+    [Fact]
+    public void Redactor_RedactsEscapedHeadersInNonJsonLines()
+    {
+        const string namedSecret = "line-secret-1";
+        const string colonSecret = "line-secret-2";
+        const string bearerSecret = "bearer-dummy-2";
+        const string basicSecret = "basic-dummy-2";
+
+        string named = @"prefix \""X-API-Key\"": \""" + namedSecret + @"\"" suffix";
+        string colon = @"X-API-Key: \""" + colonSecret + @"\""";
+        string bearer = @"\""Authorization\"": \""Bearer " + bearerSecret + @"\""";
+        string basic = @"Authorization: \""Basic " + basicSecret + @"\""";
+        string truncated = "{\"message\":\"X-API-Key: \\\"" + colonSecret + "\\\"\"";
+
+        EvidenceRedaction namedResult = EvidenceRedactor.Redact(named);
+        EvidenceRedaction colonResult = EvidenceRedactor.Redact(colon);
+        EvidenceRedaction bearerResult = EvidenceRedactor.Redact(bearer);
+        EvidenceRedaction basicResult = EvidenceRedactor.Redact(basic);
+        EvidenceRedaction truncatedResult = EvidenceRedactor.Redact(truncated);
+
+        Assert.DoesNotContain(namedSecret, namedResult.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(colonSecret, colonResult.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(bearerSecret, bearerResult.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(basicSecret, basicResult.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(colonSecret, truncatedResult.RedactedText, StringComparison.Ordinal);
+        Assert.Contains(EvidenceRedactor.Marker, namedResult.RedactedText, StringComparison.Ordinal);
+        Assert.Contains(EvidenceRedactor.Marker, colonResult.RedactedText, StringComparison.Ordinal);
+        Assert.Contains("X-API-Key", colonResult.RedactedText, StringComparison.Ordinal);
+        Assert.Contains("Bearer", bearerResult.RedactedText, StringComparison.Ordinal);
+        Assert.Contains("Basic", basicResult.RedactedText, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Redactor_PreservesOriginalBytesWhenNothingIsRedacted()
     {
         byte[] original = [0x63, 0x61, 0x66, 0xE9];
@@ -846,6 +917,67 @@ public sealed class DiagnosticBundleTests : IDisposable
         JsonNode parsed = JsonNode.Parse(entry)!;
         Assert.Equal("Authorization: Bearer [REDACTED]", parsed["events"]![0]!["message"]!.GetValue<string>());
         Assert.DoesNotContain("abc.def", entry, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task QuotedEventHeader_IsRemovedAndTheArchiveStaysJson()
+    {
+        const string apiKey = "my-quoted-key-1";
+        const string bearer = "bearer-dummy-1";
+        Harness harness = Create(
+            configure: options => options.Modules["EventLog"] = new ModuleSettings { Enabled = true },
+            events: new FakeEvents(message: "X-API-Key: \"" + apiKey + "\" Authorization: Bearer " + bearer));
+
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            eventLogs: [new DiagnosticEventLogSpec("Application")],
+            wait: 5);
+
+        Assert.True(result.Success, result.Error);
+        using ZipArchive archive = ZipFile.OpenRead(ZipPath());
+        string entry = ReadEntry(archive, "events/00-Application.json");
+        JsonNode parsed = JsonNode.Parse(entry)!;
+        string message = parsed["events"]![0]!["message"]!.GetValue<string>();
+        Assert.DoesNotContain(apiKey, entry, StringComparison.Ordinal);
+        Assert.DoesNotContain(bearer, entry, StringComparison.Ordinal);
+        Assert.Contains("X-API-Key:", message, StringComparison.Ordinal);
+        Assert.Contains("Bearer", message, StringComparison.Ordinal);
+        Assert.Contains(EvidenceRedactor.Marker, message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RequestedJsonFile_RedactsStructuredSecretsAndStaysValid()
+    {
+        const string literal = """p&ss+word'"1""";
+        const string json = """
+            {
+              "apiKeys": ["key-a", "key-b"],
+              "dbPassword": {"user": "u", "pass": "p"},
+              "pinToken": 123456,
+              "message": "normal",
+              "note": "p&ss+word'\"1"
+            }
+            """;
+        Harness harness = Create();
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            files: [TextFile("secrets.json", json)],
+            redactPatterns: [literal],
+            wait: 5);
+
+        Assert.True(result.Success, result.Error);
+        using ZipArchive archive = ZipFile.OpenRead(ZipPath());
+        string stored = ReadEntry(archive, "files/0-secrets.json");
+        Assert.DoesNotContain("key-a", stored, StringComparison.Ordinal);
+        Assert.DoesNotContain("key-b", stored, StringComparison.Ordinal);
+        Assert.DoesNotContain("123456", stored, StringComparison.Ordinal);
+        Assert.DoesNotContain(literal, stored, StringComparison.Ordinal);
+        JsonNode parsed = JsonNode.Parse(stored)!;
+        Assert.Equal(EvidenceRedactor.Marker, parsed["apiKeys"]!.GetValue<string>());
+        Assert.Equal(EvidenceRedactor.Marker, parsed["dbPassword"]!.GetValue<string>());
+        Assert.Equal(EvidenceRedactor.Marker, parsed["pinToken"]!.GetValue<string>());
+        Assert.Equal("normal", parsed["message"]!.GetValue<string>());
+        Assert.Equal(EvidenceRedactor.Marker, parsed["note"]!.GetValue<string>());
     }
 
     [Fact]

@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace Vestigo.Diagnostics;
@@ -10,7 +11,9 @@ public readonly record struct EvidenceRedaction(string RedactedText, int Redacti
 
 /// <summary>
 ///     Deterministic, bounded redaction of common secret shapes.
-///     Every expression is linear and has a match timeout. Caller patterns are literals, not expressions.
+///     Valid JSON objects and arrays are redacted as a tree and written back as JSON.
+///     Other text, including JSONC and malformed JSON, uses linear expressions with a match timeout.
+///     Caller patterns are literals, not expressions.
 ///     Binary payloads, including PNG screenshots, are returned unchanged.
 /// </summary>
 public static class EvidenceRedactor
@@ -19,7 +22,15 @@ public static class EvidenceRedactor
     public const int MaxPatternLength = 256;
     public const string Marker = "[REDACTED]";
 
+    private const int MaxJsonDepth = 64;
+
     private static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(250);
+
+    private static readonly JsonSerializerOptions JsonWriteOptions = new()
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
 
     private const string KeyName =
         "password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|connection[_-]?string|private[_-]?key";
@@ -29,14 +40,25 @@ public static class EvidenceRedactor
 
     private const string UnquotedSecret = @"[^\s""',;}\]]+";
 
+    /// <summary>Whole property name whose prefix or suffix contains a secret keyword.</summary>
+    private static readonly Regex SensitiveKey = Compile($@"(?i)^{KeyAffix}(?:{KeyName}){KeyAffix}$");
+
+    /// <summary>Quoted JSON header <c>\"Authorization\": \"Bearer …\"</c> or <c>Authorization: \"Bearer …\"</c>.</summary>
+    private static readonly Regex BearerEscaped = Compile(
+        $@"(?i)(?<prefix>\\?""?\bAuthorization\\?""?[ \t]{{0,16}}:[ \t]{{0,16}}\\""Bearer[ \t]+)(?<secret>(?:[^""\\]|\\.)+?)(?<suffix>\\"")");
+
     private static readonly Regex Bearer = Compile(
-        $@"(?i)(?<prefix>\bAuthorization[ \t]{{0,16}}:[ \t]{{0,16}}Bearer[ \t]+)(?<secret>{UnquotedSecret})");
+        $@"(?i)(?<prefix>\\?""?\bAuthorization\\?""?[ \t]{{0,16}}:[ \t]{{0,16}}Bearer[ \t]+)(?<secret>\\""(?:[^""\\]|\\.)*\\""|""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|{UnquotedSecret})");
+
+    /// <summary>Quoted JSON header <c>\"Authorization\": \"Basic …\"</c> or <c>Authorization: \"Basic …\"</c>.</summary>
+    private static readonly Regex BasicEscaped = Compile(
+        $@"(?i)(?<prefix>\\?""?\bAuthorization\\?""?[ \t]{{0,16}}:[ \t]{{0,16}}\\""Basic[ \t]+)(?<secret>(?:[^""\\]|\\.)+?)(?<suffix>\\"")");
 
     private static readonly Regex Basic = Compile(
-        $@"(?i)(?<prefix>\bAuthorization[ \t]{{0,16}}:[ \t]{{0,16}}Basic[ \t]+)(?<secret>{UnquotedSecret})");
+        $@"(?i)(?<prefix>\\?""?\bAuthorization\\?""?[ \t]{{0,16}}:[ \t]{{0,16}}Basic[ \t]+)(?<secret>\\""(?:[^""\\]|\\.)*\\""|""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|{UnquotedSecret})");
 
     private static readonly Regex ApiKeyHeader = Compile(
-        $@"(?i)(?<prefix>\b(?:X-API-Key|Api-Key|ApiKey)[ \t]{{0,16}}[:=][ \t]{{0,16}})(?<secret>""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|{UnquotedSecret})");
+        $@"(?i)(?<prefix>\\?""?\b(?:X-API-Key|Api-Key|ApiKey)\\?""?[ \t]{{0,16}}[:=][ \t]{{0,16}})(?<secret>\\""(?:[^""\\]|\\.)*\\""|""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|{UnquotedSecret})");
 
     private static readonly Regex JsonSecret = Compile(
         $@"(?i)(?<prefix>""{KeyAffix}(?:{KeyName}){KeyAffix}""\s*:\s*)(?<secret>""(?:[^""\\]|\\.)*""|[^,\r\n}}]+)");
@@ -50,7 +72,10 @@ public static class EvidenceRedactor
     /// <summary>True for a PNG signature or a buffer that contains a NUL in the first 8 KiB.</summary>
     public static bool IsBinary(ReadOnlySpan<byte> data) => HasPngSignature(data) || ContainsNul(data);
 
-    /// <summary>Redacts <paramref name="text"/>. Custom <paramref name="patterns"/> are case-sensitive literals.</summary>
+    /// <summary>
+    ///     Redacts <paramref name="text"/>. Valid JSON objects and arrays are redacted structurally.
+    ///     Custom <paramref name="patterns"/> are case-sensitive literals.
+    /// </summary>
     public static EvidenceRedaction Redact(string? text, IReadOnlyList<string>? patterns = null)
     {
         if (string.IsNullOrEmpty(text))
@@ -58,15 +83,13 @@ public static class EvidenceRedactor
             return new EvidenceRedaction(text ?? string.Empty, 0);
         }
 
-        int count = 0;
-        string current = Replace(Bearer, text, ref count);
-        current = Replace(Basic, current, ref count);
-        current = Replace(ApiKeyHeader, current, ref count);
-        current = Replace(JsonSecret, current, ref count);
-        current = Replace(ConnectionSecret, current, ref count);
-        current = Replace(AssignmentSecret, current, ref count);
-        current = ReplaceLiterals(current, patterns, ref count);
-        return new EvidenceRedaction(current, count);
+        if (TryRedactJson(text, patterns, out string json, out int jsonCount))
+        {
+            return new EvidenceRedaction(jsonCount == 0 ? text : json, jsonCount);
+        }
+
+        string plain = RedactPlainText(text, patterns, out int count);
+        return new EvidenceRedaction(count == 0 ? text : plain, count);
     }
 
     /// <summary>
@@ -130,10 +153,200 @@ public static class EvidenceRedactor
             }
 
             local++;
-            return match.Groups["prefix"].Value + Mask(secret);
+            string suffix = match.Groups["suffix"].Success ? match.Groups["suffix"].Value : string.Empty;
+            return match.Groups["prefix"].Value + Mask(secret) + suffix;
         });
         count = local;
         return replaced;
+    }
+
+    /// <summary>Line-oriented redaction for logs, env files, JSONC, and malformed JSON.</summary>
+    private static string RedactPlainText(string text, IReadOnlyList<string>? patterns, out int count)
+    {
+        count = 0;
+        string current = Replace(BearerEscaped, text, ref count);
+        current = Replace(Bearer, current, ref count);
+        current = Replace(BasicEscaped, current, ref count);
+        current = Replace(Basic, current, ref count);
+        current = Replace(ApiKeyHeader, current, ref count);
+        current = Replace(JsonSecret, current, ref count);
+        current = Replace(ConnectionSecret, current, ref count);
+        current = Replace(AssignmentSecret, current, ref count);
+        current = ReplaceLiterals(current, patterns, ref count);
+        return current;
+    }
+
+    /// <summary>
+    ///     Redacts a JSON object or array in place. False for non-JSON, JSONC, malformed JSON,
+    ///     or a tree deeper than <see cref="MaxJsonDepth"/> so the caller can fall back to text.
+    ///     When nothing changes, <paramref name="redacted"/> is <paramref name="text"/>.
+    /// </summary>
+    private static bool TryRedactJson(string text, IReadOnlyList<string>? patterns, out string redacted, out int count)
+    {
+        redacted = text;
+        count = 0;
+        ReadOnlySpan<char> trimmed = text.AsSpan().Trim();
+        if (trimmed.Length == 0 || (trimmed[0] != '{' && trimmed[0] != '['))
+        {
+            return false;
+        }
+
+        JsonNode? node;
+        try
+        {
+            node = JsonNode.Parse(
+                text,
+                new JsonNodeOptions { PropertyNameCaseInsensitive = false },
+                new JsonDocumentOptions
+                {
+                    CommentHandling = JsonCommentHandling.Disallow,
+                    AllowTrailingCommas = false
+                });
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        if (node is not JsonObject and not JsonArray)
+        {
+            return false;
+        }
+
+        if (!TryRedactContainer(node, patterns, depth: 0, ref count))
+        {
+            count = 0;
+            return false;
+        }
+
+        if (count == 0)
+        {
+            return true;
+        }
+
+        redacted = node.ToJsonString(JsonWriteOptions);
+        return true;
+    }
+
+    private static bool TryRedactContainer(JsonNode node, IReadOnlyList<string>? patterns, int depth, ref int count)
+    {
+        if (depth > MaxJsonDepth)
+        {
+            return false;
+        }
+
+        if (node is JsonObject obj)
+        {
+            string[] names = new string[obj.Count];
+            int nameCount = 0;
+            foreach (KeyValuePair<string, JsonNode?> property in obj)
+            {
+                names[nameCount++] = property.Key;
+            }
+
+            for (int index = 0; index < nameCount; index++)
+            {
+                string name = names[index];
+                if (SensitiveKey.IsMatch(name))
+                {
+                    if (MaskSensitiveProperty(obj, name))
+                    {
+                        count++;
+                    }
+
+                    continue;
+                }
+
+                if (!TryRedactProperty(obj, name, patterns, depth, ref count))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (node is JsonArray array)
+        {
+            for (int index = 0; index < array.Count; index++)
+            {
+                if (!TryRedactElement(array, index, patterns, depth, ref count))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static bool MaskSensitiveProperty(JsonObject obj, string name)
+    {
+        JsonNode? current = obj[name];
+        if (current is null)
+        {
+            return false;
+        }
+
+        if (current is JsonValue value && value.TryGetValue<string>(out string? text) && text == Marker)
+        {
+            return false;
+        }
+
+        obj[name] = JsonValue.Create(Marker);
+        return true;
+    }
+
+    private static bool TryRedactProperty(JsonObject obj, string name, IReadOnlyList<string>? patterns, int depth, ref int count)
+    {
+        JsonNode? child = obj[name];
+        if (child is null)
+        {
+            return true;
+        }
+
+        if (child is JsonValue value)
+        {
+            if (value.TryGetValue<string>(out string? text) && text is not null)
+            {
+                string redacted = RedactPlainText(text, patterns, out int local);
+                if (local > 0)
+                {
+                    obj[name] = JsonValue.Create(redacted);
+                    count += local;
+                }
+            }
+
+            return true;
+        }
+
+        return TryRedactContainer(child, patterns, depth + 1, ref count);
+    }
+
+    private static bool TryRedactElement(JsonArray array, int index, IReadOnlyList<string>? patterns, int depth, ref int count)
+    {
+        JsonNode? child = array[index];
+        if (child is null)
+        {
+            return true;
+        }
+
+        if (child is JsonValue value)
+        {
+            if (value.TryGetValue<string>(out string? text) && text is not null)
+            {
+                string redacted = RedactPlainText(text, patterns, out int local);
+                if (local > 0)
+                {
+                    array[index] = JsonValue.Create(redacted);
+                    count += local;
+                }
+            }
+
+            return true;
+        }
+
+        return TryRedactContainer(child, patterns, depth + 1, ref count);
     }
 
     /// <summary>
@@ -342,19 +555,30 @@ public static class EvidenceRedactor
     private static bool StartsWith(ReadOnlySpan<byte> data, byte first, byte second, byte third, byte fourth) =>
         data.Length >= 4 && data[0] == first && data[1] == second && data[2] == third && data[3] == fourth;
 
-    private static bool IsAlreadyRedacted(string secret)
+    private static bool IsAlreadyRedacted(string secret) => Unwrap(secret) == Marker;
+
+    private static string Unwrap(string secret)
     {
-        string inner = secret;
-        if (inner.Length >= 2 && ((inner[0] == '"' && inner[^1] == '"') || (inner[0] == '\'' && inner[^1] == '\'')))
+        if (HasEscapedQuotes(secret))
         {
-            inner = inner[1..^1];
+            return secret[2..^2];
         }
 
-        return inner == Marker;
+        if (secret.Length >= 2 && ((secret[0] == '"' && secret[^1] == '"') || (secret[0] == '\'' && secret[^1] == '\'')))
+        {
+            return secret[1..^1];
+        }
+
+        return secret;
     }
 
     private static string Mask(string secret)
     {
+        if (HasEscapedQuotes(secret))
+        {
+            return "\\\"" + Marker + "\\\"";
+        }
+
         if (secret.Length >= 2 && secret[0] == '"' && secret[^1] == '"')
         {
             return "\"" + Marker + "\"";
@@ -367,4 +591,11 @@ public static class EvidenceRedactor
 
         return Marker;
     }
+
+    private static bool HasEscapedQuotes(string secret) =>
+        secret.Length >= 4
+        && secret[0] == '\\'
+        && secret[1] == '"'
+        && secret[^2] == '\\'
+        && secret[^1] == '"';
 }
