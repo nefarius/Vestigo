@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security;
 
 using Microsoft.Extensions.Logging;
@@ -22,7 +23,14 @@ public sealed record SystemInfoResult(
     string? OsBits,
     string? ProcessorBits,
     bool? Arm64,
-    bool? UacDisabled);
+    bool? UacDisabled,
+    string? NetBiosName = null,
+    string? DnsHostName = null,
+    string? DnsDomain = null,
+    string? Fqdn = null,
+    string? OsArchitecture = null,
+    string? ProcessArchitecture = null,
+    string? DotNetVersion = null);
 
 public sealed record BootSecurityResult(
     bool? Uefi,
@@ -80,7 +88,14 @@ public sealed class SystemService(
             EmptyToNull(ProbeText(static p => p.OsBits, platform)),
             EmptyToNull(ProbeText(static p => p.ProcessorBits, platform)),
             ProbeValue(static p => p.IsArm64, platform),
-            ProbeValue(static p => p.IsUacDisabled, platform)));
+            ProbeValue(static p => p.IsUacDisabled, platform),
+            EmptyToNull(ProbeText(static p => p.NetBiosName, platform)) ?? Environment.MachineName,
+            EmptyToNull(ProbeText(static p => p.DnsHostName, platform)),
+            EmptyToNull(ProbeText(static p => p.DnsDomain, platform)),
+            EmptyToNull(ProbeText(static p => p.Fqdn, platform)),
+            RuntimeInformation.OSArchitecture.ToString(),
+            RuntimeInformation.ProcessArchitecture.ToString(),
+            Environment.Version.ToString()));
     }
 
     public OperationResult<BootSecurityResult> GetBootSecurity()
@@ -545,7 +560,7 @@ public sealed class SystemService(
         }
     }
 
-    private static string? ProbeText(Func<ISystemPlatform, string> read, ISystemPlatform platform)
+    private static string? ProbeText(Func<ISystemPlatform, string?> read, ISystemPlatform platform)
     {
         try
         {

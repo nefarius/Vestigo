@@ -96,7 +96,10 @@ internal sealed class PluginManager
                 if (contributed.Length == 0 || contributed.Any(module => module is null))
                     throw new PluginValidationException("Modules must contain at least one non-null module.");
                 Modules.VestigoModule[] adapted = contributed.Select(module => (Modules.VestigoModule)new ExternalModuleAdapter(
-                    module, manifest.Id, new PluginContext(configuration.GetSection($"Vestigo:Modules:{module.Name}"), directory, options.AuthenticationEnabled))).ToArray();
+                    module,
+                    manifest.Id,
+                    manifest.Version,
+                    new PluginContext(configuration.GetSection($"Vestigo:Modules:{module.Name}"), directory, options.AuthenticationEnabled))).ToArray();
                 // Publish modules only after the entire entry point has succeeded.
                 modules.AddRange(adapted);
                 Diagnostics.Add(new(manifest.Id, "loaded", $"Version {manifest.Version}; API {manifest.HostApiVersion}; modules: {string.Join(", ", adapted.Select(module => module.Name))}."));

@@ -506,6 +506,12 @@ Reads Windows Firewall profile policy. Requires Vestigo:Diagnostics:AllowFirewal
 
 No parameters.
 
+## `get_host_capabilities`
+
+Returns a compact host briefing: NetBIOS and DNS identity, OS build and architecture, Vestigo version, whether this process is a Windows service, process and session ids, whether API-token authentication is enabled, and TLS mode. Also returns the service account user, SID, elevation, and integrity; console lock state and session counts; which execution contexts are available; enabled and disabled modules; loaded plugin ids, versions, and module names; opt-in action gates for enabled modules; volume-root mode; and named roots as name plus access. Does not return API tokens, token counts, certificate passwords, symbol-server secrets, filesystem paths, plugin paths, or session client names and addresses.
+
+No parameters.
+
 ## `get_installed_software`
 
 Returns one entry by id (from list_installed_software) with the silent uninstall command Vestigo would run, or the reason none is available.
@@ -674,7 +680,7 @@ No parameters.
 
 ## `get_system_info`
 
-Returns the host Windows name, edition, display version (for example 24H2), version string, major/minor/build/UBR, whether it is Windows 11 or Server, whether the install was in-place upgraded, OS and processor bitness, ARM64, UAC disabled, and the machine name. One failed probe becomes a null field.
+Returns the host Windows name, edition, display version (for example 24H2), version string, major/minor/build/UBR, whether it is Windows 11 or Server, whether the install was in-place upgraded, OS and processor bitness, ARM64, UAC disabled, and the machine name. Also returns the physical NetBIOS name, DNS host name, DNS domain (null when no primary DNS suffix is configured or available), FQDN (falls back to the DNS host name when no suffix is available), OS architecture, process architecture, and .NET version. One failed probe becomes a null field. netBiosName and machineName fall back to the process machine name.
 
 No parameters.
 
@@ -1082,7 +1088,7 @@ Lists MEMORY.DMP, the dedicated CrashControl dump file, and Minidump *.dmp files
 
 ## `list_logon_sessions`
 
-Lists Windows logon sessions. isCurrentInput marks the session interactive tools would use. Each row includes lockState (locked, unlocked, logonScreen, no_token, not_applicable, or unknown), hasUserToken, desktopAvailability (interactive_ready, locked_secure_desktop, disconnected_no_display, non_console_active, no_user_token, session_0, listener, or unavailable), and capabilities (canLaunchUserProcess, canElevate, canRunGuiCapture, canInjectInput, canReadUserHive). canLaunchUserProcess is true for a console session with a user token, and for another session only when Processes:AllowSessionTargeting is enabled. canElevate follows that rule, then is false when the opened token is a default non-administrator token. managedDesktopIds lists open or active managed desktops whose recorded Windows session id matches this logon session and is empty when none belong to it. includeClientAddresses adds the client name and address; otherwise those fields are null and are not written to the log. Station names are displayed, not interpreted. There is no logoff or connect tool.
+Lists Windows logon sessions. isCurrentInput marks the session interactive tools would use. Each row includes lockState (locked, unlocked, logonScreen, no_token, not_applicable, or unknown), hasUserToken, desktopAvailability (interactive_ready, locked_secure_desktop, disconnected_no_display, non_console_active, no_user_token, session_0, listener, or unavailable), and capabilities (canLaunchUserProcess, canElevate, canRunGuiCapture, canInjectInput, canReadUserHive). canLaunchUserProcess is true for a console session with a user token, and for another session only when Processes:AllowSessionTargeting is enabled. canElevate follows that rule, then is false when the opened token is a default non-administrator token. managedDesktopIds lists open managed desktops on the console session and is empty for every other session. includeClientAddresses adds the client name and address; otherwise those fields are null and are not written to the log. Station names are displayed, not interpreted. There is no logoff or connect tool.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |

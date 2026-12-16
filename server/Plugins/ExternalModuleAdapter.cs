@@ -5,10 +5,16 @@ using Vestigo.Configuration;
 
 namespace Vestigo.Plugins;
 
-internal sealed class ExternalModuleAdapter(Extensibility.VestigoModule module, string pluginId, PluginContext context)
+internal sealed class ExternalModuleAdapter(
+    Extensibility.VestigoModule module,
+    string pluginId,
+    string pluginVersion,
+    PluginContext context)
     : Modules.VestigoModule
 {
     public string PluginId => pluginId;
+
+    public string PluginVersion => pluginVersion;
     public override string Name { get; } = module.Name;
     public override string Description { get; } = module.Description;
     public override IReadOnlyList<Type> ToolTypes { get; } = module.ToolTypes.ToArray();
