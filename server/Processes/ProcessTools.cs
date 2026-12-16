@@ -120,14 +120,14 @@ public sealed class ProcessTools(
                 return Fail("session_0_refused", "Refusing to launch an interactive process in Windows session 0 (services). Use context 'service' instead.");
             }
 
-            if (options?.Processes.AllowSessionTargeting != true)
-            {
-                return Fail("session_targeting_disabled", "Targeting an explicit Windows session requires Vestigo:Processes:AllowSessionTargeting to be enabled.");
-            }
-
             if (!string.IsNullOrWhiteSpace(desktopSessionId))
             {
                 return Fail("invalid_request", "desktopSessionId cannot be combined with explicit sessionId; managed desktops live in the console user's window station.");
+            }
+
+            if (options?.Processes.AllowSessionTargeting != true)
+            {
+                return Fail("session_targeting_disabled", "Targeting an explicit Windows session requires Vestigo:Processes:AllowSessionTargeting to be enabled.");
             }
         }
 
@@ -183,7 +183,15 @@ public sealed class ProcessTools(
             }
 
             startedId = started.Value!.Id;
-            ProcessLaunchReport? launch = await WaitForLaunchAsync(report!, startedId, cancellationToken).ConfigureAwait(false);
+            // The request wait below only fills this response. Ready still stores the launch if that wait
+            // returns early or the caller cancels, for service, console, and managed-desktop launches.
+            string launchJobId = startedId;
+            _ = report.Ready.ContinueWith(
+                completed => jobs.SetLaunch(launchJobId, completed.Result),
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnRanToCompletion,
+                TaskScheduler.Default);
+            ProcessLaunchReport? launch = await WaitForLaunchAsync(report, startedId, cancellationToken).ConfigureAwait(false);
             if (lease is not null && launch is null)
             {
                 launch = await WaitUntilPublishedOrStoppedAsync(report!, startedId, cancellationToken).ConfigureAwait(false);
@@ -208,7 +216,12 @@ public sealed class ProcessTools(
             int seconds = Math.Clamp(wait, 0, 300);
             if (seconds == 0)
             {
-                return OperationResult<RunProcessResult>.Ok(new RunProcessResult(startedInfo, null, 0, true, launch));
+                return OperationResult<RunProcessResult>.Ok(new RunProcessResult(
+                    startedInfo,
+                    null,
+                    0,
+                    startedInfo.State == JobState.Running,
+                    launch));
             }
 
             OperationResult<JobInfo> finished = await jobs.WaitAsync(started.Value.Id, TimeSpan.FromSeconds(seconds), cancellationToken).ConfigureAwait(false);

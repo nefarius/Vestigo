@@ -53,7 +53,9 @@ internal static class InteractiveProcessRunner
         Dictionary<string, string> environment = ReadUserEnvironment(token.Handle);
         char[] block = EnvironmentBlock.Build(environment, request.Environment);
         string desktop = ResolveDesktop(request);
-        PROCESS_INFORMATION info = StartSuspended(
+        // Own both handles before any other work. The child is created suspended; it must join the job and
+        // resume before a display-name lookup, which can block on a directory call.
+        using StartedProcess started = StartSuspended(
             token.Handle,
             request,
             spool,
@@ -61,40 +63,45 @@ internal static class InteractiveProcessRunner
             request.StandardOutput ?? spool,
             block,
             desktop);
-        Publish(request, info, token);
-        request.ReleaseInheritedInput?.Invoke();
-        request.ReleaseInheritedOutput?.Invoke();
-
-        using SafeFileHandle process = new(info.hProcess, ownsHandle: true);
-        using SafeFileHandle thread = new(info.hThread, ownsHandle: true);
+        bool assigned = false;
         try
         {
-            if (!PInvoke.AssignProcessToJobObject(job, process))
+            request.ReleaseInheritedInput?.Invoke();
+            request.ReleaseInheritedOutput?.Invoke();
+            if (!PInvoke.AssignProcessToJobObject(job, started.Process))
             {
                 int error = Marshal.GetLastWin32Error();
-                PInvoke.TerminateProcess(process, 1);
+                PInvoke.TerminateProcess(started.Process, 1);
                 throw new ProcessLaunchException("start_failed", "Could not assign the process to a job object: " + new Win32Exception(error).Message);
             }
 
-            if (PInvoke.ResumeThread(thread) == uint.MaxValue)
+            assigned = true;
+            using CancellationTokenRegistration registration = cancellationToken.Register(() => PInvoke.TerminateJobObject(job, 1));
+            if (PInvoke.ResumeThread(started.Thread) == uint.MaxValue)
             {
                 int error = Marshal.GetLastWin32Error();
                 PInvoke.TerminateJobObject(job, 1);
                 throw new ProcessLaunchException("start_failed", new Win32Exception(error).Message);
             }
 
-            using CancellationTokenRegistration registration = cancellationToken.Register(() => PInvoke.TerminateJobObject(job, 1));
+            Publish(request, started.Process, started.ProcessId, token);
+
             using CancellationTokenSource monitorStop = new();
             Task monitor = MonitorOutputLimitAsync(output, job, monitorStop.Token);
-            await Task.Run(() => PInvoke.WaitForSingleObject(process, PInvoke.INFINITE), CancellationToken.None).ConfigureAwait(false);
+            await Task.Run(() => PInvoke.WaitForSingleObject(started.Process, PInvoke.INFINITE), CancellationToken.None).ConfigureAwait(false);
             await monitorStop.CancelAsync().ConfigureAwait(false);
             await monitor.ConfigureAwait(false);
 
             cancellationToken.ThrowIfCancellationRequested();
-            return PInvoke.GetExitCodeProcess(process, out uint exitCode) ? unchecked((int)exitCode) : -1;
+            return PInvoke.GetExitCodeProcess(started.Process, out uint exitCode) ? unchecked((int)exitCode) : -1;
         }
         finally
         {
+            if (!assigned)
+            {
+                PInvoke.TerminateProcess(started.Process, 1);
+            }
+
             // KILL_ON_JOB_CLOSE: closing the job (by disposing `job`) ends any descendants still running.
             PInvoke.TerminateJobObject(job, 1);
         }
@@ -142,7 +149,7 @@ internal static class InteractiveProcessRunner
         return request.Desktop;
     }
 
-    private static unsafe void Publish(LaunchRequest request, PROCESS_INFORMATION info, PreparedToken token)
+    private static unsafe void Publish(LaunchRequest request, SafeFileHandle process, uint processId, PreparedToken token)
     {
         if (request.Report is null || !DesktopSessionPolicy.TrySplitPath(request.Desktop ?? DesktopSessionPolicy.DefaultPath, out string station, out string desktop))
         {
@@ -150,11 +157,11 @@ internal static class InteractiveProcessRunner
         }
 
         uint session;
-        int? sessionId = PInvoke.ProcessIdToSessionId(info.dwProcessId, &session) ? (int)session : null;
-        DateTimeOffset? started = ProcessStartTime.TryRead((nint)info.hProcess, out DateTimeOffset start, out _) ? start : null;
+        int? sessionId = PInvoke.ProcessIdToSessionId(processId, &session) ? (int)session : null;
+        DateTimeOffset? started = ProcessStartTime.TryRead(process, out DateTimeOffset start, out _) ? start : null;
         ProcessTokenIdentity identity = ProcessIdentityReader.ReadFromToken(token.Handle);
         request.Report.Publish(new ProcessLaunchReport(
-            unchecked((int)info.dwProcessId),
+            unchecked((int)processId),
             sessionId,
             station,
             desktop,
@@ -192,7 +199,7 @@ internal static class InteractiveProcessRunner
         return null;
     }
 
-    private static unsafe PROCESS_INFORMATION StartSuspended(
+    private static unsafe StartedProcess StartSuspended(
         SafeFileHandle token,
         LaunchRequest request,
         SafeHandle spool,
@@ -215,7 +222,8 @@ internal static class InteractiveProcessRunner
         nuint attributeSize = 0;
         PInvoke.InitializeProcThreadAttributeList(default, 1, 0, &attributeSize);
         byte[] attributeStorage = new byte[attributeSize];
-        PROCESS_INFORMATION info;
+        PROCESS_INFORMATION info = default;
+        StartedProcess? adopted = null;
         fixed (char* environmentPointer = block)
         fixed (char* commandLinePointer = commandLine)
         fixed (char* desktopPointer = desktop)
@@ -272,6 +280,8 @@ internal static class InteractiveProcessRunner
                     {
                         throw new ProcessLaunchException("start_failed", new Win32Exception(Marshal.GetLastWin32Error()).Message);
                     }
+
+                    adopted = Adopt(info);
                 }
             }
             finally
@@ -280,7 +290,30 @@ internal static class InteractiveProcessRunner
             }
         }
 
-        return info;
+        if (adopted is not StartedProcess started)
+        {
+            throw new ProcessLaunchException("start_failed", "CreateProcessAsUser returned no process.");
+        }
+
+        return started;
+    }
+
+    /// <summary>Takes ownership of both process handles before the caller does anything else with the child.</summary>
+    private static StartedProcess Adopt(PROCESS_INFORMATION info)
+    {
+        SafeFileHandle process = new(info.hProcess, ownsHandle: true);
+        SafeFileHandle? thread = null;
+        try
+        {
+            thread = new SafeFileHandle(info.hThread, ownsHandle: true);
+            return new StartedProcess(process, thread, info.dwProcessId);
+        }
+        catch
+        {
+            process.Dispose();
+            thread?.Dispose();
+            throw;
+        }
     }
 
     private static unsafe int AddInheritedHandle(HANDLE* handles, int count, HANDLE handle)
@@ -296,6 +329,21 @@ internal static class InteractiveProcessRunner
 
         handles[count] = handle;
         return count + 1;
+    }
+
+    private readonly struct StartedProcess(SafeFileHandle process, SafeFileHandle thread, uint processId) : IDisposable
+    {
+        public SafeFileHandle Process { get; } = process;
+
+        public SafeFileHandle Thread { get; } = thread;
+
+        public uint ProcessId { get; } = processId;
+
+        public void Dispose()
+        {
+            Process.Dispose();
+            Thread.Dispose();
+        }
     }
 
     private readonly struct PreparedToken(SafeFileHandle handle, string elevationType) : IDisposable

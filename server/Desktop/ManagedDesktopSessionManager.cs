@@ -218,6 +218,31 @@ public sealed class ManagedDesktopSessionManager : IHostedService, IManagedDeskt
         }
     }
 
+    public IReadOnlyList<string> ListSessionIds()
+    {
+        try
+        {
+            _gate.Wait();
+        }
+        catch (ObjectDisposedException)
+        {
+            return [];
+        }
+
+        try
+        {
+            return _sessions.Values
+                .Where(session => session.State is "open" or "active")
+                .Select(session => session.Id)
+                .OrderBy(id => id, StringComparer.Ordinal)
+                .ToArray();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     public async Task<OperationResult<IReadOnlyList<ManagedDesktopSession>>> ListAsync(CancellationToken cancellationToken = default)
     {
         await ReconcilePresenceAsync(cancellationToken, throttle: false).ConfigureAwait(false);

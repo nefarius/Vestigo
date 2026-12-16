@@ -1,12 +1,15 @@
 using Microsoft.Extensions.Logging.Abstractions;
 
 using Vestigo.Configuration;
+using Vestigo.Desktop;
 using Vestigo.Installer.Actions.Logic;
 using Vestigo.Jobs;
 using Vestigo.Modules;
 using Vestigo.Processes;
 using Vestigo.Security;
 using Vestigo.SystemInfo;
+
+using Windows.Win32.System.RemoteDesktop;
 
 namespace Vestigo.Server.Tests;
 
@@ -25,6 +28,13 @@ public class SessionOrchestrationTests : IDisposable
         Assert.Equal(
             ConsoleSessionReasons.ActiveNonConsoleSessionOnly,
             ConsoleSession.ExplainTable([new SessionPresence(0, 0), new SessionPresence(2, 0)]));
+        Assert.Equal(
+            ConsoleSessionReasons.ActiveNonConsoleSessionOnly,
+            ConsoleSession.ExplainTable(
+            [
+                new SessionPresence(0, 0),
+                new SessionPresence(2, (int)WTS_CONNECTSTATE_CLASS.WTSConnected)
+            ]));
         Assert.Equal(
             ConsoleSessionReasons.OnlyDisconnectedSessions,
             ConsoleSession.ExplainTable([new SessionPresence(0, 0), new SessionPresence(2, 4)]));
@@ -322,6 +332,216 @@ public class SessionOrchestrationTests : IDisposable
         Assert.True(ModuleSelection.ReadExisting(enabled)[ModuleSelection.ProcessesSessionTargeting]);
     }
 
+    [Fact]
+    public void ProcessIdentity_ClassifiesIntegrityRangesIncludingMediumUiAccess()
+    {
+        Assert.Equal("untrusted", ProcessIdentityReader.ClassifyIntegrity(0x0000));
+        Assert.Equal("untrusted", ProcessIdentityReader.ClassifyIntegrity(0x0FFF));
+        Assert.Equal("low", ProcessIdentityReader.ClassifyIntegrity(0x1000));
+        Assert.Equal("low", ProcessIdentityReader.ClassifyIntegrity(0x1FFF));
+        Assert.Equal("medium", ProcessIdentityReader.ClassifyIntegrity(0x2000));
+        Assert.Equal("medium", ProcessIdentityReader.ClassifyIntegrity(0x2010));
+        Assert.Equal("medium", ProcessIdentityReader.ClassifyIntegrity(0x20FF));
+        Assert.Equal("mediumPlus", ProcessIdentityReader.ClassifyIntegrity(0x2100));
+        Assert.Equal("mediumPlus", ProcessIdentityReader.ClassifyIntegrity(0x2FFF));
+        Assert.Equal("high", ProcessIdentityReader.ClassifyIntegrity(0x3000));
+        Assert.Equal("high", ProcessIdentityReader.ClassifyIntegrity(0x3FFF));
+        Assert.Equal("system", ProcessIdentityReader.ClassifyIntegrity(0x4000));
+        Assert.Equal("system", ProcessIdentityReader.ClassifyIntegrity(0x4FFF));
+        Assert.Equal("protected", ProcessIdentityReader.ClassifyIntegrity(0x5000));
+        Assert.Equal("protected", ProcessIdentityReader.ClassifyIntegrity(0x6000));
+    }
+
+    [Fact]
+    public async Task RunProcess_ConflictingSelectorsFailWhenSessionTargetingIsOff()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        Assert.False(new ProcessesOptions().AllowSessionTargeting);
+        (ProcessTools tools, JobManager jobs, _) = CreateProcessTools(allowSessionTargeting: false);
+
+        OperationResult<RunProcessResult> result = await tools.RunProcess(
+            "tools:tool.exe",
+            context: "interactive",
+            sessionId: 2,
+            desktopSessionId: "0123456789ab",
+            cancellationToken: cancellationToken);
+
+        Assert.Equal("invalid_request", result.ErrorCode);
+        Assert.Empty(jobs.List());
+    }
+
+    [Fact]
+    public async Task RunProcess_WaitZeroReportsStillRunningFromJobState()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        (ProcessTools finishedTools, _, RecordingLauncher finished) = CreateProcessTools(allowSessionTargeting: false);
+        finished.PublishDuringRun = false;
+        OperationResult<RunProcessResult> done = await finishedTools.RunProcess(
+            "tools:tool.exe",
+            wait: 0,
+            cancellationToken: cancellationToken);
+        Assert.True(done.Success, done.Error);
+        Assert.False(done.Value!.StillRunning);
+        Assert.NotEqual(JobState.Running, done.Value.Job.State);
+
+        (ProcessTools runningTools, _, RecordingLauncher running) = CreateProcessTools(allowSessionTargeting: false);
+        running.Hold = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        running.Report = SampleReport();
+        try
+        {
+            OperationResult<RunProcessResult> live = await runningTools.RunProcess(
+                "tools:tool.exe",
+                wait: 0,
+                cancellationToken: cancellationToken);
+            Assert.True(live.Success, live.Error);
+            Assert.True(live.Value!.StillRunning);
+            Assert.Equal(JobState.Running, live.Value.Job.State);
+        }
+        finally
+        {
+            running.Hold.TrySetResult(0);
+        }
+    }
+
+    [Fact]
+    public async Task RunProcess_PersistsLaunchAfterWaitZeroReturns()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        (ProcessTools tools, JobManager jobs, RecordingLauncher launcher) = CreateProcessTools(allowSessionTargeting: false);
+        launcher.PublishDuringRun = false;
+
+        OperationResult<RunProcessResult> result = await tools.RunProcess(
+            "tools:tool.exe",
+            wait: 0,
+            cancellationToken: cancellationToken);
+
+        Assert.True(result.Success, result.Error);
+        Assert.Null(result.Value!.Launch);
+        Assert.Null(jobs.Get(result.Value.Job.Id).Value!.Launch);
+
+        ProcessLaunchReport published = SampleReport();
+        LaunchRequest request = Assert.Single(launcher.Requests);
+        request.Report!.Publish(published);
+
+        AssertLaunch(published, await WaitForStoredLaunch(jobs, result.Value.Job.Id, cancellationToken));
+    }
+
+    [Fact]
+    public async Task RunProcess_PersistsLaunchAfterTheCallerCancels()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        (ProcessTools tools, JobManager jobs, RecordingLauncher launcher) = CreateProcessTools(allowSessionTargeting: false);
+        launcher.PublishDuringRun = false;
+        launcher.Hold = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenSource request = new();
+        try
+        {
+            Task<OperationResult<RunProcessResult>> running = tools.RunProcess(
+                "tools:tool.exe",
+                wait: 5,
+                cancellationToken: request.Token);
+            await launcher.Started.Task.WaitAsync(cancellationToken);
+            request.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
+
+            ProcessLaunchReport published = SampleReport();
+            LaunchRequest captured = Assert.Single(launcher.Requests);
+            captured.Report!.Publish(published);
+            JobInfo job = Assert.Single(jobs.List());
+            AssertLaunch(published, await WaitForStoredLaunch(jobs, job.Id, cancellationToken));
+        }
+        finally
+        {
+            launcher.Hold.TrySetResult(0);
+        }
+    }
+
+    [Fact]
+    public void List_StandardNonAdminConsoleUserCannotElevate()
+    {
+        LogonSession standard = Assert.Single(Sessions(
+            allowSessionTargeting: false,
+            new SessionTokenRead(true, "default", false, "0x1:1"),
+            console: 1,
+            consoleHasToken: true,
+            Session(1, "Console", state: 0, user: @"LAB\user", lockState: "unlocked", hasUserToken: true))
+            .ListLogonSessions().Value!.Sessions);
+        Assert.True(standard.Capabilities!.CanLaunchUserProcess);
+        Assert.False(standard.Capabilities.CanElevate);
+
+        LogonSession elevated = Assert.Single(Sessions(
+            allowSessionTargeting: false,
+            new SessionTokenRead(true, "full", true, "0x1:1"),
+            console: 1,
+            consoleHasToken: true,
+            Session(1, "Console", state: 0, user: @"LAB\admin", lockState: "unlocked", hasUserToken: true))
+            .ListLogonSessions().Value!.Sessions);
+        Assert.True(elevated.Capabilities!.CanElevate);
+
+        LogonSession linked = Assert.Single(Sessions(
+            allowSessionTargeting: false,
+            new SessionTokenRead(true, "limited", false, "0x1:2"),
+            console: 1,
+            consoleHasToken: true,
+            Session(1, "Console", state: 0, user: @"LAB\admin", lockState: "unlocked", hasUserToken: true))
+            .ListLogonSessions().Value!.Sessions);
+        Assert.True(linked.Capabilities!.CanElevate);
+    }
+
+    [Fact]
+    public void List_ConsoleSessionReportsOpenManagedDesktops()
+    {
+        ListingDesktops desktops = new(["desk-b", "desk-a"]);
+        SessionTools tools = new(
+            new FakeSessions(
+                SessionSnapshot.Ok(
+                    1,
+                    true,
+                    [
+                        Session(1, "Console", state: 0, user: @"LAB\user", lockState: "unlocked", hasUserToken: true),
+                        Session(2, "RDP-Tcp#4", state: 0, user: @"LAB\other", lockState: "unlocked", hasUserToken: true)
+                    ]),
+                new SessionTokenRead(true, "full", true, "0x1:1")),
+            NullLogger<SessionTools>.Instance,
+            desktops,
+            new VestigoOptions());
+
+        LogonSessionList listed = tools.ListLogonSessions().Value!;
+        LogonSession console = Assert.Single(listed.Sessions, item => item.SessionId == 1);
+        LogonSession remote = Assert.Single(listed.Sessions, item => item.SessionId == 2);
+        Assert.Equal(["desk-a", "desk-b"], console.ManagedDesktopIds);
+        Assert.Empty(remote.ManagedDesktopIds!);
+        Assert.Equal(["desk-a", "desk-b"], tools.GetLogonSession(1).Value!.ManagedDesktopIds);
+        Assert.Empty(tools.GetLogonSession(2).Value!.ManagedDesktopIds!);
+        IManagedDesktopDirectory disabled = new DisabledDesktopDirectory();
+        Assert.Empty(disabled.ListSessionIds());
+    }
+
+    private static ProcessLaunchReport SampleReport() => new(4242, null, null, null, false, "unknown")
+    {
+        Context = "service",
+        UserName = @"LAB\user",
+        UserSid = "S-1-5-21-1001",
+        IntegrityLevel = "medium"
+    };
+
+    private static async Task<ProcessLaunchReport> WaitForStoredLaunch(JobManager jobs, string id, CancellationToken cancellationToken)
+    {
+        for (int attempt = 0; attempt < 50; attempt++)
+        {
+            ProcessLaunchReport? stored = jobs.Get(id).Value?.Launch;
+            if (stored is not null)
+            {
+                return stored;
+            }
+
+            await Task.Delay(20, cancellationToken);
+        }
+
+        Assert.Fail("Launch was not stored on the job.");
+        return null!;
+    }
+
     private static void AssertLaunch(ProcessLaunchReport expected, ProcessLaunchReport? actual)
     {
         Assert.NotNull(actual);
@@ -434,16 +654,36 @@ public class SessionOrchestrationTests : IDisposable
             return OperationResult<bool>.Ok(true);
         }
 
-        public Task<int> RunAsync(LaunchRequest request, JobContext output, CancellationToken cancellationToken)
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource<int>? Hold { get; set; }
+
+        public bool PublishDuringRun { get; set; } = true;
+
+        public async Task<int> RunAsync(LaunchRequest request, JobContext output, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             Requests.Add(request);
-            if (Report is not null)
+            Started.TrySetResult();
+            if (PublishDuringRun && Report is not null)
             {
                 request.Report?.Publish(Report);
             }
 
-            return Task.FromResult(0);
+            if (Hold is not null)
+            {
+                return await Hold.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            return 0;
         }
+    }
+
+    private sealed class ListingDesktops(IReadOnlyList<string> ids) : IManagedDesktopDirectory
+    {
+        public IReadOnlyList<string> ListSessionIds() => ids.OrderBy(id => id, StringComparer.Ordinal).ToArray();
+
+        public Task<OperationResult<ManagedDesktopLease>> LeaseForLaunchAsync(string sessionId, CancellationToken cancellationToken) =>
+            Task.FromResult(OperationResult<ManagedDesktopLease>.Fail("desktop_sessions_disabled", "not used"));
     }
 }

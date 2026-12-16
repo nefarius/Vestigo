@@ -176,16 +176,21 @@ internal static class ProcessIdentityReader
             return "unknown";
         }
 
-        return *ridPointer switch
-        {
-            0x0000 => "untrusted",
-            0x1000 => "low",
-            0x2000 => "medium",
-            0x2100 => "mediumPlus",
-            0x3000 => "high",
-            0x4000 => "system",
-            0x5000 => "protected",
-            _ => "unknown"
-        };
+        return ClassifyIntegrity(*ridPointer);
     }
+
+    /// <summary>
+    ///     Maps a mandatory-label RID onto the Windows integrity scale.
+    ///     Medium UIAccess (<c>0x2010</c>) stays in the medium band.
+    /// </summary>
+    internal static string ClassifyIntegrity(uint rid) => rid switch
+    {
+        < 0x1000 => "untrusted",
+        < 0x2000 => "low",
+        < 0x2100 => "medium",
+        < 0x3000 => "mediumPlus",
+        < 0x4000 => "high",
+        < 0x5000 => "system",
+        _ => "protected"
+    };
 }

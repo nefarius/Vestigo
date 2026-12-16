@@ -226,6 +226,12 @@ public interface IManagedDesktopDirectory
     /// </summary>
     Task<OperationResult<string?>> InputDesktopPathAsync(CancellationToken cancellationToken) =>
         Task.FromResult(OperationResult<string?>.Ok(null));
+
+    /// <summary>
+    ///     Ids of managed desktops that are open or input-active, in a stable order.
+    ///     Directories that do not track sessions return an empty list.
+    /// </summary>
+    IReadOnlyList<string> ListSessionIds() => [];
 }
 
 /// <summary>Used when the Desktop module is off. It cannot see or create test desktops.</summary>

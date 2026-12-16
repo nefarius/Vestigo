@@ -19,7 +19,10 @@ public static class ConsoleSessionReasons
 
     public const string ConsoleSessionHasNoToken = "console_session_has_no_token";
 
-    /// <summary>A user session is active or connected, but it is not the console session.</summary>
+    /// <summary>
+    ///     A non-console row is <c>WTSActive</c> or <c>WTSConnected</c>, including a connected row when none is active.
+    ///     <c>WTSConnected</c> is a client connection, not proof of a signed-in user.
+    /// </summary>
     public const string ActiveNonConsoleSessionOnly = "active_non_console_session_only";
 
     /// <summary>Caller-facing message. The reason is a separate token.</summary>

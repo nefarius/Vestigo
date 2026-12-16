@@ -18,7 +18,7 @@ public sealed class SessionTools(
     VestigoOptions? options = null)
 {
     [McpServerTool(Name = "list_logon_sessions", ReadOnly = true, Destructive = false)]
-    [Description("Lists Windows logon sessions. isCurrentInput marks the session interactive tools would use. Each row includes lockState (locked, unlocked, logonScreen, no_token, not_applicable, or unknown), hasUserToken, desktopAvailability (interactive_ready, locked_secure_desktop, disconnected_no_display, non_console_active, no_user_token, session_0, listener, or unavailable), and capabilities (canLaunchUserProcess, canElevate, canRunGuiCapture, canInjectInput, canReadUserHive). canLaunchUserProcess is true for a console session with a user token, and for another session only when Processes:AllowSessionTargeting is enabled. includeClientAddresses adds the client name and address; otherwise those fields are null and are not written to the log. Station names are displayed, not interpreted. There is no logoff or connect tool.")]
+    [Description("Lists Windows logon sessions. isCurrentInput marks the session interactive tools would use. Each row includes lockState (locked, unlocked, logonScreen, no_token, not_applicable, or unknown), hasUserToken, desktopAvailability (interactive_ready, locked_secure_desktop, disconnected_no_display, non_console_active, no_user_token, session_0, listener, or unavailable), and capabilities (canLaunchUserProcess, canElevate, canRunGuiCapture, canInjectInput, canReadUserHive). canLaunchUserProcess is true for a console session with a user token, and for another session only when Processes:AllowSessionTargeting is enabled. canElevate follows that rule, then is false when the opened token is a default non-administrator token. managedDesktopIds lists open managed desktops on the console session and is empty for every other session. includeClientAddresses adds the client name and address; otherwise those fields are null and are not written to the log. Station names are displayed, not interpreted. There is no logoff or connect tool.")]
     public OperationResult<LogonSessionList> ListLogonSessions(
         [Description("Include disconnected sessions. Default true.")] bool includeDisconnected = true,
         [Description("Include listener rows such as RDP-Tcp. Default false.")] bool includeListeners = false,
@@ -79,9 +79,12 @@ public sealed class SessionTools(
         LogonSession projected = Project(session, snapshot, includeClientAddresses);
         SessionTokenRead token = platform.ReadToken(session.SessionId);
         SessionExecutionCapabilities? capabilities = projected.Capabilities;
-        if (capabilities is not null && token.Opened && token.Elevation == "default" && token.IsAdministrator == false)
+        if (capabilities is not null)
         {
-            capabilities = capabilities with { CanElevate = false };
+            capabilities = capabilities with
+            {
+                CanElevate = ComputeCanElevate(capabilities.CanLaunchUserProcess, token)
+            };
         }
 
         logger.LogInformation(
@@ -124,9 +127,10 @@ public sealed class SessionTools(
         string desktopAvailability = DesktopAvailability(session.SessionId, state, hasUserToken, lockState, isConsole);
         bool allowTargeting = options?.Processes.AllowSessionTargeting ?? false;
         bool canLaunchUserProcess = session.SessionId != 0 && hasUserToken && (isConsole || allowTargeting);
+        SessionTokenRead? token = canLaunchUserProcess ? platform.ReadToken(session.SessionId) : null;
         SessionExecutionCapabilities capabilities = new(
             canLaunchUserProcess,
-            canLaunchUserProcess,
+            ComputeCanElevate(canLaunchUserProcess, token),
             desktopAvailability == "interactive_ready",
             desktopAvailability == "interactive_ready",
             isConsole && hasUserToken);
@@ -151,10 +155,20 @@ public sealed class SessionTools(
 
     private IReadOnlyList<string> ManagedDesktopIds(bool isConsole)
     {
-        // LeaseForLaunchAsync, DescribeAsync, and InputDesktopPathAsync do not list session ids.
-        _ = isConsole && desktops is not null;
-        return [];
+        if (!isConsole || desktops is null)
+        {
+            return [];
+        }
+
+        return desktops.ListSessionIds();
     }
+
+    /// <summary>
+    ///     A launch can request the linked administrator token only when a user process can be started
+    ///     and the opened token is not a standard (default, non-administrator) token.
+    /// </summary>
+    private static bool ComputeCanElevate(bool canLaunchUserProcess, SessionTokenRead? token) =>
+        canLaunchUserProcess && token is not { Opened: true, Elevation: "default", IsAdministrator: false };
 
     private static string DesktopAvailability(uint sessionId, string state, bool hasUserToken, string lockState, bool isConsole)
     {
