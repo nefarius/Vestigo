@@ -42,6 +42,11 @@ public sealed class JobTools(JobManager jobs)
         [Description("When true, attach the end of the stream instead of reading from outputOffset.")] bool tail = true,
         CancellationToken cancellationToken = default)
     {
+        if (includeOutput && stream is not ("combined" or "stdout" or "stderr"))
+        {
+            return OperationResult<JobInfo>.Fail("invalid_request", "stream must be 'combined', 'stdout', or 'stderr'.");
+        }
+
         OperationResult<JobInfo> result = await jobs.WaitAsync(
             jobId,
             TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 0, 300)),
@@ -53,6 +58,7 @@ public sealed class JobTools(JobManager jobs)
 
         bool running = info.State == JobState.Running;
         JobOutputPage? output = null;
+        string? error = info.Error;
         if (includeOutput)
         {
             OperationResult<JobOutputPage> page = await jobs.ReadOutputAsync(
@@ -64,15 +70,19 @@ public sealed class JobTools(JobManager jobs)
                 cancellationToken: cancellationToken).ConfigureAwait(false);
             if (!page.Success)
             {
-                return OperationResult<JobInfo>.Fail(page.ErrorCode!, page.Error!);
+                string note = $"Output page was not read ({page.ErrorCode}): {page.Error}";
+                error = string.IsNullOrEmpty(info.Error) ? note : info.Error + " " + note;
             }
-
-            output = page.Value;
+            else
+            {
+                output = page.Value;
+            }
         }
 
         return OperationResult<JobInfo>.Ok(info with
         {
             Output = output,
+            Error = error,
             TimedOut = running,
             StillRunning = running
         });

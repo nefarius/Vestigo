@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.Json.Serialization;
@@ -70,6 +69,9 @@ public sealed class JobContext
     private volatile bool _truncated;
     private volatile bool _outputLimitKilled;
     private bool _markerWritten;
+    private bool _directSpools;
+    private long _syncedStdout;
+    private long _syncedStderr;
 
     internal JobContext(string id, string outputPath, long limit)
     {
@@ -85,7 +87,10 @@ public sealed class JobContext
 
     public string JobId { get; }
 
-    /// <summary>Combined spool. Child processes that call <see cref="WriteStdout" /> also append here.</summary>
+    /// <summary>
+    ///     Combined spool. <see cref="WriteStdout" /> and <see cref="WriteStderr" /> append here in call order.
+    ///     Direct child writes are copied here as they are observed, so this file only grows.
+    /// </summary>
     public string OutputPath { get; }
 
     /// <summary>Stdout spool. Interactive children write this file directly.</summary>
@@ -156,17 +161,25 @@ public sealed class JobContext
             _markerWritten = true;
             _truncated = true;
             byte[] bytes = TruncationMarker();
-            long combined = FileLength(OutputPath);
-            long stdout = FileLength(StdoutPath);
-            long stderr = FileLength(StderrPath);
-            if (combined == 0 && (stdout > 0 || stderr > 0))
+            if (_directSpools)
             {
-                // Keep the combined file empty so a later combined read still returns the split spools.
-                Append(stderr > 0 ? StderrPath : StdoutPath, bytes);
+                SyncPendingUnlocked();
+                Append(OutputPath, bytes);
             }
             else
             {
-                Append(OutputPath, bytes);
+                long combined = FileLength(OutputPath);
+                long stdout = FileLength(StdoutPath);
+                long stderr = FileLength(StderrPath);
+                if (combined == 0 && (stdout > 0 || stderr > 0))
+                {
+                    // No combined bytes yet: keep the marker on a split spool the child is already writing.
+                    Append(stderr > 0 ? StderrPath : StdoutPath, bytes);
+                }
+                else
+                {
+                    Append(OutputPath, bytes);
+                }
             }
 
             SignalOutput();
@@ -183,38 +196,54 @@ public sealed class JobContext
     }
 
     /// <summary>
-    ///     Copies direct child stdout and stderr into <see cref="OutputPath" /> when that combined file is still empty.
-    ///     Interactive launches write the split spools themselves; this keeps <see cref="OutputPath" /> readable afterwards.
+    ///     Interactive children write <see cref="StdoutPath" /> and <see cref="StderrPath" /> themselves.
+    ///     Combined reads then append newly observed bytes onto <see cref="OutputPath" /> so offsets never move.
     /// </summary>
-    internal void MaterializeCombined()
+    internal void UseDirectSpools()
     {
         lock (_gate)
         {
-            if (FileLength(OutputPath) > 0)
-            {
-                return;
-            }
-
-            long stdout = FileLength(StdoutPath);
-            long stderr = FileLength(StderrPath);
-            if (stdout == 0 && stderr == 0)
-            {
-                return;
-            }
-
-            if (stdout > 0)
-            {
-                CopyInto(OutputPath, StdoutPath, stdout);
-            }
-
-            if (stderr > 0)
-            {
-                CopyInto(OutputPath, StderrPath, stderr);
-            }
-
-            SignalOutput();
+            _directSpools = true;
         }
     }
+
+    /// <summary>
+    ///     Appends direct-child bytes not yet copied into <see cref="OutputPath" />.
+    ///     Pending stdout is copied before pending stderr. The combined file only grows.
+    /// </summary>
+    internal void SyncDirectSpools()
+    {
+        lock (_gate)
+        {
+            if (SyncPendingUnlocked() > 0)
+            {
+                SignalOutput();
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Reads the three spool lengths under the same lock <see cref="AppendCapped" /> holds.
+    ///     A combined read copies direct-child bytes first so the combined length matches that append-only file.
+    /// </summary>
+    internal (long Combined, long Stdout, long Stderr) SnapshotLengths(bool syncDirectSpools)
+    {
+        lock (_gate)
+        {
+            if (syncDirectSpools && SyncPendingUnlocked() > 0)
+            {
+                SignalOutput();
+            }
+
+            return (FileLength(OutputPath), FileLength(StdoutPath), FileLength(StderrPath));
+        }
+    }
+
+    /// <summary>
+    ///     Copies any direct child stdout and stderr bytes not yet appended to <see cref="OutputPath" />.
+    ///     Interactive launches call this again when the process exits.
+    /// </summary>
+    internal void MaterializeCombined() => SyncDirectSpools();
 
     internal Task WaitForOutputAsync(CancellationToken cancellationToken)
     {
@@ -246,14 +275,55 @@ public sealed class JobContext
                 _markerWritten = true;
             }
 
+            if (_directSpools)
+            {
+                SyncPendingUnlocked();
+            }
+
             if (streamPath is not null)
             {
                 Append(streamPath, bytes);
             }
 
             Append(OutputPath, bytes);
+            if (streamPath == StdoutPath)
+            {
+                // Already mirrored into the combined log. A later direct sync must not copy these bytes again.
+                _syncedStdout += bytes.Length;
+            }
+            else if (streamPath == StderrPath)
+            {
+                _syncedStderr += bytes.Length;
+            }
+
             SignalOutput();
         }
+    }
+
+    /// <summary>Caller holds <see cref="_gate" />. Returns how many new bytes were appended to the combined log.</summary>
+    private long SyncPendingUnlocked()
+    {
+        if (!_directSpools)
+        {
+            return 0;
+        }
+
+        long copied = CopyNew(StdoutPath, ref _syncedStdout);
+        copied += CopyNew(StderrPath, ref _syncedStderr);
+        return copied;
+    }
+
+    private long CopyNew(string source, ref long synced)
+    {
+        long length = FileLength(source);
+        if (length <= synced)
+        {
+            return 0;
+        }
+
+        long copied = CopyRange(source, synced, length - synced, OutputPath);
+        synced += copied;
+        return copied;
     }
 
     private void SignalOutput()
@@ -272,23 +342,44 @@ public sealed class JobContext
         stream.Write(bytes);
     }
 
-    private static void CopyInto(string destination, string source, long length)
+    private static long CopyRange(string source, long offset, long count, string destination)
     {
-        using FileStream input = new(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        using FileStream output = new(destination, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-        byte[] buffer = new byte[8192];
-        long remaining = length;
-        while (remaining > 0)
+        long copied = 0;
+        try
         {
-            int read = input.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
-            if (read <= 0)
+            using FileStream input = new(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (offset > input.Length)
             {
-                break;
+                return 0;
             }
 
-            output.Write(buffer, 0, read);
-            remaining -= read;
+            using FileStream output = new(destination, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            if (offset > 0)
+            {
+                input.Seek(offset, SeekOrigin.Begin);
+            }
+
+            byte[] buffer = new byte[8192];
+            long remaining = Math.Min(count, input.Length - offset);
+            while (remaining > 0)
+            {
+                int read = input.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                output.Write(buffer, 0, read);
+                copied += read;
+                remaining -= read;
+            }
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A later sync retries from the last byte that reached the combined log.
+        }
+
+        return copied;
     }
 
     private static byte[] TruncationMarker() =>
@@ -638,14 +729,17 @@ public sealed class JobManager : BackgroundService
         int? startLine,
         int? lineCount)
     {
+        // Read the terminal state before measuring. Complete runs only after the work method returns,
+        // and an interactive run flushes the combined spool before that. If the job is already terminal,
+        // this page sees every flushed byte. If it becomes terminal while the lengths are measured,
+        // finished stays false so the caller polls once more and cannot miss the tail.
+        bool finished = entry.State != JobState.Running;
         List<SpoolSpan> spans = SpansFor(entry.Context, stream);
         long total = 0;
         foreach (SpoolSpan span in spans)
         {
             total += span.Length;
         }
-
-        bool finished = entry.State != JobState.Running;
         int budget = Math.Clamp(limit ?? _options.MaxJobReadBytes, 1, _options.MaxJobReadBytes);
         if (startLine is not null || lineCount is not null)
         {
@@ -809,33 +903,18 @@ public sealed class JobManager : BackgroundService
 
     private static List<SpoolSpan> SpansFor(JobContext context, string stream)
     {
+        // One locked snapshot. AppendCapped updates a stream file and the combined file under the same lock,
+        // so a service job's combined length cannot be observed mid-write. Interactive jobs copy new
+        // split-spool bytes onto the combined file first; that file is append-only, so combined offsets do not shift.
+        (long combined, long stdout, long stderr) = context.SnapshotLengths(syncDirectSpools: stream == "combined");
         if (stream == "stdout")
         {
-            return [new SpoolSpan(context.StdoutPath, FileLength(context.StdoutPath))];
+            return [new SpoolSpan(context.StdoutPath, stdout)];
         }
 
         if (stream == "stderr")
         {
-            return [new SpoolSpan(context.StderrPath, FileLength(context.StderrPath))];
-        }
-
-        long combined = FileLength(context.OutputPath);
-        long stdout = FileLength(context.StdoutPath);
-        long stderr = FileLength(context.StderrPath);
-        if (stdout + stderr > combined)
-        {
-            List<SpoolSpan> spans = [];
-            if (stdout > 0)
-            {
-                spans.Add(new SpoolSpan(context.StdoutPath, stdout));
-            }
-
-            if (stderr > 0)
-            {
-                spans.Add(new SpoolSpan(context.StderrPath, stderr));
-            }
-
-            return spans;
+            return [new SpoolSpan(context.StderrPath, stderr)];
         }
 
         return [new SpoolSpan(context.OutputPath, combined)];
@@ -913,18 +992,6 @@ public sealed class JobManager : BackgroundService
         return written;
     }
 
-    private static long FileLength(string path)
-    {
-        try
-        {
-            return File.Exists(path) ? new FileInfo(path).Length : 0;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return 0;
-        }
-    }
-
     private async Task RunAsync(
         JobEntry entry,
         Func<JobContext, CancellationToken, Task<int>> work,
@@ -959,7 +1026,9 @@ public sealed class JobManager : BackgroundService
         }
         catch (OperationCanceledException) when (timeoutSource is { IsCancellationRequested: true })
         {
-            KillProcessTree(entry);
+            // ServiceProcessRunner (CliWrap) and InteractiveProcessRunner (TerminateJobObject) already
+            // end the process tree when this token is cancelled. Killing by bare PID after that returns
+            // can hit an unrelated process that reused the id.
             string seconds = (executionTimeout ?? TimeSpan.Zero).TotalSeconds.ToString("0.#", CultureInfo.InvariantCulture);
             entry.Complete(
                 JobState.Failed,
@@ -994,25 +1063,6 @@ public sealed class JobManager : BackgroundService
             }
 
             entry.Context.PulseOutput();
-        }
-    }
-
-    private static void KillProcessTree(JobEntry entry)
-    {
-        ProcessLaunchReport? launch = entry.Launch;
-        if (launch is null || launch.ProcessId == Environment.ProcessId)
-        {
-            return;
-        }
-
-        try
-        {
-            using Process process = Process.GetProcessById(launch.ProcessId);
-            process.Kill(entireProcessTree: true);
-        }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException or AggregateException)
-        {
-            // The runner cancels the same tree; a process that has already exited is fine.
         }
     }
 

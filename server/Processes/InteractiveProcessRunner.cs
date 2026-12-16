@@ -45,6 +45,9 @@ internal static class InteractiveProcessRunner
 
     public static async Task<int> RunAsync(LaunchRequest request, JobContext output, CancellationToken cancellationToken)
     {
+        // The child writes the split spools directly. Copy newly appended bytes into the combined log
+        // while it runs so stream=combined offsets stay append-only.
+        output.UseDirectSpools();
         using PreparedToken token = OpenUserToken(request.Elevated, request.TargetSessionId);
         using SafeFileHandle stdoutSpool = OpenSpool(output.StdoutPath);
         using SafeFileHandle stderrSpool = OpenSpool(output.StderrPath);
@@ -92,8 +95,6 @@ internal static class InteractiveProcessRunner
             await Task.Run(() => PInvoke.WaitForSingleObject(started.Process, PInvoke.INFINITE), CancellationToken.None).ConfigureAwait(false);
             await monitorStop.CancelAsync().ConfigureAwait(false);
             await monitor.ConfigureAwait(false);
-            output.MaterializeCombined();
-
             cancellationToken.ThrowIfCancellationRequested();
             return PInvoke.GetExitCodeProcess(started.Process, out uint exitCode) ? unchecked((int)exitCode) : -1;
         }
@@ -106,12 +107,15 @@ internal static class InteractiveProcessRunner
 
             // KILL_ON_JOB_CLOSE: closing the job (by disposing `job`) ends any descendants still running.
             PInvoke.TerminateJobObject(job, 1);
+            // The process tree is stopped, so the split spools will not grow. Append whatever is still missing.
+            output.MaterializeCombined();
         }
     }
 
     /// <summary>
-    ///     The child writes the spool file directly, bypassing <see cref="JobContext.Write" />, so poll its size and
-    ///     end the whole job tree once it passes the output limit.
+    ///     The child writes the split spools directly, bypassing <see cref="JobContext.Write" />. Copy newly appended
+    ///     stdout, then stderr, onto the combined log so its offsets stay stable, and end the job tree once the
+    ///     spool passes the output limit.
     /// </summary>
     private static async Task MonitorOutputLimitAsync(JobContext output, SafeFileHandle job, CancellationToken stop)
     {
@@ -121,6 +125,7 @@ internal static class InteractiveProcessRunner
             long seen = output.OutputBytes;
             while (await timer.WaitForNextTickAsync(stop).ConfigureAwait(false))
             {
+                output.SyncDirectSpools();
                 long now = output.OutputBytes;
                 if (now != seen)
                 {

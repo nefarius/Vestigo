@@ -82,6 +82,58 @@ public class JobOutputErgonomicsTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadOutputAsync_InteractiveCombinedOffsetsStayStableWhenStdoutGrows()
+    {
+        JobManager jobs = CreateJobs();
+        TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource grew = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        string id = await Start(jobs, async (context, token) =>
+        {
+            context.UseDirectSpools();
+            await AppendSpoolAsync(context.StdoutPath, "AAAA", token);
+            await AppendSpoolAsync(context.StderrPath, "EE", token);
+            ready.TrySetResult();
+            await grew.Task.WaitAsync(token);
+            await AppendSpoolAsync(context.StdoutPath, "BB", token);
+            release.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        });
+
+        try
+        {
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            JobOutputPage first = await Read(jobs, id, offset: 0, stream: "combined");
+            Assert.Equal("AAAAEE", first.Text);
+            Assert.Equal(6L, first.NextOffset);
+            Assert.Equal(6L, first.TotalBytes);
+            Assert.False(first.Completed);
+            Assert.Equal("running", first.JobStateName);
+
+            grew.TrySetResult();
+            await release.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+
+            JobOutputPage second = await Read(jobs, id, first.NextOffset, stream: "combined");
+            Assert.Equal("BB", second.Text);
+            Assert.Equal(first.NextOffset + Encoding.UTF8.GetByteCount("BB"), second.NextOffset);
+            Assert.DoesNotContain("EE", second.Text, StringComparison.Ordinal);
+            Assert.DoesNotContain("AAAA", second.Text, StringComparison.Ordinal);
+            Assert.False(second.Completed);
+
+            JobOutputPage all = await Read(jobs, id, offset: 0, stream: "combined");
+            Assert.Equal("AAAAEEBB", all.Text);
+            Assert.Equal(first.Text + second.Text, all.Text);
+            Assert.Equal("AAAABB", (await Read(jobs, id, stream: "stdout")).Text);
+            Assert.Equal("EE", (await Read(jobs, id, stream: "stderr")).Text);
+        }
+        finally
+        {
+            jobs.Cancel(id);
+        }
+    }
+
+    [Fact]
     public async Task ReadOutputAsync_FromEndKeepsUtf8CharactersIntact()
     {
         string tail = "\u00E9\u00DF\u20AC\U0001F642";
@@ -244,7 +296,75 @@ public class JobOutputErgonomicsTests : IDisposable
         Assert.Equal(Encoding.UTF8.GetByteCount(stderr), checked((int)info.Output.TotalBytes));
         Assert.Equal((bool?)false, info.TimedOut);
         Assert.Equal((bool?)false, info.StillRunning);
+            Assert.Equal((bool?)true, info.CommandSucceeded);
+    }
+
+    [Fact]
+    public async Task WaitJob_InvalidStreamFailsBeforeTheWait()
+    {
+        JobManager jobs = CreateJobs();
+        JobTools tools = new(jobs);
+        TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        string id = await Start(jobs, async (_, token) =>
+        {
+            started.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        });
+
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            Stopwatch elapsed = Stopwatch.StartNew();
+            OperationResult<JobInfo> result = await tools.WaitJob(
+                id,
+                timeoutSeconds: 30,
+                includeOutput: true,
+                stream: "both",
+                cancellationToken: Cancel);
+            elapsed.Stop();
+
+            Assert.False(result.Success);
+            Assert.Equal("invalid_request", result.ErrorCode);
+            Assert.Null(result.Value);
+            Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(2), $"invalid stream waited {elapsed.Elapsed}");
+            Assert.Equal(JobState.Running, jobs.Get(id).Value!.State);
+        }
+        finally
+        {
+            jobs.Cancel(id);
+        }
+    }
+
+    [Fact]
+    public async Task WaitJob_KeepsJobStateWhenOutputPageCannotBeRead()
+    {
+        JobManager jobs = CreateJobs();
+        JobTools tools = new(jobs);
+        string id = await Start(jobs, (context, _) =>
+        {
+            context.WriteStdout("kept\n");
+            return Task.FromResult(0);
+        });
+
+        OperationResult<JobInfo> result = await tools.WaitJob(
+            id,
+            timeoutSeconds: 10,
+            includeOutput: true,
+            stream: "stdout",
+            outputOffset: -1,
+            tail: false,
+            cancellationToken: Cancel);
+
+        Assert.True(result.Success, result.Error);
+        JobInfo info = result.Value!;
+        Assert.Equal(JobState.Succeeded, info.State);
+        Assert.Equal("succeeded", info.StateName);
+        Assert.Equal("none", info.FailureKind);
         Assert.Equal((bool?)true, info.CommandSucceeded);
+        Assert.Null(info.Output);
+        Assert.Contains("invalid_request", info.Error, StringComparison.Ordinal);
+        Assert.Contains("offset cannot be negative", info.Error, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -416,7 +536,7 @@ public class JobOutputErgonomicsTests : IDisposable
             output.WriteStdout("still-going\n");
             await Task.Delay(Timeout.Infinite, token);
             return 0;
-        });
+        }, publishLaunch: true);
         (ProcessTools timed, JobManager jobs) = CreateProcessTools(blocking);
         try
         {
@@ -450,7 +570,7 @@ public class JobOutputErgonomicsTests : IDisposable
         {
             await Task.Delay(Timeout.Infinite, token);
             return 0;
-        });
+        }, publishLaunch: true);
         (ProcessTools tools, JobManager jobs) = CreateProcessTools(blocking);
         try
         {
@@ -519,6 +639,12 @@ public class JobOutputErgonomicsTests : IDisposable
         JobManager jobs = CreateJobs();
         string id = await Start(jobs, work, executionTimeout);
         return await AwaitJob(jobs, id, executionTimeout is null ? TimeSpan.FromSeconds(10) : TimeSpan.FromSeconds(5));
+    }
+
+    private static async Task AppendSpoolAsync(string path, string text, CancellationToken cancellationToken)
+    {
+        await using FileStream stream = new(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+        await stream.WriteAsync(Encoding.UTF8.GetBytes(text), cancellationToken);
     }
 
     private static async Task<JobInfo> AwaitJob(JobManager jobs, string id, TimeSpan? timeout = null)
@@ -595,12 +721,26 @@ public class JobOutputErgonomicsTests : IDisposable
         Assert.Equal(names, found.OrderBy(name => name, StringComparer.Ordinal).ToArray());
     }
 
-    private sealed class ScriptedLauncher(Func<JobContext, CancellationToken, Task<int>> run) : IProcessLauncher
+    private sealed class ScriptedLauncher(Func<JobContext, CancellationToken, Task<int>> run, bool publishLaunch = false) : IProcessLauncher
     {
         public OperationResult<bool> CheckAvailability(LaunchContext context, bool elevated) =>
             OperationResult<bool>.Ok(true);
 
-        public Task<int> RunAsync(LaunchRequest request, JobContext output, CancellationToken cancellationToken) =>
-            run(output, cancellationToken);
+        public Task<int> RunAsync(LaunchRequest request, JobContext output, CancellationToken cancellationToken)
+        {
+            if (publishLaunch)
+            {
+                request.Report?.Publish(new ProcessLaunchReport(
+                    4242,
+                    1,
+                    "winsta0",
+                    "default",
+                    false,
+                    "limited",
+                    Context: "service"));
+            }
+
+            return run(output, cancellationToken);
+        }
     }
 }
