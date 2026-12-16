@@ -580,9 +580,20 @@ public sealed class JobManager : BackgroundService
             return OperationResult<JobInfo>.Fail("job_not_found", $"Job '{id}' does not exist.");
         }
 
-        if (entry.Task is { } task)
+        if (!entry.Completion.Task.IsCompleted)
         {
-            await Task.WhenAny(task, Task.Delay(timeout, cancellationToken)).ConfigureAwait(false);
+            // Completion is signaled from RunAsync's finally, so a wait that observes the entry
+            // before Task is assigned still blocks until the job finishes.
+            using CancellationTokenSource delay = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            Task pause = Task.Delay(timeout, delay.Token);
+            try
+            {
+                await Task.WhenAny(entry.Completion.Task, pause).ConfigureAwait(false);
+            }
+            finally
+            {
+                delay.Cancel();
+            }
         }
 
         return OperationResult<JobInfo>.Ok(entry.Snapshot());
@@ -1170,13 +1181,13 @@ public sealed class JobManager : BackgroundService
         }
         catch (ProcessLaunchException ex)
         {
-            entry.Context.WriteLine($"{ex.GetType().Name}: {ex.Message}");
+            TryWriteFailure(entry, $"{ex.GetType().Name}: {ex.Message}");
             entry.Complete(JobState.Failed, null, ex.Message, FailureLaunch, ex.Code);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             _logger?.LogWarning(ex, "Job {JobId} ({Kind}) failed", entry.Id, entry.Kind);
-            entry.Context.WriteLine($"{ex.GetType().Name}: {ex.Message}");
+            TryWriteFailure(entry, $"{ex.GetType().Name}: {ex.Message}");
             entry.Complete(JobState.Failed, null, $"{ex.GetType().Name}: {ex.Message}", FailureInternal, FailureInternal);
         }
         finally
@@ -1193,10 +1204,33 @@ public sealed class JobManager : BackgroundService
                 }
             }
 
+            // A spool or logging failure must not leave the entry Running when Completion is signaled.
+            if (entry.State == JobState.Running)
+            {
+                entry.Complete(
+                    JobState.Failed,
+                    null,
+                    "The job failed before its terminal state was recorded.",
+                    FailureInternal,
+                    FailureInternal);
+            }
+
             entry.Context.PulseOutput();
+            entry.Completion.TrySetResult();
         }
     }
 
+    private static void TryWriteFailure(JobEntry entry, string line)
+    {
+        try
+        {
+            entry.Context.WriteLine(line);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The terminal state is still published when the spool cannot be appended.
+        }
+    }
     private static string StateName(JobState state) => state switch
     {
         JobState.Succeeded => "succeeded",
@@ -1249,6 +1283,9 @@ public sealed class JobManager : BackgroundService
         public DateTimeOffset StartedAt { get; } = DateTimeOffset.UtcNow;
 
         public Task? Task { get; set; }
+
+        /// <summary>Completes when the job finishes, including cancellation and failure.</summary>
+        public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public JobState State => (JobState)Volatile.Read(ref _state);
 

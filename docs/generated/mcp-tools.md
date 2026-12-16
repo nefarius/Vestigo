@@ -2134,6 +2134,36 @@ Checks the embedded Authenticode signature and, when the file has none, the Wind
 | `revocation` | `string` | no | `cacheOnly` | none, cacheOnly (default), or online. |
 | `includeSigner` | `bool` | no | `false` | Include signer subject, issuer, and thumbprint. |
 
+## `wait_for_condition`
+
+Waits until a condition stays true, or until the timeout elapses. kind is process_started, process_exited, service_state, path_exists, path_absent, file_content_match, tcp_endpoint_ready, window_present, window_absent, or job_terminal. A disabled owning module fails with module_disabled and does not poll. timeoutSeconds is clamped to 1..300, pollIntervalMs to 100..5000 (at least 500 for window kinds), and stabilityMs to 0..30000. The condition must remain true for stabilityMs; a false check restarts that clock. Timeout returns success with Satisfied false and TimedOut true. file_content_match returns only a short snippet and does not log file contents. Loopback tcp_endpoint_ready is allowed directly. Any other destination requires Diagnostics, AllowNetworkProbes, and AllowedProbeDestinations. job_terminal waits on the job instead of polling.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `kind` | `string` | yes |  | process_started, process_exited, service_state, path_exists, path_absent, file_content_match, tcp_endpoint_ready, window_present, window_absent, or job_terminal. |
+| `pid` | `int?` | no | `null` | Process id. For process_exited, a later start time means the original process exited. |
+| `processName` | `string` | no | `null` | Process name, with or without .exe. Case-insensitive. |
+| `sessionId` | `int?` | no | `null` | Windows session id. For windows, this filters the enumerated session and does not retarget the helper. |
+| `expectedStartTimeUtc` | `DateTimeOffset?` | no | `null` | Process start time. For process_exited this requires pid. A different start time on that pid means the original process exited. An unreadable start time does not. |
+| `serviceName` | `string` | no | `null` | Windows service name. |
+| `expectedState` | `string` | no | `null` | stopped, start_pending, stop_pending, running, continue_pending, pause_pending, or paused. |
+| `path` | `string` | no | `null` | root:relative\path or an absolute path inside a root with Read access. |
+| `entryType` | `string` | no | `null` | any (default), file, or directory. |
+| `pattern` | `string` | no | `null` | Literal text, or a regular expression when isRegex is true. Required for file_content_match. |
+| `isRegex` | `bool` | no | `false` | When true, pattern is a regular expression with a one-second timeout. Default is an ordinal literal. |
+| `fromOffset` | `long?` | no | `null` | Byte offset to start reading. Cannot be combined with tailBytes. The read is at most 1 MiB. |
+| `tailBytes` | `int?` | no | `null` | Read only the last N bytes, clamped to 1 MiB. Cannot be combined with fromOffset. |
+| `host` | `string` | no | `null` | Host name or IP address. Loopback and localhost skip the Diagnostics probe gate. |
+| `port` | `int?` | no | `null` | TCP port, 1-65535. |
+| `titleRegex` | `string` | no | `null` | Case-insensitive regular expression matched against window titles, with a one-second timeout. |
+| `className` | `string` | no | `null` | Window class name, case-insensitive. |
+| `context` | `string` | no | `null` | interactive (default) or service. |
+| `jobId` | `string` | no | `null` | Job id for job_terminal. |
+| `expectedStates` | `string[]` | no | `null` | Terminal states to accept: succeeded, failed, or cancelled. Omit to accept any finished job. |
+| `timeoutSeconds` | `int` | no | `30` | Maximum seconds to wait. Clamped to 1..300. |
+| `pollIntervalMs` | `int` | no | `500` | Milliseconds between checks. Clamped to 100..5000, and at least 500 for window kinds. |
+| `stabilityMs` | `int` | no | `0` | Milliseconds the condition must stay true. A false check resets the clock. Clamped to 0..30000. Ignored for job_terminal. |
+
 ## `wait_job`
 
 Waits up to the given number of seconds for a job to finish and returns its state. includeOutput attaches one output page.
