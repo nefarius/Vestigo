@@ -203,6 +203,20 @@ If the target is locked, for example a loaded driver or running executable, the 
 
 `GET /files/{root}/{path}` streams a file from a root with `Read` access and supports `Range` requests.
 
+## Configuration snapshots
+
+The `ConfigSnapshots` module is disabled by default (`Vestigo:Modules:ConfigSnapshots:Enabled`) and needs `Files`. It stores named copies of files that sit in a root with both `Read` and `Write`, compares those copies with the live files, and rolls them back. Registry values are not part of a snapshot. Read [security.md](security.md#configuration-snapshots) and [limitations.md](limitations.md#configuration-snapshots).
+
+`create_config_snapshot` copies each path byte for byte into a snapshot named `name`. A name is 1–64 characters of letters, digits, `.`, `_`, or `-`, and must start with a letter or digit. Paths use the same `root:relative` form as the file tools. A missing file is recorded with `Existed: false` so a later restore can delete it; the parent directory must still lie in the root. `ttlMinutes` overrides the 24-hour default, up to `ConfigSnapshots:MaxTtl`. `overwrite` replaces a snapshot that already uses that name. The call fails when the file count exceeds `MaxFilesPerSnapshot`, the copied bytes exceed `MaxSnapshotBytes`, or the kept snapshots would exceed `MaxSnapshots`. Symlinks, junctions, and other reparse points are refused.
+
+`list_config_snapshots` returns snapshots that have not expired, newest first.
+
+`delete_config_snapshot` removes one snapshot and its stored bytes.
+
+`diff_config_snapshot` compares every entry with the live file. `status` is `unchanged`, `modified` (bytes differ), `created` (the snapshot recorded the file as absent and it now exists), `deleted` (the snapshot recorded the file and it is now gone), or `metadata_changed` (attributes or the captured SDDL differ while the bytes match). A short text summary is added for a small UTF-8 or UTF-16 file that changed. File contents and SDDL strings are not written to the log.
+
+`restore_config_snapshot` writes the selected paths back through the same atomic replace the file tools use. An entry with `Existed: false` is deleted when the live file is present. `restorePermissions` reapplies the captured SDDL. `verify` re-reads the live bytes and permissions and reports whether they match. Pass `expectedCurrentHashes` (uppercase or lowercase SHA-256, or `absent` when the file should be missing), keyed by the requested path or the full path, to refuse a restore that would overwrite an unexpected live file. A mismatch, or a selected file omitted from that map, returns item status `conflict` and leaves the file alone unless `force` is true. An empty or omitted map is a normal rollback after the test edits you intend to undo.
+
 ## Diagnostics
 
 The `Diagnostics` module is disabled by default (`Vestigo:Modules:Diagnostics:Enabled`). It inspects PE files inside a root with `Read` access, lists modules loaded in a process, reads SetupAPI history, explains a device problem code, and inventories graphics adapters, process and machine-wide connections, TCP EStats, routing/DNS/proxy configuration, media capabilities, and Windows Error Reporting metadata. Capture probes, network probes (including latency and path), audible audio probes, process dumps, kernel dump staging, firewall inventory, and Driver Verifier changes stay off until their own gates are on. A valid Authenticode signature does not mean Windows will load the file as a kernel driver. Read [security.md](security.md#diagnostics) first.

@@ -203,6 +203,10 @@ Windows work; its concurrency slot remains held until completion. A stuck call
 requires operator investigation. Restart Manager results are best-effort and
 are not permission to replace a file. See [Windows servicing diagnostics](windows-servicing.md).
 
+## Configuration snapshots
+
+`ConfigSnapshots` is off by default (`Vestigo:Modules:ConfigSnapshots:Enabled`) and requires `Files`. Enabling it without `ApiTokens` is allowed and logs a startup `SECURITY WARNING`. Creating or restoring a snapshot requires a root with both `Read` and `Write`. Paths are resolved with the same root policy as the file tools, so a path outside those roots, a read-only root, an alternate data stream, or a symlink, junction, or other reparse point is refused. Snapshot bytes are stored under the protected ProgramData spool (`snapshots`), not in the Write root, and a snapshot name cannot traverse out of that directory. `restore_config_snapshot` leaves a file untouched when `expectedCurrentHashes` does not match the live SHA-256 (or `absent` when the file is missing) unless `force` is true. File contents and SDDL strings are not written to the log.
+
 ## External plugin trust
 
 External plugins are disabled by default and execute trusted code with the Windows service identity, potentially LocalSystem. AssemblyLoadContext provides dependency isolation, not security isolation. Loading requires explicit administrative or pinned-package trust and protected Windows ACLs; reparse deployments and untrusted writers are rejected without repair. File/path tools deny mutations to plugin trees, activation settings and their ancestors. Administrator-equivalent process, service, registry, environment and installer operations can bypass application path guards and must remain restricted to administrators. Every valid API token can access every enabled plugin tool; there are no per-plugin token scopes. Plugin endpoints inherit authentication and cannot declare AllowAnonymous. See [plugins](plugins.md) for installation, capability warnings and the full trust model.

@@ -116,6 +116,10 @@ Windows servicing diagnostics do not install updates, repair Windows, clear queu
 
 `check_for_updates` uses the service account's proxy settings. `start_self_update` needs the MSI Automatic updates feature. After Vicius hands off to its temporary copy, the install result is only in the `%ProgramData%\...\Vestigo\updates` log until the service is back.
 
+## Configuration snapshots
+
+This release snapshots files only. Registry value snapshots are not included. A snapshot holds at most `ConfigSnapshots:MaxFilesPerSnapshot` files (default 64) and `ConfigSnapshots:MaxSnapshotBytes` bytes (default 32 MiB). At most `ConfigSnapshots:MaxSnapshots` snapshots are kept (default 32) after expired ones are removed. Lifetime defaults to 24 hours and cannot exceed `MaxTtl` (default 7 days, hard maximum 30 days). Symlinks, junctions, and other reparse points are refused, as are alternate data streams and directories. A locked target can be renamed aside by the same deployer the Files module uses. A text diff summary is only produced for UTF-8 or UTF-16 files of at most 64 KiB.
+
 ## External plugins
 
 External plugin loading and module activation are disabled by default and require explicit administrative opt-in. Installation and updates require a service restart. Optional trusted .NET 10 plugins can add tools to the existing MCP endpoint and HTTP routes. Plugin routes require an API token only when `ApiTokens` is set. With empty `ApiTokens`, they are anonymous, as `/mcp` is. They run in-process with the service's privileges. Assembly dependency isolation is not a security sandbox. The public MSI contains no private plugins.

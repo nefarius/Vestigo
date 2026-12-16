@@ -76,6 +76,8 @@ internal static class ConfigurationFieldMetadata
         "System:LogonConsentLifetime" => "How long a one-time consent URL stays valid. The user opens it to enter a Windows password; MCP tools never receive the password.",
         "Performance:AllowPacketDropCapture" => "Allows capture_packet_drops to run a bounded drop-only pktmon session. Packet payloads are never returned. Machine-global: only one pktmon capture can run at a time.",
         "Processes:AllowSessionTargeting" => "Allows run_process with context interactive to target an explicit Windows session id, including a disconnected or RDP session that still has a user token. Session 0 is refused. Vestigo does not reconnect, unlock, or elevate the session. Requires a service restart.",
+        "ConfigSnapshots:MaxSnapshotBytes" => "Largest total file bytes stored in one configuration snapshot. The default is 32 MiB (33554432). Minimum 1024, maximum 1 GiB. The page edits this as an exact byte quantity.",
+        "ConfigSnapshots:DefaultTtl" => "How long a snapshot is kept when create_config_snapshot omits ttlMinutes. The default is 24 hours. Minimum 1 minute, maximum 7 days, and it cannot exceed ConfigSnapshots:MaxTtl.",
         _ => null
     };
 
