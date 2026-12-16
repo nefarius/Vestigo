@@ -18,8 +18,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- The SDK's AOT publish already imports ILCompiler. An explicit package reference skips PrivateSdkAssemblies. Pin the pack instead so a 10.0.13 SDK default is not used. -->
-    <KnownILCompilerPack Update="Microsoft.DotNet.ILCompiler" ILCompilerPackVersion="10.0.15" />
     <PackageReference Include="Microsoft.Windows.CsWin32">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
