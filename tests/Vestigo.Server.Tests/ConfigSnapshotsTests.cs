@@ -1570,11 +1570,13 @@ public sealed class ConfigSnapshotsTests : IDisposable
         }
 
         File.Delete(file);
+        const string intruderSddl = "O:SYG:SYD:(A;;FA;;;WD)";
         _acl.OnTryApplySddl = (path, _) =>
         {
             if (Path.GetFileName(path).StartsWith(".vestigo-acl-probe-", StringComparison.OrdinalIgnoreCase))
             {
                 File.WriteAllBytes(file, "intruder"u8.ToArray());
+                _acl.Set("secret.txt", intruderSddl);
             }
         };
 
@@ -1593,6 +1595,94 @@ public sealed class ConfigSnapshotsTests : IDisposable
         ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
         Assert.Equal("conflict", item.Status);
         Assert.Equal("intruder", File.ReadAllText(file));
+        Assert.Equal(intruderSddl, _acl.ReadSddl(file));
+        Assert.DoesNotContain("D:P(A;;FA;;;SY)(A;;FA;;;BA)", _acl.Applied);
+    }
+
+    [Fact]
+    public async Task Restore_WithPaddedAbsentToken_LeavesAFileCreatedDuringTheProbe()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        _acl.Set("secret.txt", "O:SYG:SYD:P(A;;FA;;;SY)");
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-absent-padded",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        File.Delete(file);
+        _acl.OnTryApplySddl = (path, _) =>
+        {
+            if (Path.GetFileName(path).StartsWith(".vestigo-acl-probe-", StringComparison.OrdinalIgnoreCase))
+            {
+                File.WriteAllBytes(file, "intruder"u8.ToArray());
+            }
+        };
+
+        ConfigSnapshotRestoreResult restored = Ok(await Manager().RestoreAsync(
+            "sec-absent-padded",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string>
+            {
+                [Alias("secret.txt")] = " " + ConfigSnapshotManager.AbsentToken + " "
+            },
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("conflict", item.Status);
+        Assert.Equal("intruder", File.ReadAllText(file));
+    }
+
+    [Fact]
+    public async Task Restore_RefusesBytesChangedDuringPermissionPreparation()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-recheck",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        byte[] modified = "modified-secret"u8.ToArray();
+        File.WriteAllBytes(file, modified);
+        _acl.Set("secret.txt", widenedSddl);
+        _acl.OnTryApplySddl = (path, _) =>
+        {
+            if (Path.GetFileName(path).StartsWith(".vestigo-acl-probe-", StringComparison.OrdinalIgnoreCase))
+            {
+                File.WriteAllBytes(file, "changed-again"u8.ToArray());
+            }
+        };
+
+        ConfigSnapshotRestoreResult restored = Ok(await Manager().RestoreAsync(
+            "sec-recheck",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string> { [Alias("secret.txt")] = Sha(modified) },
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("conflict", item.Status);
+        Assert.Equal("changed-again", File.ReadAllText(file));
+        Assert.Equal(widenedSddl, _acl.ReadSddl(file));
     }
 
     [Fact]

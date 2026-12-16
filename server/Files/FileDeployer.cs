@@ -174,6 +174,14 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
                 }
             }
 
+            // Preparation can change the gap after the first check. Compare the live token again
+            // before any replacement.
+            rejected = await RejectIfChangedAsync().ConfigureAwait(false);
+            if (rejected is not null)
+            {
+                return rejected;
+            }
+
             existed = File.Exists(target);
             if (request.RejectIfPresent && existed)
             {

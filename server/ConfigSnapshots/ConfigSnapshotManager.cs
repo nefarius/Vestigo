@@ -966,11 +966,8 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 FileInstanceIdentity? restrictedIdentity = null;
                 DeployCommitReport? commitFailure = null;
                 await using FileStream stream = OpenRead(blob.Value!);
-                bool rejectIfPresent = guard
-                    && string.Equals(
-                        LookupExpected(expectedCurrentHashes!, entry),
-                        AbsentToken,
-                        StringComparison.OrdinalIgnoreCase);
+                string? expectedToken = guard ? LookupExpected(expectedCurrentHashes!, entry)?.Trim() : null;
+                bool rejectIfPresent = string.Equals(expectedToken, AbsentToken, StringComparison.OrdinalIgnoreCase);
                 OperationResult<DeployResult> deployed = await _deployer.DeployAsync(
                     stream,
                     new DeployRequest(
@@ -1013,8 +1010,25 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                 return Task.FromResult<string?>(proved);
                             }
 
+                            if (rejectIfPresent)
+                            {
+                                // This restore has no authority to replace a file that was absent at
+                                // confirmation, so it does not change that file's permissions either.
+                                stagedPermissionsApplied = true;
+                                return Task.FromResult<string?>(null);
+                            }
+
                             if (File.Exists(entry.FullPath))
                             {
+                                OperationResult<TargetFile> authorized = ResolveTarget(entry.RequestedPath);
+                                if (!authorized.Success
+                                    || !SamePath(authorized.Value!.FullPath, entry.FullPath)
+                                    || IsReparse(entry.FullPath))
+                                {
+                                    return Task.FromResult<string?>(
+                                        "The existing file is no longer the captured path, so its permissions were not changed.");
+                                }
+
                                 // Read the ACL and the file identity together, immediately before the
                                 // restriction. The ACL from the start of the restore may already have changed.
                                 _acl.TryReadSddlAndIdentity(
@@ -2252,7 +2266,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         // observe a different file.
         DeployCommitDisposition? disposition = report?.Disposition;
         FileInstanceIdentity? reported = report?.Instance;
-        if (disposition == DeployCommitDisposition.OriginalRemains)
+        if (disposition is null || disposition == DeployCommitDisposition.OriginalRemains)
         {
             string rollbackPath = report?.Location is { Length: > 0 } retained ? retained : entry.FullPath;
             if (!OriginalInstanceRemains(rollbackPath, restrictedIdentity, reported))
