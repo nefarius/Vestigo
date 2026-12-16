@@ -218,7 +218,11 @@ public sealed class ManagedDesktopSessionManager : IHostedService, IManagedDeskt
         }
     }
 
-    public IReadOnlyList<string> ListSessionIds()
+    public IReadOnlyList<string> ListSessionIds() => ListOpenSessionIds(windowsSessionId: null);
+
+    public IReadOnlyList<string> ListSessionIds(uint windowsSessionId) => ListOpenSessionIds(windowsSessionId);
+
+    private IReadOnlyList<string> ListOpenSessionIds(uint? windowsSessionId)
     {
         try
         {
@@ -232,7 +236,7 @@ public sealed class ManagedDesktopSessionManager : IHostedService, IManagedDeskt
         try
         {
             return _sessions.Values
-                .Where(session => session.State is "open" or "active")
+                .Where(session => session.State is "open" or "active" && BelongsToWindowsSession(session, windowsSessionId))
                 .Select(session => session.Id)
                 .OrderBy(id => id, StringComparer.Ordinal)
                 .ToArray();
@@ -242,6 +246,14 @@ public sealed class ManagedDesktopSessionManager : IHostedService, IManagedDeskt
             _gate.Release();
         }
     }
+
+    /// <summary>
+    ///     A null filter keeps every open desktop. A session filter keeps a desktop only when its recorded Windows session
+    ///     id is that session. Desktops with no recorded Windows session match no session.
+    /// </summary>
+    private static bool BelongsToWindowsSession(ManagedDesktopSession session, uint? windowsSessionId) =>
+        windowsSessionId is null
+        || (session.WindowsSessionId is int owner && owner >= 0 && (uint)owner == windowsSessionId.Value);
 
     public async Task<OperationResult<IReadOnlyList<ManagedDesktopSession>>> ListAsync(CancellationToken cancellationToken = default)
     {

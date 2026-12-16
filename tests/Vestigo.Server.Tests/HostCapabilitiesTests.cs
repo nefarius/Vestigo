@@ -350,7 +350,7 @@ public class HostCapabilitiesTests
         string json = JsonSerializer.Serialize(result, web) + JsonSerializer.Serialize(result);
         foreach (string secret in new[]
         {
-            ApiToken, SymbolSecret, TlsPassword, "vestigo-test-root-path-7f3c9a", "vestigo-plugin-dir-7f3c9a",
+            ApiToken, SymbolSecret, TlsPassword, "vestigo-test-root-path", "vestigo-plugin-dir",
             ClientHost, ClientAddress, OtherHost, OtherAddress, ListenerAddress, "listener-host"
         })
         {
