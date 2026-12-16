@@ -1665,6 +1665,28 @@ Restores a placement saved by set_window_client_rect. The window and process ide
 | `elevated` | `bool` | no | `false` | Interactive only: use the elevated token. |
 | `desktopSessionId` | `string` | no | `null` | Managed desktop session id used when the placement was saved. Omit for the default desktop. |
 
+## `run_powershell`
+
+Runs PowerShell as a job in the Processes module. script is inline text (at most 512 KiB) or scriptPath is a file under a root with Execute access; the two are mutually exclusive. parameters are a JSON object passed on stdin and splatted for a script file, or exposed as $VestigoParams for inline script. Stdin keeps submitted payloads out of the PowerShell command line, disk, and Vestigo's launch log, though PowerShell logging policies can still record scripts and parameters and job spools retain anything the script emits. runtime is auto (pwsh, then Windows PowerShell 5.1), pwsh, or windowsPowerShell. outputMode text formats the success pipeline to stdout; json returns those objects as Data (parsed JSON, not a string) and leaves Write-Host on stdout. errorAction is continue or stop. context, elevated, desktopSessionId, and sessionId match run_process, including Vestigo:Processes:AllowSessionTargeting. timeoutSeconds is the execution limit (clamped to 1..600, default 60). wait is seconds to wait (clamped to 0..300, default 30); 0 returns after launch is observed.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `script` | `string` | no | `null` | Inline PowerShell script. Mutually exclusive with scriptPath. At most 512 KiB of UTF-8. |
+| `scriptPath` | `string` | no | `null` | Script file under a root with Execute access (name:relative\path or absolute). Mutually exclusive with script. |
+| `parameters` | `Dictionary<string, JsonElement>` | no | `null` | JSON object passed on stdin. Script files receive it as splatted parameters. Inline scripts read $VestigoParams. Never interpolated into the command line. |
+| `runtime` | `string` | no | `auto` | auto (default: pwsh, then Windows PowerShell 5.1), pwsh, or windowsPowerShell. |
+| `outputMode` | `string` | no | `text` | text (default) formats pipeline output to stdout. json returns it as Data and leaves Write-Host on stdout. |
+| `jsonDepth` | `int` | no | `4` | ConvertTo-Json depth for outputMode json. Clamped to 1..16. |
+| `errorAction` | `string` | no | `continue` | continue (default) or stop. Sets $ErrorActionPreference. |
+| `context` | `string` | no | `service` | 'service' (default) or 'interactive'. |
+| `sessionId` | `int?` | no | `null` | Interactive only: target an explicit WTS session id. Requires Vestigo:Processes:AllowSessionTargeting. Refused together with desktopSessionId before that gate is checked. |
+| `elevated` | `bool` | no | `false` | Interactive only: run with the elevated linked token. |
+| `desktopSessionId` | `string` | no | `null` | Managed desktop session id from create_desktop_session. Requires context interactive. Cannot be combined with sessionId. |
+| `workingDirectory` | `string` | no | `null` | Working directory under a root with Read access. Defaults to the PowerShell executable's directory. |
+| `env` | `Dictionary<string, string>` | no | `null` | Environment variable overrides. |
+| `timeoutSeconds` | `int` | no | `60` | Execution limit in seconds. Clamped to 1..600. The process tree is killed and the job fails with execution_timed_out. |
+| `wait` | `int` | no | `30` | Seconds to wait (clamped to 0..300) before returning. 0 returns after launch is observed. |
+
 ## `run_process`
 
 Starts a process as a job. path is a file under a root with Execute access (name:relative\path or absolute), or a bare name such as cmd.exe when AllowPathLookup is enabled. .ps1 files run through pwsh.exe, else powershell.exe. context 'service' runs as the Vestigo service account; 'interactive' runs as the console user on winsta0\default unless desktopSessionId selects a managed test desktop or sessionId targets an explicit Windows session (requires Vestigo:Processes:AllowSessionTargeting). elevated: true uses the linked administrator token. The result reports the process id, Windows session, window station, desktop, and elevation actually used. stdout and stderr go to separate job spools. outputStream selects the tail returned when wait > 0. timeoutSeconds is an execution limit. wait > 0 waits that many seconds and returns the output tail; wait 0 returns after launch is observed, including an immediate launch failure.

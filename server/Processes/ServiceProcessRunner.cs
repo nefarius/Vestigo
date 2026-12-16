@@ -37,6 +37,12 @@ internal static class ServiceProcessRunner
             throw new ProcessLaunchException("invalid_request", "A managed desktop session requires context 'interactive'.");
         }
 
+        if (request.StandardInputText is not null)
+        {
+            // FromBytes writes the exact UTF-8 payload and closes the pipe. Encoding.UTF8 would prepend a BOM.
+            command = command.WithStandardInputPipe(PipeSource.FromBytes(ProcessText.Utf8Bytes(request.StandardInputText)));
+        }
+
         try
         {
             // CliWrap kills the whole process tree when the forceful token is cancelled and throws

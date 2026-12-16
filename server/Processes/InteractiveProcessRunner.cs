@@ -21,7 +21,10 @@ namespace Vestigo.Processes;
 ///     Starts a process as the active console user on <c>winsta0\default</c>. The approach (console session token,
 ///     optional linked elevated token, environment block, inheritable spool handles, NUL stdin) is ported from
 ///     SignRelay's <c>InteractiveUserProcessLauncher</c> (MIT, same author) using CsWin32 instead of hand-written
-///     P/Invoke. A job object with KILL_ON_JOB_CLOSE provides tree kill on cancellation.
+///     P/Invoke. A job object with KILL_ON_JOB_CLOSE provides tree kill on cancellation. When
+///     <see cref="LaunchRequest.StandardInputText" /> is set, an anonymous pipe replaces NUL: the child inherits only
+///     the read end, and the parent writes UTF-8 after the child resumes so a payload larger than the pipe buffer
+///     cannot deadlock a suspended process.
 /// </summary>
 internal static class InteractiveProcessRunner
 {
@@ -54,70 +57,167 @@ internal static class InteractiveProcessRunner
         using SafeFileHandle nul = OpenNul();
         using SafeFileHandle job = CreateKillOnCloseJob();
 
-        Dictionary<string, string> environment = ReadUserEnvironment(token.Handle);
-        char[] block = EnvironmentBlock.Build(environment, request.Environment);
-        string desktop = ResolveDesktop(request);
-        // Own both handles before any other work. The child is created suspended; it must join the job and
-        // resume before a display-name lookup, which can block on a directory call.
-        using StartedProcess started = StartSuspended(
-            token.Handle,
-            request,
-            stderrSpool,
-            request.StandardInput ?? nul,
-            request.StandardOutput ?? stdoutSpool,
-            block,
-            desktop);
-        bool assigned = false;
+        SafeFileHandle? pipeRead = null;
+        SafeFileHandle? pipeWrite = null;
+        Task? stdinTask = null;
         try
         {
-            request.ReleaseInheritedInput?.Invoke();
-            request.ReleaseInheritedOutput?.Invoke();
-            if (!PInvoke.AssignProcessToJobObject(job, started.Process))
+            if (request.StandardInputText is not null)
             {
-                int error = Marshal.GetLastWin32Error();
-                PInvoke.TerminateProcess(started.Process, 1);
-                throw new ProcessLaunchException("start_failed", "Could not assign the process to a job object: " + new Win32Exception(error).Message);
+                if (request.StandardInput is not null)
+                {
+                    throw new ProcessLaunchException(
+                        "invalid_request",
+                        "Standard input text cannot be combined with an inherited input handle.");
+                }
+
+                CreateStdinPipe(out pipeRead, out pipeWrite);
             }
 
-            assigned = true;
-            using CancellationTokenRegistration registration = cancellationToken.Register(() => PInvoke.TerminateJobObject(job, 1));
-            if (PInvoke.ResumeThread(started.Thread) == uint.MaxValue)
+            Dictionary<string, string> environment = ReadUserEnvironment(token.Handle);
+            char[] block = EnvironmentBlock.Build(environment, request.Environment);
+            string desktop = ResolveDesktop(request);
+            // Own both handles before any other work. The child is created suspended; it must join the job and
+            // resume before a display-name lookup, which can block on a directory call.
+            using StartedProcess started = StartSuspended(
+                token.Handle,
+                request,
+                stderrSpool,
+                pipeRead ?? request.StandardInput ?? nul,
+                request.StandardOutput ?? stdoutSpool,
+                block,
+                desktop);
+            // The child inherited its own read handle. Close the parent's copy so a later write sees a broken
+            // pipe when the child exits, instead of filling a pipe that this process is also reading.
+            pipeRead?.Dispose();
+            pipeRead = null;
+            bool assigned = false;
+            try
             {
-                int error = Marshal.GetLastWin32Error();
+                request.ReleaseInheritedInput?.Invoke();
+                request.ReleaseInheritedOutput?.Invoke();
+                if (!PInvoke.AssignProcessToJobObject(job, started.Process))
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    PInvoke.TerminateProcess(started.Process, 1);
+                    throw new ProcessLaunchException("start_failed", "Could not assign the process to a job object: " + new Win32Exception(error).Message);
+                }
+
+                assigned = true;
+                using CancellationTokenRegistration registration = cancellationToken.Register(() => PInvoke.TerminateJobObject(job, 1));
+                if (PInvoke.ResumeThread(started.Thread) == uint.MaxValue)
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    PInvoke.TerminateJobObject(job, 1);
+                    throw new ProcessLaunchException("start_failed", new Win32Exception(error).Message);
+                }
+
+                if (pipeWrite is not null)
+                {
+                    SafeFileHandle write = pipeWrite;
+                    pipeWrite = null;
+                    string payload = request.StandardInputText ?? string.Empty;
+                    // The child is resumed and can drain the pipe. Writing earlier would block once the payload
+                    // passed the anonymous-pipe buffer (often 4 KiB) while the child was still suspended.
+                    stdinTask = Task.Run(() => WriteUtf8Stdin(write, payload));
+                }
+
+                Publish(request, started.Process, started.ProcessId, token);
+
+                using CancellationTokenSource monitorStop = new();
+                Task monitor = MonitorOutputLimitAsync(output, job, monitorStop.Token);
+                await Task.Run(() => PInvoke.WaitForSingleObject(started.Process, PInvoke.INFINITE), CancellationToken.None).ConfigureAwait(false);
+                await monitorStop.CancelAsync().ConfigureAwait(false);
+                await monitor.ConfigureAwait(false);
+
+                cancellationToken.ThrowIfCancellationRequested();
+                return PInvoke.GetExitCodeProcess(started.Process, out uint exitCode) ? unchecked((int)exitCode) : -1;
+            }
+            finally
+            {
+                if (!assigned)
+                {
+                    PInvoke.TerminateProcess(started.Process, 1);
+                }
+
+                // KILL_ON_JOB_CLOSE: closing the job (by disposing `job`) ends any descendants still running.
+                // Kill before waiting for stdin so a blocked write observes a broken pipe.
                 PInvoke.TerminateJobObject(job, 1);
-                throw new ProcessLaunchException("start_failed", new Win32Exception(error).Message);
+                // The process tree is stopped, so the split spools will not grow.
+                // Write the truncation marker here (after exit) so an in-flight UTF-8 character is never split,
+                // and nothing is appended after the marker.
+                if (output.OutputLimitKilled)
+                {
+                    output.WriteTruncationMarker();
+                }
+                else
+                {
+                    output.MaterializeCombined();
+                }
+                if (stdinTask is not null)
+                {
+                    try
+                    {
+                        await stdinTask.ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is IOException or ObjectDisposedException or UnauthorizedAccessException)
+                    {
+                        // The child closed its read end before the payload was finished.
+                    }
+                }
+
+                pipeWrite?.Dispose();
+                pipeWrite = null;
             }
-
-            Publish(request, started.Process, started.ProcessId, token);
-
-            using CancellationTokenSource monitorStop = new();
-            Task monitor = MonitorOutputLimitAsync(output, job, monitorStop.Token);
-            await Task.Run(() => PInvoke.WaitForSingleObject(started.Process, PInvoke.INFINITE), CancellationToken.None).ConfigureAwait(false);
-            await monitorStop.CancelAsync().ConfigureAwait(false);
-            await monitor.ConfigureAwait(false);
-            cancellationToken.ThrowIfCancellationRequested();
-            return PInvoke.GetExitCodeProcess(started.Process, out uint exitCode) ? unchecked((int)exitCode) : -1;
         }
         finally
         {
-            if (!assigned)
-            {
-                PInvoke.TerminateProcess(started.Process, 1);
-            }
+            pipeRead?.Dispose();
+            pipeWrite?.Dispose();
+        }
+    }
 
-            // KILL_ON_JOB_CLOSE: closing the job (by disposing `job`) ends any descendants still running.
-            PInvoke.TerminateJobObject(job, 1);
-            // The process tree is stopped, so the split spools will not grow.
-            // Write the truncation marker here (after exit) so an in-flight UTF-8 character is never split,
-            // and nothing is appended after the marker.
-            if (output.OutputLimitKilled)
+    /// <summary>
+    ///     Anonymous pipe whose read end is inheritable and whose write end stays private to this process.
+    /// </summary>
+    private static unsafe void CreateStdinPipe(out SafeFileHandle read, out SafeFileHandle write)
+    {
+        SECURITY_ATTRIBUTES attributes = new() { nLength = (uint)sizeof(SECURITY_ATTRIBUTES), bInheritHandle = true };
+        if (!PInvoke.CreatePipe(out read, out write, attributes, 0))
+        {
+            throw new ProcessLaunchException("start_failed", "Could not create the stdin pipe: " + new Win32Exception(Marshal.GetLastWin32Error()).Message);
+        }
+
+        try
+        {
+            if (!PInvoke.SetHandleInformation(write, (uint)HANDLE_FLAGS.HANDLE_FLAG_INHERIT, 0))
             {
-                output.WriteTruncationMarker();
+                throw new ProcessLaunchException(
+                    "start_failed",
+                    "Could not keep the stdin write handle private: " + new Win32Exception(Marshal.GetLastWin32Error()).Message);
             }
-            else
-            {
-                output.MaterializeCombined();
-            }
+        }
+        catch
+        {
+            read.Dispose();
+            write.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Writes UTF-8 without a BOM, then closes the write end so the child observes EOF.</summary>
+    private static void WriteUtf8Stdin(SafeFileHandle write, string text)
+    {
+        try
+        {
+            byte[] bytes = ProcessText.Utf8Bytes(text);
+            using FileStream stream = new(write, FileAccess.Write, 16 * 1024, isAsync: false);
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush();
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or UnauthorizedAccessException or ArgumentException)
+        {
+            write.Dispose();
         }
     }
 
