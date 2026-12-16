@@ -593,6 +593,265 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
     }
 
     [Fact]
+    public async Task Restore_SelectsTheDefaultValueInView32()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        byte[] original = Encoding.Unicode.GetBytes("def\0");
+        byte[] literal = Encoding.Unicode.GetBytes("lit\0");
+        byte[] changed = Encoding.Unicode.GetBytes("new\0");
+        MemoryRegistry registry = new();
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "", "REG_SZ", original, RegistryViewKind.Registry32);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "::32", "REG_SZ", literal);
+        ConfigSnapshotManager manager = Manager(registry, Options(allow: true, @"HKLM\SOFTWARE\Contoso"));
+        Ok(await manager.CreateAsync(
+            "default",
+            files: null,
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken,
+            registryValues:
+            [
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso", "", "32"),
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso", "::32", "64")
+            ]));
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "", "REG_SZ", changed, RegistryViewKind.Registry32);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "::32", "REG_SZ", changed);
+
+        ConfigSnapshotRestoreResult selected = Ok(await manager.RestoreAsync(
+            "default",
+            [@"HKLM\SOFTWARE\Contoso::::32"],
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        ConfigSnapshotRestoreItem item = Assert.Single(selected.Items);
+        Assert.Equal("", item.ValueName);
+        Assert.Equal("32", item.View);
+        Assert.Equal("restored", item.Status);
+        Assert.Equal(original, registry.Read(@"HKLM\SOFTWARE\Contoso", "", RegistryViewKind.Registry32).Data);
+        Assert.Equal(changed, registry.Read(@"HKLM\SOFTWARE\Contoso", "::32").Data);
+
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "", "REG_SZ", changed, RegistryViewKind.Registry32);
+        ConfigSnapshotRestoreResult guarded = Ok(await manager.RestoreAsync(
+            "default",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string>
+            {
+                [@"HKLM\SOFTWARE\Contoso::::32"] = Convert.ToHexString(SHA256.HashData(changed))
+            },
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        Assert.Equal("restored", Item(guarded, "").Status);
+        Assert.Equal("32", Item(guarded, "").View);
+        Assert.Equal("conflict", Item(guarded, "::32").Status);
+        Assert.Equal(original, registry.Read(@"HKLM\SOFTWARE\Contoso", "", RegistryViewKind.Registry32).Data);
+        Assert.Equal(changed, registry.Read(@"HKLM\SOFTWARE\Contoso", "::32").Data);
+    }
+
+    [Fact]
+    public async Task Restore_RejectsALegacySelectorThatMatchesBothViews()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        byte[] view64 = [1, 0, 0, 0];
+        byte[] view32 = [2, 0, 0, 0];
+        MemoryRegistry registry = new();
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "Flag", "REG_DWORD", view64);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "Flag", "REG_DWORD", view32, RegistryViewKind.Registry32);
+        ConfigSnapshotManager manager = Manager(registry, Options(allow: true, @"HKLM\SOFTWARE\Contoso"));
+        Ok(await manager.CreateAsync(
+            "views",
+            files: null,
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken,
+            registryValues: [Target("Flag"), Target("Flag", "32")]));
+        byte[] view64Now = [3, 0, 0, 0];
+        byte[] view32Now = [4, 0, 0, 0];
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "Flag", "REG_DWORD", view64Now);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "Flag", "REG_DWORD", view32Now, RegistryViewKind.Registry32);
+
+        OperationResult<ConfigSnapshotRestoreResult> ambiguous = await manager.RestoreAsync(
+            "views",
+            [@"HKLM\SOFTWARE\Contoso\Flag"],
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken);
+        Assert.Equal("ambiguous_selector", ambiguous.ErrorCode);
+        Assert.Equal(view64Now, registry.Read(@"HKLM\SOFTWARE\Contoso", "Flag").Data);
+        Assert.Equal(view32Now, registry.Read(@"HKLM\SOFTWARE\Contoso", "Flag", RegistryViewKind.Registry32).Data);
+
+        ConfigSnapshotRestoreResult selected = Ok(await manager.RestoreAsync(
+            "views",
+            [@"HKLM\SOFTWARE\Contoso::Flag::32"],
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        ConfigSnapshotRestoreItem item = Assert.Single(selected.Items);
+        Assert.Equal("restored", item.Status);
+        Assert.Equal("32", item.View);
+        Assert.Equal(view32, registry.Read(@"HKLM\SOFTWARE\Contoso", "Flag", RegistryViewKind.Registry32).Data);
+        Assert.Equal(view64Now, registry.Read(@"HKLM\SOFTWARE\Contoso", "Flag").Data);
+    }
+
+    [Fact]
+    public async Task Restore_TreatsAMissingKeyAsUnchangedWhenTheValueWasAbsent()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        MemoryRegistry registry = new();
+        registry.MissingKeys.Add(@"HKLM\SOFTWARE\Contoso");
+        ConfigSnapshotManager manager = Manager(registry, Options(allow: true, @"HKLM\SOFTWARE\Contoso"));
+        ConfigSnapshotSummary created = Ok(await manager.CreateAsync(
+            "gone",
+            files: null,
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken,
+            registryValues: [Target("Flag")])).Value!;
+        Assert.False(Entry(created, "Flag").Existed);
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "gone",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        ConfigSnapshotRestoreItem item = Assert.Single(restored.Items);
+        Assert.Equal("unchanged", item.Status);
+        Assert.True(item.Verified);
+        Assert.Null(item.Error);
+        Assert.Equal(0, registry.DeleteCalls);
+        Assert.Equal(0, registry.SetCalls);
+
+        ConfigSnapshotRestoreResult guarded = Ok(await manager.RestoreAsync(
+            "gone",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string>
+            {
+                [@"HKLM\SOFTWARE\Contoso\Flag"] = "absent"
+            },
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        ConfigSnapshotRestoreItem absent = Assert.Single(guarded.Items);
+        Assert.Equal("unchanged", absent.Status);
+        Assert.True(absent.Verified);
+        Assert.Null(absent.Error);
+        Assert.Equal(0, registry.DeleteCalls);
+
+        registry.MissingKeys.Clear();
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "Flag", "REG_DWORD", [9, 0, 0, 0]);
+        registry.DeleteFailureCode = "access_denied";
+        ConfigSnapshotRestoreResult denied = Ok(await manager.RestoreAsync(
+            "gone",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        ConfigSnapshotRestoreItem failed = Assert.Single(denied.Items);
+        Assert.Equal("failed", failed.Status);
+        Assert.Contains("access_denied", failed.Error, StringComparison.Ordinal);
+        Assert.Equal([9, 0, 0, 0], registry.Read(@"HKLM\SOFTWARE\Contoso", "Flag").Data);
+    }
+
+    [Fact]
+    public async Task Restore_DoesNotApplyAViewQualifiedHashToAValueNamedFlag32()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        byte[] captured = [1, 0, 0, 0];
+        byte[] live = [2, 0, 0, 0];
+        MemoryRegistry registry = new();
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "Flag", "REG_DWORD", captured, RegistryViewKind.Registry32);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", @"Flag\32", "REG_DWORD", captured);
+        ConfigSnapshotManager manager = Manager(registry, Options(allow: true, @"HKLM\SOFTWARE\Contoso"));
+        Ok(await manager.CreateAsync(
+            "slash",
+            files: null,
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken,
+            registryValues:
+            [
+                Target("Flag", "32"),
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso", @"Flag\32", "64")
+            ]));
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "Flag", "REG_DWORD", live, RegistryViewKind.Registry32);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", @"Flag\32", "REG_DWORD", live);
+        string liveHash = Convert.ToHexString(SHA256.HashData(live));
+
+        ConfigSnapshotRestoreResult both = Ok(await manager.RestoreAsync(
+            "slash",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string>
+            {
+                [@"HKLM\SOFTWARE\Contoso\Flag\32"] = liveHash
+            },
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        Assert.Equal("restored", Item(both, "Flag").Status);
+        Assert.Equal("32", Item(both, "Flag").View);
+        Assert.Equal("conflict", Item(both, @"Flag\32").Status);
+        Assert.Equal(captured, registry.Read(@"HKLM\SOFTWARE\Contoso", "Flag", RegistryViewKind.Registry32).Data);
+        Assert.Equal(live, registry.Read(@"HKLM\SOFTWARE\Contoso", @"Flag\32").Data);
+
+        ConfigSnapshotRestoreResult explicitLiteral = Ok(await manager.RestoreAsync(
+            "slash",
+            paths: [@"HKLM\SOFTWARE\Contoso::Flag\32::64"],
+            expectedCurrentHashes: new Dictionary<string, string>
+            {
+                [@"HKLM\SOFTWARE\Contoso::Flag\32::64"] = liveHash
+            },
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        ConfigSnapshotRestoreItem literalItem = Assert.Single(explicitLiteral.Items);
+        Assert.Equal("restored", literalItem.Status);
+        Assert.Equal(@"Flag\32", literalItem.ValueName);
+        Assert.Equal("64", literalItem.View);
+        Assert.Equal(captured, registry.Read(@"HKLM\SOFTWARE\Contoso", @"Flag\32").Data);
+        Assert.Equal(captured, registry.Read(@"HKLM\SOFTWARE\Contoso", "Flag", RegistryViewKind.Registry32).Data);
+
+        MemoryRegistry alone = new();
+        alone.Seed(@"HKLM\SOFTWARE\Contoso", @"Flag\32", "REG_DWORD", captured);
+        ConfigSnapshotManager aloneManager = Manager(alone, Options(allow: true, @"HKLM\SOFTWARE\Contoso"));
+        Ok(await aloneManager.CreateAsync(
+            "only",
+            files: null,
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken,
+            registryValues: [new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso", @"Flag\32", "64")]));
+        alone.Seed(@"HKLM\SOFTWARE\Contoso", @"Flag\32", "REG_DWORD", live);
+        ConfigSnapshotRestoreResult single = Ok(await aloneManager.RestoreAsync(
+            "only",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string>
+            {
+                [@"HKLM\SOFTWARE\Contoso\Flag\32"] = liveHash
+            },
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        Assert.Equal("restored", Assert.Single(single.Items).Status);
+        Assert.Equal(captured, alone.Read(@"HKLM\SOFTWARE\Contoso", @"Flag\32").Data);
+    }
+
+    [Fact]
     public void MsiAndWarning_ExposeTheRestoreGate()
     {
         Assert.False(ModuleSelection.Defaults()[ModuleSelection.RegistrySnapshotRestore]);
@@ -752,6 +1011,10 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
 
         public string? SwapName { get; set; }
 
+        public HashSet<string> MissingKeys { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public string? DeleteFailureCode { get; set; }
+
         public void Seed(string canonical, string name, string type, byte[] data, RegistryViewKind view = RegistryViewKind.Registry64) =>
             _values[new Slot(view, canonical, name)] = new Stored(type, data.ToArray());
 
@@ -779,6 +1042,11 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
             {
                 OperationResult<RegistryPathDecision> refused = confine(link, @"HKLM\SAM");
                 return new RegistryOpen(null, refused.ErrorCode, refused.Error);
+            }
+
+            if (MissingKeys.Contains(canonical))
+            {
+                return new RegistryOpen(null, "key_not_found", "Registry key was not found.");
             }
 
             return new RegistryOpen(new MemoryKey(this, view, canonical), null, null, new RegistryPathDecision(canonical, hive, subKey));
@@ -813,6 +1081,16 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
             if (LinkOn(canonical) is not null)
             {
                 return OperationResult<bool>.Fail("symlink_refused", "Registry symbolic links are refused for snapshot restore.");
+            }
+
+            if (DeleteFailureCode is not null)
+            {
+                return OperationResult<bool>.Fail(DeleteFailureCode, "Registry delete failed: " + DeleteFailureCode);
+            }
+
+            if (MissingKeys.Contains(canonical))
+            {
+                return OperationResult<bool>.Fail("key_not_found", "Registry key was not found.");
             }
 
             DeleteCalls++;

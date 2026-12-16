@@ -359,6 +359,12 @@ public sealed partial class ConfigSnapshotManager
             written = _registryWriter.DeleteValue(view, decision.Value.Hive, decision.Value.SubKey, entry.ValueName);
             if (!written.Success)
             {
+                if (string.Equals(written.ErrorCode, "key_not_found", StringComparison.Ordinal))
+                {
+                    return await FinishRegistryAsync(entry, view, decision.Value, "unchanged", null, verify, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
                 return RegistryItem(entry, "failed", false, null, written.Error, []);
             }
 
@@ -422,16 +428,25 @@ public sealed partial class ConfigSnapshotManager
         OperationResult<LiveRegistryValue> liveResult = ReadRegistry(view, decision, entry.ValueName);
         if (!liveResult.Success || liveResult.Value is null)
         {
-            return RegistryItem(
-                entry,
-                "conflict",
-                false,
-                null,
-                liveResult.Error ?? "Current registry value could not be read.",
-                []);
+            if (!entry.Existed && IsKeyNotFound(liveResult.ErrorCode))
+            {
+                live = LiveRegistryValue.Absent();
+            }
+            else
+            {
+                return RegistryItem(
+                    entry,
+                    "conflict",
+                    false,
+                    null,
+                    liveResult.Error ?? "Current registry value could not be read.",
+                    []);
+            }
         }
-
-        live = liveResult.Value;
+        else
+        {
+            live = liveResult.Value;
+        }
         string? expected = LookupExpectedRegistry(expectedCurrentHashes, entry, registryEntries);
         if (expected is null)
         {
@@ -470,6 +485,11 @@ public sealed partial class ConfigSnapshotManager
         OperationResult<LiveRegistryValue> liveResult = ReadRegistry(view, decision, entry.ValueName);
         if (!liveResult.Success || liveResult.Value is null)
         {
+            if (!entry.Existed && IsKeyNotFound(liveResult.ErrorCode))
+            {
+                return RegistryItem(entry, status, true, sha256, null, []);
+            }
+
             return RegistryItem(entry, status, false, sha256, liveResult.Error, ["io"]);
         }
 
@@ -788,6 +808,11 @@ public sealed partial class ConfigSnapshotManager
             return HashRank.ViewCanonical;
         }
 
+        if (ViewQualifiedLegacyOwns(key, entry, entries))
+        {
+            return HashRank.None;
+        }
+
         if (string.Equals(key, requestedJoined, StringComparison.OrdinalIgnoreCase)
             && LegacyJoinedIsUnique(requestedJoined, view: null, entries))
         {
@@ -803,10 +828,14 @@ public sealed partial class ConfigSnapshotManager
         return HashRank.None;
     }
 
+    private static bool IsKeyNotFound(string? errorCode) =>
+        string.Equals(errorCode, "key_not_found", StringComparison.Ordinal);
+
     private static bool LegacyJoinedIsUnique(string joined, string? view, IReadOnlyList<SnapshotRegistryEntry> entries)
     {
         string? path = null;
         string? name = null;
+        string? seenView = null;
         foreach (SnapshotRegistryEntry candidate in entries)
         {
             string requested = candidate.RequestedPath + "\\" + candidate.ValueName;
@@ -826,17 +855,49 @@ public sealed partial class ConfigSnapshotManager
             {
                 path = candidate.CanonicalPath;
                 name = candidate.ValueName;
+                seenView = candidate.View;
                 continue;
             }
 
             if (!string.Equals(path, candidate.CanonicalPath, StringComparison.OrdinalIgnoreCase)
-                || !string.Equals(name, candidate.ValueName, StringComparison.OrdinalIgnoreCase))
+                || !string.Equals(name, candidate.ValueName, StringComparison.OrdinalIgnoreCase)
+                || (view is null && !string.Equals(seenView, candidate.View, StringComparison.OrdinalIgnoreCase)))
             {
                 return false;
             }
         }
 
         return path is not null;
+    }
+
+    /// <summary>
+    ///     True when <paramref name="key" /> is the view-qualified legacy spelling of a different value.
+    ///     <c>keyPath\Flag\32</c> then belongs to <c>Flag</c> in view 32, not to a value named <c>Flag\32</c>.
+    /// </summary>
+    private static bool ViewQualifiedLegacyOwns(
+        string key,
+        SnapshotRegistryEntry entry,
+        IReadOnlyList<SnapshotRegistryEntry> entries)
+    {
+        foreach (SnapshotRegistryEntry candidate in entries)
+        {
+            if (string.Equals(candidate.CanonicalPath, entry.CanonicalPath, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(candidate.ValueName, entry.ValueName, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(candidate.View, entry.View, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string requested = candidate.RequestedPath + "\\" + candidate.ValueName + "\\" + candidate.View;
+            string canonical = candidate.CanonicalPath + "\\" + candidate.ValueName + "\\" + candidate.View;
+            if (string.Equals(key, requested, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, canonical, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private enum HashRank

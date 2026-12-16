@@ -1614,7 +1614,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 {
                     return Fail<SnapshotSelection>(
                         "ambiguous_selector",
-                        $"Registry selector '{path}' matches more than one value. Use keyPath::valueName.");
+                        $"Registry selector '{path}' matches more than one value. Use keyPath::valueName, and ::32 or ::64 when both views match.");
                 }
 
                 foreach (SnapshotRegistryEntry candidate in legacy)
@@ -1654,7 +1654,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
     /// <summary>
     ///     Accepts <c>keyPath::valueName</c>, <c>keyPath::valueName::32</c>, <c>keyPath::valueName::64</c>,
-    ///     or <c>32:keyPath::valueName</c> / <c>64:keyPath::valueName</c>. An empty value name is the default value.
+    ///     or <c>32:keyPath::valueName</c> / <c>64:keyPath::valueName</c>. An empty value name is the default value,
+    ///     so <c>keyPath::::32</c> selects that default in view 32. A value literally named <c>::32</c> is
+    ///     <c>keyPath::::32::32</c> or <c>32:keyPath::::32</c>.
     /// </summary>
     private static bool TryParseRegistrySelector(string path, out string keyPath, out string valueName, out string? view)
     {
@@ -1680,23 +1682,43 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
         keyPath = text[..split];
         string rest = text[(split + 2)..];
-        if (view is null && rest.EndsWith("::32", StringComparison.OrdinalIgnoreCase) && rest.Length > 4)
+        if (view is null && TrySplitExplicitView(rest, out string bareName, out string suffixView))
         {
-            valueName = rest[..^4];
-            view = "32";
-            return valueName.Length > 0;
-        }
-
-        if (view is null && rest.EndsWith("::64", StringComparison.OrdinalIgnoreCase) && rest.Length > 4)
-        {
-            valueName = rest[..^4];
-            view = "64";
-            return valueName.Length > 0;
+            valueName = bareName;
+            view = suffixView;
+            return true;
         }
 
         valueName = rest;
         return keyPath.Length > 0;
     }
+
+    /// <summary>
+    ///     Splits a trailing <c>::32</c> or <c>::64</c>. The name before that suffix may be empty.
+    /// </summary>
+    private static bool TrySplitExplicitView(string rest, out string valueName, out string view)
+    {
+        if (HasViewSuffix(rest, "::32"))
+        {
+            valueName = rest[..^4];
+            view = "32";
+            return true;
+        }
+
+        if (HasViewSuffix(rest, "::64"))
+        {
+            valueName = rest[..^4];
+            view = "64";
+            return true;
+        }
+
+        valueName = string.Empty;
+        view = string.Empty;
+        return false;
+    }
+
+    private static bool HasViewSuffix(string rest, string suffix) =>
+        rest.Length >= suffix.Length && rest.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
 
     private static bool LegacySelectorIsAmbiguous(string path, IReadOnlyList<SnapshotRegistryEntry> matches)
     {
@@ -1709,7 +1731,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         bool joinedOnly = false;
         foreach (SnapshotRegistryEntry entry in matches)
         {
-            pairs.Add(entry.CanonicalPath + "\0" + entry.ValueName);
+            pairs.Add(entry.CanonicalPath + "\0" + entry.ValueName + "\0" + entry.View);
             bool key = string.Equals(entry.RequestedPath, path, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(entry.CanonicalPath, path, StringComparison.OrdinalIgnoreCase);
             bool joined = string.Equals(entry.RequestedPath + "\\" + entry.ValueName, path, StringComparison.OrdinalIgnoreCase)
