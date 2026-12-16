@@ -1064,6 +1064,63 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Assert.Equal("modified-secret", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
     }
 
+    [Fact]
+    public async Task Restore_WithRestorePermissions_DoesNotWidenAclWhenPartialReplacePublishesSnapshot()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-partial-publish",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        Write("secret.txt", "modified-secret"u8.ToArray());
+        _acl.Set("secret.txt", widenedSddl);
+
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        FileDeployer deployer = new(new FakeRebootScheduler())
+        {
+            ReplaceFile = (source, target) =>
+            {
+                File.Delete(target);
+                throw new IOException("Replace removed the target.");
+            }
+        };
+        using ConfigSnapshotManager manager = new(
+            options,
+            new RootPolicy(options),
+            deployer,
+            _acl,
+            _store,
+            _clock);
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "sec-partial-publish",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("failed", item.Status);
+        Assert.Contains("snapshot bytes are in place", item.Error);
+        Assert.Contains("previous widened permissions were not restored", item.Error);
+        Assert.DoesNotContain("could not be restored", item.Error);
+        Assert.Equal("original-secret", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
+        Assert.Equal(capturedSddl, _acl.ReadSddl(file));
+        Assert.DoesNotContain(widenedSddl, _acl.Applied);
+    }
+
     private ConfigSnapshotManager Manager(VestigoOptions? options = null, string? store = null)
     {
         VestigoOptions resolved = options ?? Options(RootAccess.Read | RootAccess.Write);

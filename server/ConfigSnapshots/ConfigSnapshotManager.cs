@@ -995,11 +995,21 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                         : aclError);
                             }
 
+                            // The captured SDDL was only a pre-commit check. Put the private DACL back
+                            // before the file is published so captured readers and writers are not granted
+                            // on the temporary file, and so publication does not require the captured DACL
+                            // to allow delete.
+                            if (!_acl.TryApplyPrivateProtection(stagedPath))
+                            {
+                                return Task.FromResult<string?>(
+                                    "The staged file could not be restricted before replacement.");
+                            }
+
                             if (File.Exists(entry.FullPath) && !SddlEqual(entry.Sddl, _acl.ReadSddl(entry.FullPath)))
                             {
                                 // Restrict an existing target before ReplaceFileW so the replacement never
-                                // inherits a widened live ACL. Failure stops the commit; a later deploy
-                                // failure restores the ACL observed at the start of this restore.
+                                // inherits a widened live ACL. Failure stops the commit. A later deploy
+                                // failure restores the observed ACL only when this same file is still there.
                                 if (!_acl.TryApplyPrivateProtection(entry.FullPath))
                                 {
                                     return Task.FromResult<string?>(
@@ -1017,11 +1027,10 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 if (!deployed.Success)
                 {
                     string? error = deployed.Error;
-                    if (targetRestricted && !TryRestoreObservedSddl(entry.FullPath, live.Sddl))
+                    if (targetRestricted)
                     {
-                        error = string.IsNullOrWhiteSpace(error)
-                            ? "The existing file's permissions were narrowed and could not be restored."
-                            : error + " The existing file's permissions were narrowed and could not be restored.";
+                        error = await DescribeRestrictedFailureAsync(entry, live, error, cancellationToken)
+                            .ConfigureAwait(false);
                     }
 
                     string status = deployed.ErrorCode == "conflict" ? "conflict" : "failed";
@@ -2165,6 +2174,60 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                Enum.TryParse(right, out FileAttributes rightFlags) &&
                (leftFlags & RestoredAttributes) == (rightFlags & RestoredAttributes);
     }
+
+    private async Task<string?> DescribeRestrictedFailureAsync(
+        SnapshotFileEntry entry,
+        LiveFile live,
+        string? error,
+        CancellationToken cancellationToken)
+    {
+        string? current = await TryHashExistingAsync(entry.FullPath, cancellationToken).ConfigureAwait(false);
+        if (current is not null &&
+            live.Sha256 is not null &&
+            string.Equals(current, live.Sha256, StringComparison.OrdinalIgnoreCase))
+        {
+            return TryRestoreObservedSddl(entry.FullPath, live.Sddl)
+                ? error
+                : AppendNote(error, "The existing file's permissions were narrowed and could not be restored.");
+        }
+
+        if (current is not null && string.Equals(current, entry.Sha256, StringComparison.OrdinalIgnoreCase))
+        {
+            // A partial replace can publish the staged bytes and still report failure. Those bytes
+            // must not receive the widened ACL that belonged to the previous file.
+            bool captured = TryRestoreObservedSddl(entry.FullPath, entry.Sddl);
+            return AppendNote(
+                error,
+                captured
+                    ? "The snapshot bytes are in place. The previous widened permissions were not restored."
+                    : "The snapshot bytes are in place with restricted permissions; the captured permissions could not be applied.");
+        }
+
+        return AppendNote(
+            error,
+            "The previous permissions were not restored because the original file is no longer the one at that path.");
+    }
+
+    private async Task<string?> TryHashExistingAsync(string fullPath, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (!File.Exists(fullPath))
+            {
+                return null;
+            }
+
+            HashedFile hashed = await HashFileAsync(fullPath, cancellationToken).ConfigureAwait(false);
+            return hashed.Sha256;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static string AppendNote(string? error, string note) =>
+        string.IsNullOrWhiteSpace(error) ? note : error + " " + note;
 
     private bool TryRestoreObservedSddl(string fullPath, string? sddl)
     {
