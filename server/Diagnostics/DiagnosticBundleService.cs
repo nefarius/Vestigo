@@ -1115,24 +1115,25 @@ public sealed class DiagnosticBundleService
             return [];
         }
 
-        int end = length;
-        while (end > 0 && (bytes[end - 1] & 0xC0) == 0x80)
+        int cut = length;
+        int index = length;
+        while (index > 0 && (bytes[index - 1] & 0xC0) == 0x80)
         {
-            end--;
+            index--;
         }
 
-        if (end > 0)
+        if (index > 0)
         {
-            byte lead = bytes[end - 1];
+            byte lead = bytes[index - 1];
             int expected = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
-            int have = length - (end - 1);
+            int have = length - (index - 1);
             if (have < expected)
             {
-                end--;
+                cut = index - 1;
             }
         }
 
-        return end <= 0 ? [] : bytes[..end];
+        return cut <= 0 ? [] : bytes[..cut];
     }
 
     private static string TakeUtf8Prefix(string text, int maxBytes)

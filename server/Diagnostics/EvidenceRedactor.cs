@@ -426,22 +426,66 @@ public static class EvidenceRedactor
 
                 if (reader.TokenType == JsonTokenType.EndArray)
                 {
-                    return false;
+                    return !LooksLikeIniSection(leading);
                 }
 
-                // A single scalar closed by ']' with trailing non-JSON text (e.g. INI "[123]\nmode=normal")
-                // stays on the plain-text path; EOF before ']' or a second element indicates JSON-shaped input.
+                // EOF before ']' or a second element indicates JSON-shaped input.
+                // A closed single-element bracket header stays on plain text only with positive INI structure
+                // (e.g. "[123]\nmode=normal"), so truncated JSONC like '["\u0073ecret"] /*...' fails closed.
                 if (!reader.Read())
                 {
                     return true;
                 }
 
-                return reader.TokenType != JsonTokenType.EndArray;
+                return reader.TokenType != JsonTokenType.EndArray || !LooksLikeIniSection(leading);
             }
         }
         catch (JsonException)
         {
             return false;
+        }
+
+        return false;
+    }
+
+    private static bool LooksLikeIniSection(ReadOnlySpan<char> text)
+    {
+        int lineBreak = text.IndexOfAny('\r', '\n');
+        if (lineBreak < 0)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> firstLine = text[..lineBreak].Trim();
+        if (firstLine.Length < 2 || firstLine[0] != '[' || firstLine[^1] != ']')
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> rest = text[(lineBreak + 1)..];
+        while (!rest.IsEmpty)
+        {
+            int nextBreak = rest.IndexOfAny('\r', '\n');
+            ReadOnlySpan<char> line = (nextBreak < 0 ? rest : rest[..nextBreak]).Trim();
+            rest = nextBreak < 0 ? ReadOnlySpan<char>.Empty : rest[(nextBreak + 1)..];
+            if (line.IsEmpty || line[0] == ';' || line[0] == '#')
+            {
+                continue;
+            }
+
+            if (line.StartsWith("//", StringComparison.Ordinal) || line.StartsWith("/*", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            int equals = line.IndexOf('=');
+            if (equals <= 0)
+            {
+                return false;
+            }
+
+            ReadOnlySpan<char> key = line[..equals].Trim();
+            return !key.IsEmpty && key.IndexOfAny("{}[]\"/") < 0;
         }
 
         return false;

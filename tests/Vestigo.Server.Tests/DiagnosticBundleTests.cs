@@ -824,6 +824,19 @@ public sealed class DiagnosticBundleTests : IDisposable
             out _));
         Assert.Equal("redaction_unsafe_json", truncatedFailure);
 
+        // Single-value JSONC array followed by a truncated trailing block comment also fails closed
+        // instead of falling back to plain text where escaped literals could survive.
+        string truncatedTrailingCommentJsonc = "[\"\\u0073ample-value\"] /* truncated comment";
+        Assert.False(EvidenceRedactor.TryRedactContent(
+            Encoding.UTF8.GetBytes(truncatedTrailingCommentJsonc),
+            redact: true,
+            patterns: ["sample-value"],
+            out _,
+            out _,
+            out string? trailingCommentFailure,
+            out _));
+        Assert.Equal("redaction_unsafe_json", trailingCommentFailure);
+
         // Numeric and quoted INI section headers stay on the plain-text path.
         string numericIni = "[123]\nmode=normal\npassword=num-ini-secret\n";
         Assert.True(EvidenceRedactor.TryRedactContent(
@@ -887,6 +900,42 @@ public sealed class DiagnosticBundleTests : IDisposable
         Assert.Equal("skipped", Status(manifest, EntryPath(manifest, "small.json")));
         Assert.Equal("bundle_budget", Reason(manifest, EntryPath(manifest, "small.json")));
         Assert.Null(zip.GetEntry(EntryPath(manifest, "small.json")));
+    }
+
+    [Fact]
+    public async Task Bundle_PlainTextBudgetTruncationPreservesCompleteUtf8CharacterAtBoundary()
+    {
+        int maxBundleBytes = 64 * 1024;
+        int contentBudget = maxBundleBytes - (maxBundleBytes / 8);
+        // Leave exactly 16 bytes for the second file; after redacting "z" -> "[REDACTED]" (10 bytes),
+        // "café=" (6 bytes) + "[REDACTED]" (10 bytes) = 16 bytes, ending right after 'é' when cut at 5 bytes ("café" = 5 bytes).
+        string filler = TextFile("filler.txt", new string('x', contentBudget - 5));
+        string utf8Text = TextFile("note.txt", "caf\u00E9=z");
+
+        Harness harness = Create(configure: options =>
+        {
+            options.Diagnostics.MaxBundleBytes = maxBundleBytes;
+        });
+
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            files: [filler, utf8Text],
+            maxFileBytes: maxBundleBytes,
+            redact: true,
+            redactPatterns: ["z"],
+            wait: 10);
+
+        Assert.True(result.Success, result.Error);
+        Assert.Equal(JobState.Succeeded, result.Value!.Job.State);
+
+        using ZipArchive zip = ZipFile.OpenRead(ZipPath());
+        JsonNode manifest = JsonNode.Parse(ReadEntry(zip, "manifest.json"))!;
+        string notePath = EntryPath(manifest, "note.txt");
+        Assert.Equal("truncated", Status(manifest, notePath));
+        Assert.Equal("bundle_budget", Reason(manifest, notePath));
+        string stored = ReadEntry(zip, notePath);
+        Assert.Equal("caf\u00E9", stored);
+        Assert.DoesNotContain('\uFFFD', stored);
     }
 
     [Fact]
