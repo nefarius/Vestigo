@@ -31,6 +31,7 @@ By default, the MSI listens on `[::]:5098` (dual-stack IPv4 and IPv6) over plain
 
 - **Tracing.** Offline WPP conversion and realtime ETW capture, including attaching to an allow-listed external session.
 - **Files, logs, and search.** Root-confined transfer, log tails, ripgrep search, JSON queries, and Windows event logs.
+- **Configuration snapshots.** Opt-in named file snapshots, drift inspection, and rollback inside Write roots.
 - **Services, tasks, software, and jobs.** Service and driver control, scheduled tasks, software inventory with gated silent uninstall, and background jobs.
 - **Processes, devices, and debugging.** Process launch, device and driver management, HID inspection, Win32 debug output, and the Visual Studio remote debugger.
 - **Desktop, perception, input, and audio.** Windows, displays, and gated screenshots; screen description with UI Automation, Windows OCR, and [OpenCV](https://opencv.org/); gated mouse and keyboard input; default audio switching.

@@ -17,6 +17,7 @@ public static class ModuleRegistry
         new ScheduledTasksModule(),
         new SoftwareModule(),
         new Files.FilesModule(),
+        new ConfigSnapshotsModule(),
         new ProcessesModule(),
         new RemoteDebuggerModule(),
         new TraceModule(),
@@ -164,6 +165,11 @@ public static class ModuleRegistry
         if (options.Updates.AllowSelfUpdate && enabled.Any(module => module.Name == "Updates"))
         {
             capabilities.Add("Self-update");
+        }
+
+        if (enabled.Any(module => module.Name == "ConfigSnapshots"))
+        {
+            capabilities.Add("ConfigSnapshots (file snapshot and rollback inside Write roots)");
         }
 
         bool debugOutput = enabled.Any(module => module.Name == "DebugOutput");

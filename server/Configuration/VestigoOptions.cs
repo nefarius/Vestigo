@@ -58,6 +58,8 @@ public sealed class VestigoOptions
 
     public FilesOptions Files { get; set; } = new();
 
+    public Vestigo.ConfigSnapshots.ConfigSnapshotsOptions ConfigSnapshots { get; set; } = new();
+
     public DevicesOptions Devices { get; set; } = new();
 
     public ServicesOptions Services { get; set; } = new();
@@ -296,6 +298,7 @@ public sealed class VestigoOptions
             throw new InvalidOperationException("Vestigo:Files:TicketLifetime must be positive and at most 24 hours.");
         }
 
+        ConfigSnapshots.Validate();
         Devices.Validate();
         Services.Validate();
         ScheduledTasks.Validate();

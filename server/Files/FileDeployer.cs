@@ -50,7 +50,8 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
     public async Task<OperationResult<DeployResult>> DeployAsync(
         Stream content,
         DeployRequest request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task<string?>>? confirmBeforeCommit = null)
     {
         string? expected = null;
         if (request.ExpectedSha256 is not null)
@@ -118,6 +119,12 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
                 return Fail("hash_mismatch", $"SHA-256 mismatch: expected {expected}, received {hash}. Nothing was written.");
             }
 
+            OperationResult<DeployResult>? rejected = await RejectIfChangedAsync().ConfigureAwait(false);
+            if (rejected is not null)
+            {
+                return rejected;
+            }
+
             existed = File.Exists(target);
             if (!existed)
             {
@@ -148,6 +155,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
                 return Ok(new DeployResult(target, size, hash, true, true));
             }
 
+            (long Length, DateTime LastWriteUtc)? beforeReplace = TryReadReplaceStamp(target);
             try
             {
                 ReplaceFile(temp, target);
@@ -156,6 +164,12 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 logger?.LogInformation(ex, "Replace of {Target} failed; renaming the old file aside", target);
+                if (!ReplaceLeftTargetUntouched(target, beforeReplace))
+                {
+                    // Replace already removed or changed the target. Do not ask the live-file
+                    // guard again: it would see the altered file and report conflict.
+                    return FailAfterPartialReplace(temp, target, ex);
+                }
             }
 
             return MoveAside(temp, target, size, hash);
@@ -170,6 +184,83 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
             {
                 TryDelete(temp);
             }
+        }
+
+        async Task<OperationResult<DeployResult>?> RejectIfChangedAsync()
+        {
+            if (confirmBeforeCommit is null)
+            {
+                return null;
+            }
+
+            string? denial = await confirmBeforeCommit(cancellationToken).ConfigureAwait(false);
+            return denial is null ? null : Fail("conflict", denial);
+        }
+
+        OperationResult<DeployResult> FailAfterPartialReplace(string staged, string destination, Exception failure)
+        {
+            if (!File.Exists(destination) && File.Exists(staged))
+            {
+                try
+                {
+                    File.Move(staged, destination);
+                }
+                catch (Exception move) when (move is IOException or UnauthorizedAccessException)
+                {
+                    keepTemp = true;
+                    return Fail(
+                        "io_error",
+                        $"Replace removed '{destination}' ({failure.GetType().Name}: {failure.Message}). The replacement remains at '{staged}'.");
+                }
+
+                return Fail("io_error", $"{failure.GetType().Name}: {failure.Message}");
+            }
+
+            keepTemp = true;
+            return Fail(
+                "io_error",
+                $"{failure.GetType().Name}: {failure.Message} The replacement remains at '{staged}'.");
+        }
+    }
+
+    private static (long Length, DateTime LastWriteUtc)? TryReadReplaceStamp(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            FileInfo info = new(path);
+            return (info.Length, info.LastWriteTimeUtc);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static bool ReplaceLeftTargetUntouched(string path, (long Length, DateTime LastWriteUtc)? before)
+    {
+        try
+        {
+            if (before is null)
+            {
+                return !File.Exists(path);
+            }
+
+            if (!File.Exists(path))
+            {
+                return false;
+            }
+
+            FileInfo info = new(path);
+            return info.Length == before.Value.Length && info.LastWriteTimeUtc == before.Value.LastWriteUtc;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 

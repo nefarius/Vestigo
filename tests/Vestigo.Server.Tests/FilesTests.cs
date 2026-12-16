@@ -164,6 +164,64 @@ public class FileDeployerTests : IDisposable
         Assert.True(File.Exists(value.AsideFile));
         Assert.False(value.RebootRequired);
     }
+
+    [Fact]
+    public async Task Deploy_PartialReplaceReturnsIoErrorInsteadOfConflict()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Target())!);
+        File.WriteAllText(Target(), "old");
+        int checks = 0;
+        FileDeployer deployer = new(_scheduler)
+        {
+            ReplaceFile = (_, destination) =>
+            {
+                File.Delete(destination);
+                throw new IOException("Unable to move the replacement file.");
+            }
+        };
+
+        OperationResult<DeployResult> result = await deployer.DeployAsync(
+            Bytes("new"),
+            new DeployRequest(Target(), Overwrite: true),
+            default,
+            _ =>
+            {
+                checks++;
+                return Task.FromResult<string?>(checks == 1 ? null : "Current content does not match expectedCurrentHashes.");
+            });
+
+        Assert.Equal("io_error", result.ErrorCode);
+        Assert.Equal(1, checks);
+        Assert.Equal("new", File.ReadAllText(Target()));
+    }
+
+    [Fact]
+    public async Task Deploy_LockedReplaceDoesNotRecheckTheGuard()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Target())!);
+        File.WriteAllText(Target(), "old");
+        int checks = 0;
+        FileDeployer deployer = new(_scheduler)
+        {
+            ReplaceFile = (_, _) => throw new IOException("The process cannot access the file.")
+        };
+
+        OperationResult<DeployResult> result = await deployer.DeployAsync(
+            Bytes("new image"),
+            new DeployRequest(Target(), Overwrite: true),
+            default,
+            _ =>
+            {
+                checks++;
+                return Task.FromResult<string?>(checks == 1 ? null : "Current content does not match expectedCurrentHashes.");
+            });
+
+        Assert.True(result.Success, result.Error);
+        Assert.Equal(1, checks);
+        Assert.Equal("new image", File.ReadAllText(Target()));
+        Assert.NotEqual("conflict", result.ErrorCode);
+    }
+
     [Fact]
     public async Task Deploy_ReportsLockedWhenFileCannotBeRenamed()
     {

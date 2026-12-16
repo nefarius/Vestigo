@@ -27,6 +27,12 @@ See [Developers](developers.md) and [QA](qa.md) for the workflows that combine t
     <p><code>tail_text_file</code> and <code>read_text_file_since</code> follow a growing log. <code>search_text</code> runs bundled ripgrep across a root and returns only the matching lines. <code>read_json_path</code> and <code>get_json_summary</code> read one UTF-8 JSON document without downloading it.</p>
   </article>
   <article class="card">
+    <p class="pills"><span class="pill optin">Opt-in</span> <span class="pill">Needs Files</span></p>
+    <h2 id="config-snapshots">Config snapshots</h2>
+    <p><code>create_config_snapshot</code> copies files in a root with <code>Read</code> and <code>Write</code> into a named snapshot, byte for byte, so encoding and line endings stay intact, and records attributes and the NTFS security descriptor (SDDL). A missing file is stored as absent so a later restore can delete it. <code>list_config_snapshots</code> returns snapshots that have not expired. <code>delete_config_snapshot</code> removes one. Lifetime defaults to 24 hours and cannot exceed <code>ConfigSnapshots:MaxTtl</code>. Copies are kept in the protected spool, not in the Write root.</p>
+    <p><code>diff_config_snapshot</code> compares live existence, bytes, attributes, and SDDL. <code>restore_config_snapshot</code> writes those paths back. <code>expectedCurrentHashes</code> leaves a file untouched when the live SHA-256 is unexpected, unless <code>force</code> is true. <code>restorePermissions</code> reapplies the captured SDDL, and <code>verify</code> re-reads the result. This module snapshots files only and does not write the registry. Symlinks, junctions, directories, and alternate data streams are refused.</p>
+  </article>
+  <article class="card">
     <p class="pills"><span class="pill optin">Registry opt-in</span></p>
     <h2 id="registry">Registry</h2>
     <p><code>read_registry_value</code>, <code>list_registry_values</code>, and <code>get_registry_metadata</code> read one allow-listed key. An empty allow list uses built-in Windows locations. A denied prefix, including Winlogon, wins. A symbolic link is followed only when its target also passes those checks. <code>HKCU</code> is the console user. Choose <code>registry64</code> or <code>registry32</code> explicitly.</p>

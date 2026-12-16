@@ -148,6 +148,17 @@ Copies a file or directory tree. Source needs Read access, destination needs Wri
 | `destination` | `string` | yes |  | Destination path (the new name, not the parent directory). |
 | `overwrite` | `bool` | no | `false` | Replace existing destination files. |
 
+## `create_config_snapshot`
+
+Copies files inside a root with Read and Write access into a named snapshot, byte for byte, including BOM and line endings. A missing file is stored as absent so a later restore can delete it. The parent path must still resolve inside the root. ttlMinutes overrides the 24-hour default and cannot exceed ConfigSnapshots:MaxTtl. overwrite replaces a snapshot of the same name. Symlinks, junctions, directories, and alternate data streams are refused.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `name` | `string` | yes |  | Snapshot name: 1-64 characters, starting with a letter or digit, then letters, digits, '.', '_' or '-'. |
+| `files` | `string[]` | yes |  | Files to capture, as root:relative\path or an absolute path inside a root with Read and Write access. |
+| `ttlMinutes` | `int?` | no | `null` | Lifetime in minutes. Omit to use ConfigSnapshots:DefaultTtl. |
+| `overwrite` | `bool` | no | `false` | Replace an existing snapshot of the same name. |
+
 ## `create_desktop_session`
 
 Creates a named test desktop on the console user's window station and returns its session id. The desktop name is assigned by Vestigo and always starts with Vestigo-. The call records the current input desktop and does not switch to the new one. Secure desktops, including the lock screen and UAC, are refused. cleanupPolicy terminate-owned (default) is used for lease expiry, cancellation, service stop, and startup recovery. fail-if-running makes an explicit close leave the session open while a process it launched is still running. Requires Vestigo:Desktop:AllowDesktopSessions.
@@ -191,6 +202,14 @@ Would create a temporary virtual display, arrange it, and restore the original t
 | `y` | `int` | no | `0` | Desktop position Y. |
 | `primary` | `bool` | no | `false` | Rejected with invalid_request. The display-layout request cannot select a primary yet. |
 
+## `delete_config_snapshot`
+
+Deletes one named snapshot and the file bytes it stored.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `name` | `string` | yes |  | Snapshot name returned by create_config_snapshot or list_config_snapshots. |
+
 ## `delete_file_on_reboot`
 
 Schedules a file for deletion at the next reboot (MoveFileEx delay-until-reboot). Needs Write access and administrator rights.
@@ -223,6 +242,14 @@ Deletes a kernel driver service through nefcon. Win32 services are refused. Stop
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `name` | `string` | yes |  | Driver service name (not a path). |
+
+## `diff_config_snapshot`
+
+Compares every snapshot entry with the live file. Status is unchanged, modified, created, deleted, or metadata_changed. A short text summary is added for a UTF-8 or UTF-16 file of at most 64 KiB whose bytes changed. File contents and security descriptors are not logged.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `name` | `string` | yes |  | Snapshot name. |
 
 ## `disable_autologon`
 
@@ -906,6 +933,12 @@ Lists captures owned by this Vestigo process.
 
 No parameters.
 
+## `list_config_snapshots`
+
+Lists snapshots that have not expired, newest first. Expired snapshots are removed first.
+
+No parameters.
+
 ## `list_crash_reports`
 
 Lists Windows Error Reporting ReportArchive and ReportQueue metadata from the fixed machine and user stores. Each row has the store, profile label, folder name, event type, event time, application name and path, report id, and signature values. Dump files beside a report are named with their length only. Dump bytes and raw Report.wer text are not returned. scope is machine, user, or all. since drops reports whose event time is missing or earlier. This is a metadata snapshot and does not explain the crash.
@@ -1555,6 +1588,19 @@ Stops a service (waiting for Stopped) and starts it again (waiting for Running).
 | `name` | `string` | yes |  | Service name. |
 | `stopDependents` | `bool` | no | `false` | Also stop running dependent services first. |
 | `timeoutSeconds` | `int` | no | `30` | Seconds to wait for each phase, 1 to 300. |
+
+## `restore_config_snapshot`
+
+Writes snapshot bytes back through the file deployer. An entry that was absent is deleted when the live file exists. expectedCurrentHashes (SHA-256 or absent), keyed by the requested path or the full path, leaves a file untouched when the live hash does not match unless force is true. A selected file omitted from a non-empty map conflicts. An omitted or empty map is a normal rollback. restorePermissions reapplies the captured security descriptor. verify re-reads bytes and permissions.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `name` | `string` | yes |  | Snapshot name. |
+| `paths` | `string[]` | no | `null` | Requested or full paths to roll back. Omit to roll back every entry. An empty list is rejected. |
+| `expectedCurrentHashes` | `Dictionary<string, string>` | no | `null` | Expected live SHA-256, or absent when the file should be missing, keyed by requested or full path. |
+| `force` | `bool` | no | `false` | Restore even when the live hash does not match expectedCurrentHashes. |
+| `restorePermissions` | `bool` | no | `false` | Reapply the security descriptor captured with the snapshot. |
+| `verify` | `bool` | no | `true` | Re-read the live file and report whether bytes and permissions match the snapshot. |
 
 ## `restore_desktop_session`
 

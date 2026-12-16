@@ -117,7 +117,7 @@ There are two mutually exclusive ways to select features silently:
    - Elevated silent upgrades read the existing module states from `appsettings.json` and carry them forward automatically, except `Updater` (which is not in `appsettings.json` and defaults to installed).
 2. **Pass explicit `ADDLOCAL=...` (and optionally `REMOVE=...`).**
    - Passing either `ADDLOCAL` or `REMOVE` sets Windows Installer's `Preselected` property. Once `Preselected` is set, **Windows Installer ignores every `VESTIGO_MOD_*` property**, including module states loaded from an existing `appsettings.json`.
-   - Always list **every** feature that must be installed in `ADDLOCAL`, including `Server` and any required parent feature (`Jobs`, `Processes`, `Desktop`, `Input`, `Diagnostics`, `Performance`, `System`, `Software`, `ScheduledTasks`, `Audio`, `Updates`).
+   - Always list **every** feature that must be installed in `ADDLOCAL`, including `Server` and any required parent feature (`Jobs`, `Processes`, `Desktop`, `Input`, `Diagnostics`, `Performance`, `System`, `Software`, `ScheduledTasks`, `Audio`, `Updates`, `Files` when `ConfigSnapshots` is selected).
    - Do **not** combine `REMOVE=Updater` with `VESTIGO_MOD_*` expecting default modules to remain enabled; instead, pass the full `ADDLOCAL` list together with `REMOVE=Updater`.
 
 ### Managed fleets and automatic updates (`Updater`, `Updates`, `SelfUpdate`)
@@ -140,6 +140,7 @@ All 51 MSI feature IDs, their required parent feature, and default state:
 | `Updater` | `Server` | On | Packaged Vicius updater, config JSON, `Version` registry value, per-user task (skipped for `SYSTEM`) |
 | `Trace` | `Server` | On | `Vestigo:Modules:Trace:Enabled` |
 | `Files` | `Server` | On | `Vestigo:Modules:Files:Enabled` |
+| `ConfigSnapshots` | `Files` | Off | `Vestigo:Modules:ConfigSnapshots:Enabled` |
 | `Environment` | `Server` | On | `Vestigo:Modules:Environment:Enabled` (includes mutating tools) |
 | `System` | `Server` | On | `Vestigo:Modules:System:Enabled` (read-only system/boot/logon queries) |
 | `BootConfigurationChanges` | `System` | Off | `Vestigo:System:AllowBootConfigurationChanges` |
