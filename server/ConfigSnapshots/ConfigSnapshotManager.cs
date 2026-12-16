@@ -1010,9 +1010,12 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
                             if (File.Exists(entry.FullPath))
                             {
-                                // Read immediately before the restriction. The ACL from the start of the
-                                // restore may already have been replaced by an administrator.
-                                string? currentSddl = _acl.ReadSddl(entry.FullPath);
+                                // Read the ACL and the file identity together, immediately before the
+                                // restriction. The ACL from the start of the restore may already have changed.
+                                _acl.TryReadSddlAndIdentity(
+                                    entry.FullPath,
+                                    out string? currentSddl,
+                                    out FileInstanceIdentity? currentIdentity);
                                 if (!SddlEqual(entry.Sddl, currentSddl))
                                 {
                                     if (string.IsNullOrWhiteSpace(currentSddl))
@@ -1021,20 +1024,20 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                             "The existing file's permissions could not be read before replacement.");
                                     }
 
-                                    if (!FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity currentIdentity))
+                                    if (currentIdentity is not { } observedIdentity)
                                     {
                                         return Task.FromResult<string?>(
                                             "The existing file could not be identified before replacement.");
                                     }
 
-                                    if (!_acl.TryApplyPrivateProtection(entry.FullPath))
+                                    if (!_acl.TryApplyPrivateProtectionToInstance(entry.FullPath, observedIdentity))
                                     {
                                         return Task.FromResult<string?>(
                                             "The existing file could not be restricted before replacement.");
                                     }
 
                                     restrictedSddl = currentSddl;
-                                    restrictedIdentity = currentIdentity;
+                                    restrictedIdentity = observedIdentity;
                                     targetRestricted = true;
                                 }
                             }
@@ -2216,7 +2219,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     "The previous permissions were not restored because the original file is no longer the one at that path.");
             }
 
-            return TryRestoreObservedSddl(entry.FullPath, restrictedSddl)
+            return TryRestoreObservedSddl(entry.FullPath, restrictedSddl, restrictedIdentity)
                 ? error
                 : AppendNote(error, "The existing file's permissions were narrowed and could not be restored.");
         }
@@ -2230,7 +2233,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     "The snapshot bytes are in place with restricted permissions; the captured permissions could not be applied.");
             }
 
-            bool captured = TryRestoreObservedSddl(entry.FullPath, entry.Sddl);
+            bool captured = TryRestoreObservedSddl(entry.FullPath, entry.Sddl, reported);
             return AppendNote(
                 error,
                 captured
@@ -2277,16 +2280,16 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     private static string AppendNote(string? error, string note) =>
         string.IsNullOrWhiteSpace(error) ? note : error + " " + note;
 
-    private bool TryRestoreObservedSddl(string fullPath, string? sddl)
+    private bool TryRestoreObservedSddl(string fullPath, string? sddl, FileInstanceIdentity? expected)
     {
-        if (string.IsNullOrWhiteSpace(sddl))
+        if (string.IsNullOrWhiteSpace(sddl) || expected is not { } pinned)
         {
             return false;
         }
 
         try
         {
-            return _acl.TryApplySddl(fullPath, sddl, out _);
+            return _acl.TryApplySddlToInstance(fullPath, sddl, pinned, out _);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

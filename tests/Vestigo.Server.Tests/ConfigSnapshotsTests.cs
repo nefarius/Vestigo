@@ -1344,6 +1344,103 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Assert.NotEqual(first, moved);
     }
 
+    [Fact]
+    public async Task Restore_WithRestorePermissions_RestoresAclWhenStagingFailsAfterRestriction()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-before-replace",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        Write("secret.txt", "modified-secret"u8.ToArray());
+        _acl.Set("secret.txt", widenedSddl);
+
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        FileDeployer deployer = new(new FakeRebootScheduler())
+        {
+            BeforeReplaceAttempt = () => throw new IOException("Disk full while preparing the replacement.")
+        };
+        using ConfigSnapshotManager manager = new(
+            options,
+            new RootPolicy(options),
+            deployer,
+            _acl,
+            _store,
+            _clock);
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "sec-before-replace",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("failed", item.Status);
+        Assert.Contains("Disk full", item.Error);
+        Assert.DoesNotContain("no longer the one at that path", item.Error);
+        Assert.DoesNotContain("snapshot bytes are in place", item.Error);
+        Assert.Equal(widenedSddl, _acl.ReadSddl(file));
+        Assert.Equal("modified-secret", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public void FileInstanceIdentity_Windows_ReadsIdWithoutReadDataSharing()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string file = Write("locked-id.txt", "data"u8.ToArray());
+        Assert.True(FileInstanceIdentity.TryRead(file, out FileInstanceIdentity first));
+        using FileStream hold = new(file, FileMode.Open, FileAccess.ReadWrite, FileShare.Write);
+        Assert.True(FileInstanceIdentity.TryRead(file, out FileInstanceIdentity second));
+        Assert.Equal(first, second);
+    }
+
+    [Fact]
+    public void FileInstanceIdentity_Windows_ReadsIdWhenReadDataIsDenied()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string file = Write("denied-id.txt", "data"u8.ToArray());
+        Assert.True(FileInstanceIdentity.TryRead(file, out FileInstanceIdentity first));
+        FileInfo info = new(file);
+        FileSecurity security = info.GetAccessControl();
+        FileSystemAccessRule deny = new(
+            WindowsIdentity.GetCurrent().User!,
+            FileSystemRights.ReadData,
+            AccessControlType.Deny);
+        security.AddAccessRule(deny);
+        info.SetAccessControl(security);
+        try
+        {
+            Assert.True(FileInstanceIdentity.TryRead(file, out FileInstanceIdentity second));
+            Assert.Equal(first, second);
+        }
+        finally
+        {
+            security.RemoveAccessRule(deny);
+            info.SetAccessControl(security);
+        }
+    }
+
     private ConfigSnapshotManager Manager(VestigoOptions? options = null, string? store = null)
     {
         VestigoOptions resolved = options ?? Options(RootAccess.Read | RootAccess.Write);

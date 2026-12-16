@@ -1,6 +1,17 @@
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
+
+using Microsoft.Win32.SafeHandles;
+
+using Vestigo.Files;
+
+using Windows.Win32;
+using Windows.Win32.Foundation;
+using Windows.Win32.Security;
+using Windows.Win32.Security.Authorization;
+using Windows.Win32.Storage.FileSystem;
 
 namespace Vestigo.ConfigSnapshots;
 
@@ -40,6 +51,45 @@ public interface IFileAclStore
     ///     (for example before replacing a file whose live ACL was widened, or before cleaning up a locked stage).
     /// </summary>
     bool TryApplyPrivateProtection(string fullPath) => true;
+
+    /// <summary>
+    ///     Reads the discretionary ACL and the file identity together. The default reads them by path.
+    ///     Windows opens the file once so a replacement between the two reads cannot pair the old ACL with a new file.
+    /// </summary>
+    bool TryReadSddlAndIdentity(string fullPath, out string? sddl, out FileInstanceIdentity? identity)
+    {
+        sddl = ReadSddl(fullPath);
+        identity = FileInstanceIdentity.TryRead(fullPath, out FileInstanceIdentity id) ? id : null;
+        return sddl is not null || identity is not null;
+    }
+
+    /// <summary>
+    ///     Applies the private ACL only when <paramref name="fullPath" /> is still <paramref name="expected" />.
+    /// </summary>
+    bool TryApplyPrivateProtectionToInstance(string fullPath, FileInstanceIdentity expected)
+    {
+        if (FileInstanceIdentity.TryRead(fullPath, out FileInstanceIdentity now) && now != expected)
+        {
+            return false;
+        }
+
+        return TryApplyPrivateProtection(fullPath);
+    }
+
+    /// <summary>
+    ///     Writes <paramref name="sddl" /> only when <paramref name="fullPath" /> is still <paramref name="expected" />.
+    ///     The default checks the identity and then writes by path. Windows writes through the handle that confirmed it.
+    /// </summary>
+    bool TryApplySddlToInstance(string fullPath, string sddl, FileInstanceIdentity expected, out string? error)
+    {
+        if (FileInstanceIdentity.TryRead(fullPath, out FileInstanceIdentity now) && now != expected)
+        {
+            error = "The file at the path is a different file.";
+            return false;
+        }
+
+        return TryApplySddl(fullPath, sddl, out error);
+    }
 }
 
 /// <summary>
@@ -103,6 +153,39 @@ public sealed class WindowsFileAclStore : IFileAclStore
         }
 
         return TryApplyPrivateProtectionWindows(fullPath);
+    }
+
+    public bool TryReadSddlAndIdentity(string fullPath, out string? sddl, out FileInstanceIdentity? identity)
+    {
+        sddl = null;
+        identity = null;
+        if (string.IsNullOrWhiteSpace(fullPath) || !OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        return TryReadSddlAndIdentityWindows(fullPath, out sddl, out identity);
+    }
+
+    public bool TryApplyPrivateProtectionToInstance(string fullPath, FileInstanceIdentity expected)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath) || !OperatingSystem.IsWindows())
+        {
+            return true;
+        }
+
+        return TryApplyPrivateProtectionToInstanceWindows(fullPath, expected);
+    }
+
+    public bool TryApplySddlToInstance(string fullPath, string sddl, FileInstanceIdentity expected, out string? error)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            error = "Security descriptors are only applied on Windows.";
+            return false;
+        }
+
+        return TryApplySddlToInstanceWindows(fullPath, sddl, expected, out error);
     }
 
     [SupportedOSPlatform("windows")]
@@ -201,6 +284,144 @@ public sealed class WindowsFileAclStore : IFileAclStore
         {
             error = "Security descriptor could not be restored.";
             return false;
+        }
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static bool TryReadSddlAndIdentityWindows(
+        string fullPath,
+        out string? sddl,
+        out FileInstanceIdentity? identity)
+    {
+        sddl = null;
+        identity = null;
+        using SafeFileHandle handle = OpenForAttributes(fullPath, writeDacl: false);
+        if (handle.IsInvalid || !FileInstanceIdentity.TryRead(handle, out FileInstanceIdentity id))
+        {
+            return false;
+        }
+
+        identity = id;
+        sddl = ReadSddl(handle);
+        return true;
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static bool TryApplyPrivateProtectionToInstanceWindows(string fullPath, FileInstanceIdentity expected)
+    {
+        using SafeFileHandle handle = OpenForAttributes(fullPath, writeDacl: true);
+        if (handle.IsInvalid || !FileInstanceIdentity.TryRead(handle, out FileInstanceIdentity id) || id != expected)
+        {
+            return false;
+        }
+
+        return TryWriteDacl(handle, BuildPrivateFileSecurity());
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static bool TryApplySddlToInstanceWindows(
+        string fullPath,
+        string sddl,
+        FileInstanceIdentity expected,
+        out string? error)
+    {
+        try
+        {
+            using SafeFileHandle handle = OpenForAttributes(fullPath, writeDacl: true);
+            if (handle.IsInvalid || !FileInstanceIdentity.TryRead(handle, out FileInstanceIdentity id) || id != expected)
+            {
+                error = "The file at the path is a different file.";
+                return false;
+            }
+
+            FileSecurity security = new();
+            security.SetSecurityDescriptorSddlForm(sddl, AccessControlSections.Access);
+            if (!TryWriteDacl(handle, security))
+            {
+                error = "Security descriptor could not be restored.";
+                return false;
+            }
+
+            error = null;
+            return true;
+        }
+        catch (Exception ex) when (IsAclFailure(ex))
+        {
+            error = "Security descriptor could not be restored.";
+            return false;
+        }
+    }
+
+    [SupportedOSPlatform("windows5.1.2600")]
+    private static SafeFileHandle OpenForAttributes(string fullPath, bool writeDacl)
+    {
+        FILE_ACCESS_RIGHTS access = FILE_ACCESS_RIGHTS.FILE_READ_ATTRIBUTES | FILE_ACCESS_RIGHTS.READ_CONTROL;
+        if (writeDacl)
+        {
+            access |= FILE_ACCESS_RIGHTS.WRITE_DAC;
+        }
+
+        return PInvoke.CreateFile(
+            fullPath,
+            (uint)access,
+            FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE | FILE_SHARE_MODE.FILE_SHARE_DELETE,
+            null,
+            FILE_CREATION_DISPOSITION.OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_NORMAL,
+            hTemplateFile: null);
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static unsafe string? ReadSddl(SafeFileHandle handle)
+    {
+        WIN32_ERROR error = PInvoke.GetSecurityInfo(
+            handle,
+            SE_OBJECT_TYPE.SE_FILE_OBJECT,
+            OBJECT_SECURITY_INFORMATION.DACL_SECURITY_INFORMATION,
+            out _,
+            out _,
+            out _,
+            out _,
+            out PSECURITY_DESCRIPTOR descriptor);
+        if (error != WIN32_ERROR.ERROR_SUCCESS || descriptor.Value == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            uint length = PInvoke.GetSecurityDescriptorLength(descriptor);
+            if (length == 0 || length > 1024 * 1024)
+            {
+                return null;
+            }
+
+            byte[] binary = new byte[length];
+            Marshal.Copy((IntPtr)descriptor.Value, binary, 0, (int)length);
+            FileSecurity security = new();
+            security.SetSecurityDescriptorBinaryForm(binary);
+            return security.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+        }
+        catch (Exception ex) when (IsAclFailure(ex))
+        {
+            return null;
+        }
+        finally
+        {
+            PInvoke.LocalFree(new HLOCAL(descriptor.Value));
+        }
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static unsafe bool TryWriteDacl(SafeFileHandle handle, FileSecurity security)
+    {
+        byte[] binary = security.GetSecurityDescriptorBinaryForm();
+        fixed (byte* sd = binary)
+        {
+            return PInvoke.SetKernelObjectSecurity(
+                handle,
+                OBJECT_SECURITY_INFORMATION.DACL_SECURITY_INFORMATION,
+                new PSECURITY_DESCRIPTOR(sd));
         }
     }
 

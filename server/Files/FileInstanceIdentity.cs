@@ -40,15 +40,42 @@ public readonly partial record struct FileInstanceIdentity(ulong Volume, ulong I
         }
     }
 
+    /// <summary>Reads the id of an already-open file. The handle needs attribute access only.</summary>
+    [SupportedOSPlatform("windows6.0.6000")]
+    public static bool TryRead(SafeFileHandle handle, out FileInstanceIdentity identity)
+    {
+        identity = default;
+        try
+        {
+            return handle is { IsInvalid: false, IsClosed: false } && TryReadHandle(handle, out identity);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     [SupportedOSPlatform("windows6.0.6000")]
     private static bool TryReadWindows(string path, out FileInstanceIdentity identity)
     {
         identity = default;
-        using SafeFileHandle handle = File.OpenHandle(
+        // FileAccess.Read fails when another handle omits FILE_SHARE_READ or the DACL denies read-data.
+        // Attribute access is not subject to that share check and still supports FileIdInfo.
+        using SafeFileHandle handle = PInvoke.CreateFile(
             path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete);
+            (uint)FILE_ACCESS_RIGHTS.FILE_READ_ATTRIBUTES,
+            FILE_SHARE_MODE.FILE_SHARE_READ | FILE_SHARE_MODE.FILE_SHARE_WRITE | FILE_SHARE_MODE.FILE_SHARE_DELETE,
+            null,
+            FILE_CREATION_DISPOSITION.OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_NORMAL,
+            hTemplateFile: null);
+        return TryRead(handle, out identity);
+    }
+
+    [SupportedOSPlatform("windows6.0.6000")]
+    private static bool TryReadHandle(SafeFileHandle handle, out FileInstanceIdentity identity)
+    {
+        identity = default;
         Span<byte> buffer = stackalloc byte[Unsafe.SizeOf<FILE_ID_INFO>()];
         if (!PInvoke.GetFileInformationByHandleEx(handle, FILE_INFO_BY_HANDLE_CLASS.FileIdInfo, buffer))
         {

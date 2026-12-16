@@ -65,6 +65,9 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
     internal Action<string, string> ReplaceFile { get; init; } =
         (source, target) => File.Replace(source, target, null, ignoreMetadataErrors: true);
 
+    /// <summary>Runs after staging and before the target is replaced. Tests use it to fail a prepared restore.</summary>
+    internal Action? BeforeReplaceAttempt { get; init; }
+
     private const string TempPrefix = ".vestigo-upload-";
 
     public async Task<OperationResult<DeployResult>> DeployAsync(
@@ -110,6 +113,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         string temp = Path.Combine(directory, TempPrefix + Guid.NewGuid().ToString("N") + ".tmp");
         bool keepTemp = false;
         FileInstanceIdentity? identityBeforeReplace = null;
+        bool replacementAttempted = false;
         try
         {
             Directory.CreateDirectory(directory);
@@ -192,6 +196,8 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
 
             (long Length, DateTime LastWriteUtc)? beforeReplace = TryReadReplaceStamp(target);
             identityBeforeReplace = ReadIdentity(target);
+            BeforeReplaceAttempt?.Invoke();
+            replacementAttempted = true;
             try
             {
                 ReplaceFile(temp, target);
@@ -212,7 +218,11 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            reportCommitFailure?.Invoke(ClassifyUnexpectedCommitFailure(target, temp, identityBeforeReplace));
+            // Staging, hashing, and preparation run before any replacement. Those failures leave the
+            // original file in place. SnapshotPublished is reported only after the staged file is moved.
+            reportCommitFailure?.Invoke(replacementAttempted
+                ? ClassifyUnexpectedCommitFailure(target, identityBeforeReplace)
+                : ClassifyBeforeReplacement(target));
             return Fail("io_error", $"{ex.GetType().Name}: {ex.Message}");
         }
         finally
@@ -251,12 +261,15 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         {
             if (!File.Exists(destination) && File.Exists(staged))
             {
+                // A same-volume move keeps this id. Reading it afterwards would name whatever file
+                // a later writer had put at the destination.
+                FileInstanceIdentity? stagedIdentity = ReadIdentity(staged);
                 try
                 {
                     File.Move(staged, destination);
                     reportCommitFailure?.Invoke(new DeployCommitReport(
                         DeployCommitDisposition.SnapshotPublished,
-                        ReadIdentity(destination)));
+                        stagedIdentity));
                 }
                 catch (Exception move) when (move is IOException or UnauthorizedAccessException)
                 {
@@ -272,14 +285,9 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
 
             keepTemp = true;
             // Length and last-write time do not identify the file. An in-place edit keeps the same
-            // instance and is still the original; a different file at this path is not.
-            FileInstanceIdentity? now = ReadIdentity(destination);
-            DeployCommitDisposition disposition = identityBeforeReplace is { } before && now == before
-                ? DeployCommitDisposition.OriginalRemains
-                : DeployCommitDisposition.OriginalMissing;
-            reportCommitFailure?.Invoke(new DeployCommitReport(
-                disposition,
-                disposition == DeployCommitDisposition.OriginalRemains ? now : null));
+            // instance and is still the original; a different file at this path is not. A failed
+            // re-read does not mean the original was replaced.
+            reportCommitFailure?.Invoke(ClassifyExistingTarget(identityBeforeReplace, ReadIdentity(destination)));
             return Fail(
                 "io_error",
                 $"{failure.GetType().Name}: {failure.Message} The replacement remains at '{staged}'.");
@@ -329,46 +337,58 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
 
     private static DeployCommitReport ClassifyUnexpectedCommitFailure(
         string target,
-        string staged,
         FileInstanceIdentity? identityBeforeReplace)
     {
         bool targetExists = false;
-        bool stagedExists = false;
         try
         {
             targetExists = File.Exists(target);
-            stagedExists = File.Exists(staged);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return new DeployCommitReport(DeployCommitDisposition.OriginalMissing, null);
         }
 
-        if (!stagedExists && targetExists)
+        if (targetExists)
         {
-            FileInstanceIdentity? published = ReadIdentity(target);
-            return published is null
-                ? new DeployCommitReport(DeployCommitDisposition.OriginalMissing, null)
-                : new DeployCommitReport(DeployCommitDisposition.SnapshotPublished, published);
-        }
-
-        if (targetExists && stagedExists)
-        {
-            FileInstanceIdentity? now = ReadIdentity(target);
-            if (identityBeforeReplace is { } before && now == before)
-            {
-                return new DeployCommitReport(DeployCommitDisposition.OriginalRemains, now);
-            }
-
-            if (identityBeforeReplace is null && now is null)
-            {
-                return new DeployCommitReport(DeployCommitDisposition.OriginalRemains, null);
-            }
-
-            return new DeployCommitReport(DeployCommitDisposition.OriginalMissing, null);
+            return ClassifyExistingTarget(identityBeforeReplace, ReadIdentity(target));
         }
 
         return new DeployCommitReport(DeployCommitDisposition.OriginalMissing, null);
+    }
+
+    private static DeployCommitReport ClassifyBeforeReplacement(string target)
+    {
+        bool exists = false;
+        try
+        {
+            exists = File.Exists(target);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new DeployCommitReport(DeployCommitDisposition.OriginalMissing, null);
+        }
+
+        return exists
+            ? new DeployCommitReport(DeployCommitDisposition.OriginalRemains, ReadIdentity(target))
+            : new DeployCommitReport(DeployCommitDisposition.OriginalMissing, null);
+    }
+
+    private static DeployCommitReport ClassifyExistingTarget(
+        FileInstanceIdentity? before,
+        FileInstanceIdentity? now)
+    {
+        if (before is { } prior && now is { } observed && observed != prior)
+        {
+            return new DeployCommitReport(DeployCommitDisposition.OriginalMissing, null);
+        }
+
+        if (before is null && now is not null)
+        {
+            return new DeployCommitReport(DeployCommitDisposition.OriginalMissing, null);
+        }
+
+        return new DeployCommitReport(DeployCommitDisposition.OriginalRemains, now ?? before);
     }
 
     private static FileInstanceIdentity? ReadIdentity(string path) =>
@@ -389,12 +409,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            FileInstanceIdentity? still = ReadIdentity(target);
-            bool sameInstance = beforeMove is { } prior && still == prior;
-            bool unseen = beforeMove is null && still is null;
-            reportCommitFailure?.Invoke(sameInstance || unseen
-                ? new DeployCommitReport(DeployCommitDisposition.OriginalRemains, still ?? beforeMove)
-                : new DeployCommitReport(DeployCommitDisposition.OriginalMissing, null));
+            reportCommitFailure?.Invoke(ClassifyExistingTarget(beforeMove, ReadIdentity(target)));
             return Fail(
                 "file_locked",
                 $"'{target}' is locked and cannot be renamed ({ex.Message}). Retry with deferToReboot=true to replace it at the next reboot.");
