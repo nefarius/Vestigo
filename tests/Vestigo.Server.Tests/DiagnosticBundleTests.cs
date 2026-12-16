@@ -837,6 +837,20 @@ public sealed class DiagnosticBundleTests : IDisposable
             out _));
         Assert.Equal("redaction_unsafe_json", trailingCommentFailure);
 
+        // Truncated single-scalar JSON arrays (missing ']' or cut mid-string) also fail closed.
+        foreach (string truncatedArray in new[] { "[\"secret\"", "[\"\\u0073ample-value", "{\"apiKe" })
+        {
+            Assert.False(EvidenceRedactor.TryRedactContent(
+                Encoding.UTF8.GetBytes(truncatedArray),
+                redact: true,
+                patterns: ["secret", "sample-value"],
+                out _,
+                out _,
+                out string? arrayFailure,
+                out _));
+            Assert.Equal("redaction_unsafe_json", arrayFailure);
+        }
+
         // Numeric and quoted INI section headers stay on the plain-text path.
         string numericIni = "[123]\nmode=normal\npassword=num-ini-secret\n";
         Assert.True(EvidenceRedactor.TryRedactContent(

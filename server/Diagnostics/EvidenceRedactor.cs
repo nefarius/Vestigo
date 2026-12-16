@@ -391,14 +391,13 @@ public static class EvidenceRedactor
         }
 
         byte[] utf8 = Encoding.UTF8.GetBytes(leading.ToString());
-        Utf8JsonReader reader = new(
-            utf8,
-            new JsonReaderOptions
-            {
-                CommentHandling = JsonCommentHandling.Skip,
-                AllowTrailingCommas = true,
-                MaxDepth = MaxJsonDepth
-            });
+        JsonReaderState state = new(new JsonReaderOptions
+        {
+            CommentHandling = JsonCommentHandling.Skip,
+            AllowTrailingCommas = true,
+            MaxDepth = MaxJsonDepth
+        });
+        Utf8JsonReader reader = new(utf8, isFinalBlock: false, state);
 
         try
         {
@@ -409,14 +408,19 @@ public static class EvidenceRedactor
 
             if (reader.TokenType == JsonTokenType.StartObject)
             {
-                return reader.Read() && reader.TokenType is JsonTokenType.PropertyName or JsonTokenType.EndObject;
+                if (!reader.Read())
+                {
+                    return StartsWithQuotedOrContainer(leading[1..]);
+                }
+
+                return reader.TokenType is JsonTokenType.PropertyName or JsonTokenType.EndObject;
             }
 
             if (reader.TokenType == JsonTokenType.StartArray)
             {
                 if (!reader.Read())
                 {
-                    return false;
+                    return StartsWithQuotedOrContainer(leading[1..]);
                 }
 
                 if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
@@ -429,7 +433,7 @@ public static class EvidenceRedactor
                     return !LooksLikeIniSection(leading);
                 }
 
-                // EOF before ']' or a second element indicates JSON-shaped input.
+                // EOF before ']' or a second element indicates JSON-shaped input (e.g. '["secret"').
                 // A closed single-element bracket header stays on plain text only with positive INI structure
                 // (e.g. "[123]\nmode=normal"), so truncated JSONC like '["\u0073ecret"] /*...' fails closed.
                 if (!reader.Read())
@@ -446,6 +450,12 @@ public static class EvidenceRedactor
         }
 
         return false;
+    }
+
+    private static bool StartsWithQuotedOrContainer(ReadOnlySpan<char> remainder)
+    {
+        ReadOnlySpan<char> trimmed = SkipLeadingWhitespaceAndJsonComments(remainder);
+        return !trimmed.IsEmpty && trimmed[0] is '"' or '{' or '[';
     }
 
     private static bool LooksLikeIniSection(ReadOnlySpan<char> text)
