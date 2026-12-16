@@ -1,3 +1,5 @@
+using Microsoft.Extensions.DependencyInjection.Extensions;
+
 using Vestigo.Configuration;
 using Vestigo.Updates;
 
@@ -21,7 +23,7 @@ public sealed class UpdatesModule : VestigoModule
             client.DefaultRequestHeaders.UserAgent.ParseAdd("Vestigo");
         });
         services.AddSingleton<IUpdateFeedClient, UpdateFeedClient>();
-        services.AddSingleton<IInstalledVersionSource, InstalledVersionReader>();
+        services.TryAddSingleton<IInstalledVersionSource, InstalledVersionReader>();
         services.AddSingleton<ISelfUpdateRunner, SelfUpdateRunner>();
     }
 }

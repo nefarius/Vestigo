@@ -21,6 +21,8 @@ using Vestigo.Modules;
 using Vestigo.Processes;
 using Vestigo.Plugins;
 using Vestigo.Security;
+using Vestigo.SystemInfo;
+using Vestigo.Updates;
 
 if (ServiceRestart.IsInvocation(args))
 {
@@ -156,6 +158,9 @@ foreach (VestigoModule module in modules)
         providerOwners.Add(owner);
     }
 }
+
+builder.Services.TryAddSingleton<IInstalledVersionSource, InstalledVersionReader>();
+builder.Services.AddSingleton(new HostRuntimeMetadata(DateTimeOffset.UtcNow, allModules, modules));
 
 if (modules.Any(module => module is ExternalModuleAdapter))
 {

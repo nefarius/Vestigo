@@ -411,6 +411,12 @@ PeekNamedPipe
 // System module: uptime. Safe mode uses GetSystemMetrics, already listed above.
 GetTickCount64
 
+// System module: physical computer identity. NetBIOS, DNS host, DNS domain, and FQDN.
+// An empty DNS domain means no primary DNS suffix is configured or available.
+// FQDN falls back to the DNS host name when no suffix is available.
+GetComputerNameEx
+COMPUTER_NAME_FORMAT
+
 // System module: local machine reboot. Always pass a null machine name.
 GetCurrentProcess
 LookupPrivilegeValue

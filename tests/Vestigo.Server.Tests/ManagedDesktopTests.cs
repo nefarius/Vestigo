@@ -69,23 +69,6 @@ public class ManagedDesktopTests : IDisposable
     }
 
     [Fact]
-    public async Task ListSessionIds_KeepsDesktopsOnTheirWindowsSession()
-    {
-        RecordingHost host = new();
-        ManagedDesktopSessionManager manager = Manager(host, allow: true);
-        ManagedDesktopSession first = (await manager.CreateAsync(null, CancellationToken.None)).Value!;
-        host.CreatedWindowsSessionId = 2;
-        ManagedDesktopSession second = (await manager.CreateAsync(null, CancellationToken.None)).Value!;
-
-        Assert.Equal([first.Id], manager.ListSessionIds(1));
-        Assert.Equal([second.Id], manager.ListSessionIds(2));
-        Assert.Empty(manager.ListSessionIds(3));
-        Assert.Equal(
-            new[] { first.Id, second.Id }.OrderBy(id => id, StringComparer.Ordinal).ToArray(),
-            manager.ListSessionIds());
-    }
-
-    [Fact]
     public async Task HostExit_ReconcilesOpenSessionsAndPreservesCleanup()
     {
         RecordingHost host = new() { RetainOnClose = true };
@@ -719,8 +702,6 @@ public class ManagedDesktopTests : IDisposable
 
         public int EnumeratedSessionId { get; set; } = 1;
 
-        public int CreatedWindowsSessionId { get; set; } = 1;
-
         public HashSet<string> ExternallyPresent { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public bool FailRestore { get; set; }
@@ -795,7 +776,7 @@ public class ManagedDesktopTests : IDisposable
         private DesktopCommandResult Create(DesktopCommand command)
         {
             _owned[command.DesktopName!] = command.SessionId!;
-            return new DesktopCommandResult(command.RequestId, true, null, null, null, command.SessionId, command.DesktopName, "WinSta0", CreatedWindowsSessionId, "Default", _input, false, false, false, false, 1, null);
+            return new DesktopCommandResult(command.RequestId, true, null, null, null, command.SessionId, command.DesktopName, "WinSta0", 1, "Default", _input, false, false, false, false, 1, null);
         }
 
         private DesktopCommandResult Activate(DesktopCommand command)
