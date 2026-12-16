@@ -527,6 +527,167 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Assert.Equal(edited, File.ReadAllBytes(path));
     }
 
+    [Fact]
+    public async Task Delete_RemovesLeftoverReplacingBackupSoListDoesNotResurrect()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        Write("keep.txt", "keep\r\n"u8.ToArray());
+        ConfigSnapshotManager manager = Manager();
+        Ok(await manager.CreateAsync("keep", [Alias("keep.txt")], null, false, cancellationToken));
+        string published = Path.Combine(_store, "keep");
+        string backup = Path.Combine(_store, ".replacing-keep-" + Guid.NewGuid().ToString("N"));
+        CopyTree(published, backup);
+
+        ConfigSnapshotSummary deleted = Ok(manager.Delete("keep"));
+        Assert.Equal("keep", deleted.Name);
+        Assert.False(Directory.Exists(published));
+        Assert.False(Directory.Exists(backup));
+        Assert.Empty(Ok(manager.List()));
+    }
+
+    [Fact]
+    public async Task Recovery_PublishesNewestInterruptedGeneration()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        _clock.UtcNow = new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero);
+        string path = Write("gen.txt", "generation-a\r\n"u8.ToArray());
+        ConfigSnapshotManager manager = Manager();
+        Ok(await manager.CreateAsync("gen", [Alias("gen.txt")], null, false, cancellationToken));
+        string published = Path.Combine(_store, "gen");
+        string olderCopy = Path.Combine(_store, "older-copy");
+        CopyTree(published, olderCopy);
+
+        _clock.Advance(TimeSpan.FromMinutes(5));
+        File.WriteAllBytes(path, "generation-b\r\n"u8.ToArray());
+        Ok(await manager.CreateAsync("gen", [Alias("gen.txt")], null, true, cancellationToken));
+        string newerBackup = Path.Combine(_store, ".replacing-gen-" + Guid.NewGuid().ToString("N"));
+        string olderBackup = Path.Combine(_store, ".replacing-gen-" + Guid.NewGuid().ToString("N"));
+        Directory.Move(published, newerBackup);
+        CopyTree(olderCopy, olderBackup);
+        Directory.Delete(olderCopy, recursive: true);
+
+        ConfigSnapshotSummary listed = Assert.Single(Ok(Manager().List()));
+        Assert.Equal("gen", listed.Name);
+        Assert.True(listed.CreatedUtc > _clock.UtcNow.AddMinutes(-5));
+        string blob = Path.Combine(published, Entry(listed, "gen.txt").BlobName!);
+        Assert.Equal("generation-b\r\n"u8.ToArray(), File.ReadAllBytes(blob));
+        Assert.False(Directory.Exists(olderBackup));
+        Assert.False(Directory.Exists(newerBackup));
+    }
+
+    [Fact]
+    public async Task Create_OverwriteOfExpiredSnapshotRespectsMaxSnapshots()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        _clock.UtcNow = new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero);
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        options.ConfigSnapshots.MaxSnapshots = 1;
+        Write("old.txt", "old\r\n"u8.ToArray());
+        Write("live.txt", "live\r\n"u8.ToArray());
+        ConfigSnapshotManager manager = Manager(options);
+        Ok(await manager.CreateAsync("old", [Alias("old.txt")], ttlMinutes: 1, overwrite: false, cancellationToken));
+        _clock.Advance(TimeSpan.FromMinutes(2));
+        string expired = Path.Combine(_store, "old");
+        try
+        {
+            HoldSnapshotDirectory(expired);
+            Ok(await manager.CreateAsync("live", [Alias("live.txt")], null, false, cancellationToken));
+            Ok(await manager.CreateAsync("live", [Alias("live.txt")], null, true, cancellationToken));
+
+            OperationResult<ConfigSnapshotSummary> overwritten = await manager.CreateAsync(
+                "old",
+                [Alias("old.txt")],
+                null,
+                true,
+                cancellationToken);
+            Assert.False(overwritten.Success);
+            Assert.Equal("too_many_snapshots", overwritten.ErrorCode);
+            Assert.Equal("live", Assert.Single(Ok(manager.List())).Name);
+            Assert.True(Directory.Exists(expired));
+        }
+        finally
+        {
+            ReleaseSnapshotDirectory(expired);
+        }
+    }
+
+    [Fact]
+    public async Task Restore_RestoresAndVerifiesLastWriteUtc()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        byte[] bytes = "timed\r\n"u8.ToArray();
+        string path = Write("timed.txt", bytes);
+        File.SetLastWriteTimeUtc(path, new DateTime(2024, 3, 1, 8, 30, 0, DateTimeKind.Utc));
+        ConfigSnapshotManager manager = Manager();
+        ConfigSnapshotSummary created = Ok(await manager.CreateAsync(
+            "timed",
+            [Alias("timed.txt")],
+            null,
+            false,
+            cancellationToken));
+        DateTimeOffset captured = Assert.NotNull(Entry(created, "timed.txt").LastWriteUtc);
+
+        File.SetLastWriteTimeUtc(path, captured.UtcDateTime.AddHours(5));
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "timed",
+            [Alias("timed.txt")],
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                [Alias("timed.txt")] = Sha(bytes)
+            },
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken));
+        AssertVerified(restored, "timed.txt", "restored");
+        Assert.Equal(bytes, File.ReadAllBytes(path));
+        DateTime actual = File.GetLastWriteTimeUtc(path);
+        Assert.True(
+            (actual - captured.UtcDateTime).Duration() <= TimeSpan.FromSeconds(2),
+            $"Expected last-write {captured.UtcDateTime:O} but found {actual:O}.");
+    }
+
+    [Fact]
+    public async Task Dispose_UnblocksQueuedCallersAndRejectsNewWork()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        ConfigSnapshotManager manager = Manager();
+        SemaphoreSlim gate = (SemaphoreSlim)typeof(ConfigSnapshotManager)
+            .GetField("_gate", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(manager)!;
+        Assert.True(gate.Wait(0, cancellationToken));
+        try
+        {
+            Task queued = Task.Run(() => manager.List(), cancellationToken);
+            Task queuedAsync = Task.Run(() => manager.PurgeExpiredAsync(cancellationToken), cancellationToken);
+            await Task.Delay(100, cancellationToken);
+            manager.Dispose();
+
+            await Task.WhenAny(
+                Task.WhenAll(queued, queuedAsync),
+                Task.Delay(TimeSpan.FromSeconds(5), cancellationToken));
+            if (!queued.IsCompleted || !queuedAsync.IsCompleted)
+            {
+                Assert.Fail("Dispose left a queued snapshot caller blocked.");
+            }
+
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => queued);
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => queuedAsync);
+            Assert.Throws<ObjectDisposedException>(() => manager.List());
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => manager.PurgeExpiredAsync(cancellationToken));
+        }
+        finally
+        {
+            try
+            {
+                gate.Release();
+            }
+            catch (SemaphoreFullException)
+            {
+            }
+        }
+    }
+
     private ConfigSnapshotManager Manager(VestigoOptions? options = null, string? store = null)
     {
         VestigoOptions resolved = options ?? Options(RootAccess.Read | RootAccess.Write);
@@ -623,6 +784,60 @@ public sealed class ConfigSnapshotsTests : IDisposable
         bytes[1] = 0xFE;
         body.CopyTo(bytes, 2);
         return bytes;
+    }
+
+    private static void CopyTree(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (string directory in Directory.EnumerateDirectories(source))
+        {
+            CopyTree(directory, Path.Combine(destination, Path.GetFileName(directory)));
+        }
+
+        foreach (string file in Directory.EnumerateFiles(source))
+        {
+            File.Copy(file, Path.Combine(destination, Path.GetFileName(file)));
+        }
+    }
+
+    private static void HoldSnapshotDirectory(string directory)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            foreach (string file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+            {
+                File.SetAttributes(file, File.GetAttributes(file) | FileAttributes.ReadOnly);
+            }
+
+            return;
+        }
+
+        File.SetUnixFileMode(
+            directory,
+            UnixFileMode.UserRead | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute);
+    }
+
+    private static void ReleaseSnapshotDirectory(string directory)
+    {
+        if (!Directory.Exists(directory))
+        {
+            return;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            foreach (string file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+            {
+                File.SetAttributes(file, File.GetAttributes(file) & ~FileAttributes.ReadOnly);
+            }
+
+            return;
+        }
+
+        File.SetUnixFileMode(
+            directory,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+            UnixFileMode.GroupRead | UnixFileMode.GroupExecute);
     }
 
     private static void Delete(string path)

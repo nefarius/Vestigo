@@ -122,6 +122,10 @@ This release snapshots files only. Registry value snapshots are not included. A 
 
 Multi-file `restore_config_snapshot` processes files one at a time. It is not an all-or-nothing transaction across multiple files. On a partial conflict or failure, inspect each per-item status; files earlier in the selection may already have been restored.
 
+When `expectedCurrentHashes` is non-empty and `force` is false, restore re-checks the live hash immediately before `File.Replace` or `File.Delete`, and again immediately before a metadata-only change to attributes, last-write time, or the captured ACL. That re-check narrows the window in which another writer can change the file. It is not a kernel-level transactional compare-and-swap on NTFS.
+
+`verify` compares bytes, attributes, the captured last-write time (within two seconds, for filesystem timestamp resolution), and the captured SDDL when one was stored. Delete removes `.replacing-<name>-*` backups before the published snapshot and returns `io_error` if a backup cannot be removed, so a later list cannot bring that name back. Recovery of an interrupted overwrite publishes the newest readable backup for that name, by manifest `CreatedUtc`. A later overwrite deletes those backups first and fails if one cannot be removed.
+
 ## External plugins
 
 External plugin loading and module activation are disabled by default and require explicit administrative opt-in. Installation and updates require a service restart. Optional trusted .NET 10 plugins can add tools to the existing MCP endpoint and HTTP routes. Plugin routes require an API token only when `ApiTokens` is set. With empty `ApiTokens`, they are anonymous, as `/mcp` is. They run in-process with the service's privileges. Assembly dependency isolation is not a security sandbox. The public MSI contains no private plugins.

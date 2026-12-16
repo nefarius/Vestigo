@@ -25,6 +25,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     private const FileAttributes RestoredAttributes =
         FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.Archive;
 
+    /// <summary>Filesystem timestamp resolution (FAT is about two seconds). NTFS values still compare inside this window.</summary>
+    private static readonly TimeSpan LastWriteTolerance = TimeSpan.FromSeconds(2);
+
     private static readonly JsonSerializerOptions ManifestJson = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = true
@@ -40,6 +43,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     private readonly TimeProvider _time;
     private readonly ILogger<ConfigSnapshotManager>? _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly CancellationTokenSource _disposeCts = new();
     private volatile bool _shuttingDown;
 
     public ConfigSnapshotManager(
@@ -130,7 +134,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 return Fail<ConfigSnapshotSummary>("already_exists", $"Snapshot '{name}' already exists.");
             }
 
-            if (!replacing && CountSnapshots() >= limits.MaxSnapshots)
+            // An expired directory is not in the active count. Overwriting it adds an active snapshot.
+            bool replacingActive = replacing && TryReadActiveManifest(finalDirectory, _time.GetUtcNow(), out _);
+            if (!replacingActive && CountSnapshots() >= limits.MaxSnapshots)
             {
                 return Fail<ConfigSnapshotSummary>(
                     "too_many_snapshots",
@@ -170,6 +176,13 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 WriteManifest(Path.Combine(staging, ManifestName), manifest);
                 if (replacing)
                 {
+                    if (!TryRetireReplacingBackups(name))
+                    {
+                        return Fail<ConfigSnapshotSummary>(
+                            "io_error",
+                            $"Snapshot '{name}' was not replaced because an older backup could not be removed.");
+                    }
+
                     backup = ReplacingBackupDirectory(name);
                     Directory.Move(finalDirectory, backup);
                 }
@@ -257,7 +270,13 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         Enter();
         try
         {
-            RecoverReplacingBackups(CancellationToken.None);
+            if (!TryRetireReplacingBackups(name))
+            {
+                return Fail<ConfigSnapshotSummary>(
+                    "io_error",
+                    $"Snapshot '{name}' could not be deleted because an older backup could not be removed.");
+            }
+
             string directory = SnapshotDirectory(name);
             if (!Directory.Exists(directory))
             {
@@ -466,16 +485,10 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
 
         _shuttingDown = true;
-        try
-        {
-            _gate.Wait();
-            _gate.Dispose();
-        }
-        catch (ObjectDisposedException)
-        {
-            // A concurrent dispose already released the gate.
-        }
-
+        // Wake waiters that already passed the shutdown check and are blocked in Wait/WaitAsync.
+        // Do not take the last permit and do not dispose _gate: a caller can still enter Wait
+        // after this method starts, and disposing the semaphore leaves that waiter blocked.
+        _disposeCts.Cancel();
         base.Dispose();
     }
 
@@ -810,7 +823,8 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             bool contentMatches = live.Exists && string.Equals(entry.Sha256, live.Sha256, StringComparison.OrdinalIgnoreCase);
             bool attributesMatch = contentMatches && AttributesEqual(entry.Attributes, live.Attributes);
             bool permissionsMatch = !restorePermissions || entry.Sddl is null || SddlEqual(entry.Sddl, live.Sddl);
-            if (contentMatches && attributesMatch && permissionsMatch)
+            bool timestampMatch = contentMatches && LastWriteMatches(entry.LastWriteUtc, live.LastWriteUtc);
+            if (contentMatches && attributesMatch && permissionsMatch && timestampMatch)
             {
                 return await FinishAsync(entry, "unchanged", false, live.Sha256, verify, cancellationToken).ConfigureAwait(false);
             }
@@ -865,9 +879,24 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             }
             else
             {
+                if (guard)
+                {
+                    ConfigSnapshotRestoreItem? conflict = await ConfirmLiveTokenAsync(
+                        entry,
+                        expectedCurrentHashes!,
+                        cancellationToken).ConfigureAwait(false);
+                    if (conflict is not null)
+                    {
+                        return conflict;
+                    }
+                }
+
+                clearedReadOnly = ClearReadOnly(entry.FullPath);
                 committed = true;
             }
 
+            // Last-write time is applied before read-only attributes. Setting it on a read-only file fails.
+            bool timestampOk = TryApplyLastWriteUtc(entry.FullPath, entry.LastWriteUtc);
             bool attributesOk = TryApplyAttributes(entry.FullPath, entry.Attributes);
             bool permissionsRestored = false;
             string? permissionNote = null;
@@ -898,6 +927,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 verify,
                 cancellationToken,
                 attributeNote: !attributesOk,
+                timestampNote: !timestampOk,
                 permissionNote: permissionNote).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -921,11 +951,12 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         bool verify,
         CancellationToken cancellationToken,
         bool attributeNote = false,
+        bool timestampNote = false,
         string? permissionNote = null)
     {
         if (!verify)
         {
-            return Item(entry, status, false, permissionsRestored, sha256, RestoreNote(attributeNote, permissionNote), []);
+            return Item(entry, status, false, permissionsRestored, sha256, RestoreNote(attributeNote, timestampNote, permissionNote), []);
         }
 
         OperationResult<LiveFile> liveResult = await ReadLiveAsync(entry.FullPath, cancellationToken).ConfigureAwait(false);
@@ -954,6 +985,11 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     differences.Add("attributes");
                 }
 
+                if (entry.LastWriteUtc is not null && !LastWriteMatches(entry.LastWriteUtc, live.LastWriteUtc))
+                {
+                    differences.Add("lastWriteUtc");
+                }
+
                 if (!SddlEqual(entry.Sddl, live.Sddl))
                 {
                     differences.Add("sddl");
@@ -965,7 +1001,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             differences.Add("existence");
         }
 
-        string? note = RestoreNote(attributeNote, permissionNote);
+        string? note = RestoreNote(attributeNote, timestampNote, permissionNote);
         return Item(entry, status, differences.Count == 0, permissionsRestored, live.Sha256 ?? sha256, note, differences);
     }
 
@@ -1247,6 +1283,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
             HashedFile hashed = await HashFileAsync(fullPath, cancellationToken).ConfigureAwait(false);
             FileInfo info = new(fullPath);
+            DateTimeOffset lastWrite = new(DateTime.SpecifyKind(info.LastWriteTimeUtc, DateTimeKind.Utc));
             return OperationResult<LiveFile>.Ok(new LiveFile(
                 true,
                 false,
@@ -1254,7 +1291,8 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 info.Attributes.ToString(),
                 _acl.ReadSddl(fullPath),
                 hashed.SmallBytes,
-                hashed.Length));
+                hashed.Length,
+                lastWrite));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -1753,7 +1791,16 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     private async Task EnterAsync(CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_shuttingDown, this);
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+        try
+        {
+            await _gate.WaitAsync(linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_shuttingDown || _disposeCts.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(GetType().Name);
+        }
+
         if (_shuttingDown)
         {
             _gate.Release();
@@ -1764,7 +1811,15 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     private void Enter()
     {
         ObjectDisposedException.ThrowIf(_shuttingDown, this);
-        _gate.Wait();
+        try
+        {
+            _gate.Wait(_disposeCts.Token);
+        }
+        catch (OperationCanceledException) when (_shuttingDown || _disposeCts.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(GetType().Name);
+        }
+
         if (_shuttingDown)
         {
             _gate.Release();
@@ -1827,28 +1882,44 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             return;
         }
 
+        Dictionary<string, List<string>> groups = new(PathComparer);
         foreach (string backup in Directory.EnumerateDirectories(_directory, ".replacing-*").ToArray())
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!TryParseReplacingBackup(Path.GetFileName(backup), out string? name))
+            if (!TryParseReplacingBackup(Path.GetFileName(backup), out string? parsed))
             {
                 continue;
             }
 
-            string target = SnapshotDirectory(name!);
-            bool backupValid = TryReadManifest(backup, out _, out _);
-            bool targetValid = Directory.Exists(target) && TryReadManifest(target, out _, out _);
-            if (targetValid)
+            if (!groups.TryGetValue(parsed!, out List<string>? list))
             {
-                TryDeleteTree(backup);
+                list = [];
+                groups[parsed!] = list;
+            }
+
+            list.Add(backup);
+        }
+
+        foreach ((string name, List<string> backups) in groups)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string target = SnapshotDirectory(name);
+            if (Directory.Exists(target) && TryReadManifest(target, out _, out _))
+            {
+                foreach (string backup in backups)
+                {
+                    TryDeleteTree(backup);
+                }
+
                 continue;
             }
 
-            if (!backupValid)
+            if (!TrySelectNewestBackup(backups, out string? newest))
             {
                 continue;
             }
 
+            bool published = false;
             try
             {
                 if (Directory.Exists(target))
@@ -1860,7 +1931,8 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
                 if (!Directory.Exists(target))
                 {
-                    Directory.Move(backup, target);
+                    Directory.Move(newest!, target);
+                    published = true;
                     _logger?.LogInformation(
                         "Restored configuration snapshot {Name} from an interrupted replace",
                         name);
@@ -1870,8 +1942,77 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             {
                 _logger?.LogWarning("Could not restore configuration snapshot {Name} from an interrupted replace", name);
             }
+
+            if (!published)
+            {
+                continue;
+            }
+
+            foreach (string backup in backups)
+            {
+                if (Directory.Exists(backup))
+                {
+                    TryDeleteTree(backup);
+                }
+            }
         }
     }
+
+    private bool TryRetireReplacingBackups(string name)
+    {
+        if (!Directory.Exists(_directory))
+        {
+            return true;
+        }
+
+        foreach (string backup in Directory.EnumerateDirectories(_directory, ".replacing-*").ToArray())
+        {
+            if (!TryParseReplacingBackup(Path.GetFileName(backup), out string? parsed) ||
+                !SameSnapshotName(parsed!, name))
+            {
+                continue;
+            }
+
+            if (!TryDeleteTree(backup))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private bool TrySelectNewestBackup(List<string> backups, out string? newest)
+    {
+        newest = null;
+        ConfigSnapshotManifest? newestManifest = null;
+        DateTime newestDirectoryCreated = DateTime.MinValue;
+        foreach (string backup in backups)
+        {
+            if (!TryReadManifest(backup, out ConfigSnapshotManifest? manifest, out _))
+            {
+                continue;
+            }
+
+            DateTime directoryCreated = Directory.GetCreationTimeUtc(backup);
+            if (newest is null ||
+                manifest!.CreatedUtc > newestManifest!.CreatedUtc ||
+                (manifest.CreatedUtc == newestManifest.CreatedUtc && directoryCreated > newestDirectoryCreated))
+            {
+                newest = backup;
+                newestManifest = manifest;
+                newestDirectoryCreated = directoryCreated;
+            }
+        }
+
+        return newest is not null;
+    }
+
+    private static bool SameSnapshotName(string left, string right) =>
+        string.Equals(
+            left,
+            right,
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     private string ReplacingBackupDirectory(string name) =>
         Path.Combine(_directory, ".replacing-" + name + "-" + Guid.NewGuid().ToString("N"));
@@ -2017,15 +2158,48 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
     }
 
-    private static string? RestoreNote(bool attributeNote, string? permissionNote)
+    private static string? RestoreNote(bool attributeNote, bool timestampNote, string? permissionNote)
     {
+        string? timestamp = timestampNote ? "Captured last-write time could not be restored." : null;
         string? attributes = attributeNote ? "Captured attributes could not be restored." : null;
-        if (attributes is null)
+        string combined = string.Join(
+            ' ',
+            new[] { timestamp, attributes, permissionNote }.Where(static part => !string.IsNullOrEmpty(part)));
+        return combined.Length == 0 ? null : combined;
+    }
+
+    private static bool LastWriteMatches(DateTimeOffset? expected, DateTimeOffset? actual)
+    {
+        if (expected is null)
         {
-            return permissionNote;
+            return true;
         }
 
-        return permissionNote is null ? attributes : attributes + " " + permissionNote;
+        if (actual is null)
+        {
+            return false;
+        }
+
+        return (expected.Value.UtcDateTime - actual.Value.UtcDateTime).Duration() <= LastWriteTolerance;
+    }
+
+    private static bool TryApplyLastWriteUtc(string path, DateTimeOffset? lastWriteUtc)
+    {
+        if (lastWriteUtc is null || !File.Exists(path))
+        {
+            return lastWriteUtc is null;
+        }
+
+        try
+        {
+            File.SetLastWriteTimeUtc(path, lastWriteUtc.Value.UtcDateTime);
+            DateTimeOffset applied = new(DateTime.SpecifyKind(File.GetLastWriteTimeUtc(path), DateTimeKind.Utc));
+            return LastWriteMatches(lastWriteUtc, applied);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
     }
 
     private static FileStream OpenRead(string path) =>
@@ -2069,7 +2243,8 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         string? Attributes,
         string? Sddl,
         byte[]? SmallBytes,
-        long Length = 0);
+        long Length = 0,
+        DateTimeOffset? LastWriteUtc = null);
 
     private readonly record struct CaptureStamp(long Length, DateTimeOffset LastWriteUtc, string Attributes);
 }
