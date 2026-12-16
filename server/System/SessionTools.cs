@@ -18,7 +18,7 @@ public sealed class SessionTools(
     VestigoOptions? options = null)
 {
     [McpServerTool(Name = "list_logon_sessions", ReadOnly = true, Destructive = false)]
-    [Description("Lists Windows logon sessions. isCurrentInput marks the session interactive tools would use. Each row includes lockState (locked, unlocked, logonScreen, no_token, not_applicable, or unknown), hasUserToken, desktopAvailability (interactive_ready, locked_secure_desktop, disconnected_no_display, non_console_active, no_user_token, session_0, listener, or unavailable), and capabilities (canLaunchUserProcess, canElevate, canRunGuiCapture, canInjectInput, canReadUserHive). canLaunchUserProcess is true for a console session with a user token, and for another session only when Processes:AllowSessionTargeting is enabled. canElevate follows that rule, then is false when the opened token is a default non-administrator token. managedDesktopIds lists open managed desktops on the console session and is empty for every other session. includeClientAddresses adds the client name and address; otherwise those fields are null and are not written to the log. Station names are displayed, not interpreted. There is no logoff or connect tool.")]
+    [Description("Lists Windows logon sessions. isCurrentInput marks the session interactive tools would use. Each row includes lockState (locked, unlocked, logonScreen, no_token, not_applicable, or unknown), hasUserToken, desktopAvailability (interactive_ready, locked_secure_desktop, disconnected_no_display, non_console_active, no_user_token, session_0, listener, or unavailable), and capabilities (canLaunchUserProcess, canElevate, canRunGuiCapture, canInjectInput, canReadUserHive). canLaunchUserProcess is true for a console session with a user token, and for another session only when Processes:AllowSessionTargeting is enabled. canElevate follows that rule, then is false when the opened token is a default non-administrator token. managedDesktopIds lists open or active managed desktops whose recorded Windows session id matches this logon session and is empty when none belong to it. includeClientAddresses adds the client name and address; otherwise those fields are null and are not written to the log. Station names are displayed, not interpreted. There is no logoff or connect tool.")]
     public OperationResult<LogonSessionList> ListLogonSessions(
         [Description("Include disconnected sessions. Default true.")] bool includeDisconnected = true,
         [Description("Include listener rows such as RDP-Tcp. Default false.")] bool includeListeners = false,
@@ -149,18 +149,18 @@ public sealed class SessionTools(
             lockState,
             hasUserToken,
             desktopAvailability,
-            ManagedDesktopIds(isConsole),
+            ManagedDesktopIds(session.SessionId),
             capabilities);
     }
 
-    private IReadOnlyList<string> ManagedDesktopIds(bool isConsole)
+    private IReadOnlyList<string> ManagedDesktopIds(uint sessionId)
     {
-        if (!isConsole || desktops is null)
+        if (desktops is null)
         {
             return [];
         }
 
-        return desktops.ListSessionIds();
+        return desktops.ListSessionIds(sessionId);
     }
 
     /// <summary>

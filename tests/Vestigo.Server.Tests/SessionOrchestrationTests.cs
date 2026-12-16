@@ -491,7 +491,7 @@ public class SessionOrchestrationTests : IDisposable
     [Fact]
     public void List_ConsoleSessionReportsOpenManagedDesktops()
     {
-        ListingDesktops desktops = new(["desk-b", "desk-a"]);
+        ListingDesktops desktops = new([("desk-b", 1u), ("desk-a", 1u)]);
         SessionTools tools = new(
             new FakeSessions(
                 SessionSnapshot.Ok(
@@ -515,6 +515,36 @@ public class SessionOrchestrationTests : IDisposable
         Assert.Empty(tools.GetLogonSession(2).Value!.ManagedDesktopIds!);
         IManagedDesktopDirectory disabled = new DisabledDesktopDirectory();
         Assert.Empty(disabled.ListSessionIds());
+        Assert.Empty(disabled.ListSessionIds(1));
+    }
+
+    [Fact]
+    public void List_ManagedDesktopStaysWithOwningSessionWhenConsoleChanges()
+    {
+        ListingDesktops desktops = new([("desk-owned", 1u)]);
+        SessionTools tools = new(
+            new FakeSessions(
+                SessionSnapshot.Ok(
+                    2,
+                    true,
+                    [
+                        Session(1, "RDP-Tcp#1", state: 0, user: @"LAB\user", lockState: "unlocked", hasUserToken: true),
+                        Session(2, "Console", state: 0, user: @"LAB\other", lockState: "unlocked", hasUserToken: true)
+                    ]),
+                new SessionTokenRead(true, "full", true, "0x1:1")),
+            NullLogger<SessionTools>.Instance,
+            desktops,
+            new VestigoOptions());
+
+        LogonSessionList listed = tools.ListLogonSessions().Value!;
+        LogonSession owner = Assert.Single(listed.Sessions, item => item.SessionId == 1);
+        LogonSession console = Assert.Single(listed.Sessions, item => item.SessionId == 2);
+        Assert.False(owner.IsConsole);
+        Assert.True(console.IsConsole);
+        Assert.Equal(["desk-owned"], owner.ManagedDesktopIds);
+        Assert.Empty(console.ManagedDesktopIds!);
+        Assert.Equal(["desk-owned"], tools.GetLogonSession(1).Value!.ManagedDesktopIds);
+        Assert.Empty(tools.GetLogonSession(2).Value!.ManagedDesktopIds!);
     }
 
     private static ProcessLaunchReport SampleReport() => new(4242, null, null, null, false, "unknown")
@@ -679,9 +709,16 @@ public class SessionOrchestrationTests : IDisposable
         }
     }
 
-    private sealed class ListingDesktops(IReadOnlyList<string> ids) : IManagedDesktopDirectory
+    private sealed class ListingDesktops(IReadOnlyList<(string Id, uint WindowsSessionId)> desktops) : IManagedDesktopDirectory
     {
-        public IReadOnlyList<string> ListSessionIds() => ids.OrderBy(id => id, StringComparer.Ordinal).ToArray();
+        public IReadOnlyList<string> ListSessionIds() =>
+            desktops.Select(desktop => desktop.Id).OrderBy(id => id, StringComparer.Ordinal).ToArray();
+
+        public IReadOnlyList<string> ListSessionIds(uint windowsSessionId) =>
+            desktops.Where(desktop => desktop.WindowsSessionId == windowsSessionId)
+                .Select(desktop => desktop.Id)
+                .OrderBy(id => id, StringComparer.Ordinal)
+                .ToArray();
 
         public Task<OperationResult<ManagedDesktopLease>> LeaseForLaunchAsync(string sessionId, CancellationToken cancellationToken) =>
             Task.FromResult(OperationResult<ManagedDesktopLease>.Fail("desktop_sessions_disabled", "not used"));
