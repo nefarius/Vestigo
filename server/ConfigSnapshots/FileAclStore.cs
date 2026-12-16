@@ -12,6 +12,34 @@ public interface IFileAclStore
 
     /// <summary>Replaces the file's discretionary ACL. Returns false without throwing when the platform cannot apply it.</summary>
     bool TryApplySddl(string fullPath, string sddl, out string? error);
+
+    /// <summary>
+    ///     Creates a new staging file with a protected creator-only discretionary ACL so bytes copied out of
+    ///     the spool are never exposed through an ancestor directory's inherited permissions before commit.
+    /// </summary>
+    FileStream CreateProtectedStageFile(string fullPath)
+    {
+        FileStreamOptions options = new()
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            BufferSize = 81920,
+            Options = FileOptions.Asynchronous
+        };
+        if (!OperatingSystem.IsWindows())
+        {
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+
+        return new FileStream(fullPath, options);
+    }
+
+    /// <summary>
+    ///     Restricts an existing file to the same protected creator-only discretionary ACL used for staging
+    ///     (for example before replacing a file whose live ACL was widened, or before cleaning up a locked stage).
+    /// </summary>
+    bool TryApplyPrivateProtection(string fullPath) => true;
 }
 
 /// <summary>
@@ -45,6 +73,99 @@ public sealed class WindowsFileAclStore : IFileAclStore
         }
 
         return TryApplyWindows(fullPath, sddl, out error);
+    }
+
+    public FileStream CreateProtectedStageFile(string fullPath)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return new FileStream(
+                fullPath,
+                new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    BufferSize = 81920,
+                    Options = FileOptions.Asynchronous,
+                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                });
+        }
+
+        return CreateProtectedStageWindows(fullPath);
+    }
+
+    public bool TryApplyPrivateProtection(string fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath) || !OperatingSystem.IsWindows())
+        {
+            return true;
+        }
+
+        return TryApplyPrivateProtectionWindows(fullPath);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static FileStream CreateProtectedStageWindows(string fullPath)
+    {
+        FileSecurity security = BuildPrivateFileSecurity();
+        return FileSystemAclExtensions.Create(
+            new FileInfo(fullPath),
+            FileMode.CreateNew,
+            FileSystemRights.Write
+            | FileSystemRights.ReadAttributes
+            | FileSystemRights.WriteAttributes
+            | FileSystemRights.ReadPermissions
+            | FileSystemRights.ChangePermissions
+            | FileSystemRights.Delete,
+            FileShare.None,
+            81920,
+            FileOptions.Asynchronous,
+            security);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static bool TryApplyPrivateProtectionWindows(string fullPath)
+    {
+        try
+        {
+            if (!File.Exists(fullPath))
+            {
+                return false;
+            }
+
+            new FileInfo(fullPath).SetAccessControl(BuildPrivateFileSecurity());
+            return true;
+        }
+        catch (Exception ex) when (IsAclFailure(ex))
+        {
+            return false;
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static FileSecurity BuildPrivateFileSecurity()
+    {
+        FileSecurity security = new();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        SecurityIdentifier system = new(WellKnownSidType.LocalSystemSid, null);
+        SecurityIdentifier admins = new(WellKnownSidType.BuiltinAdministratorsSid, null);
+        security.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl, AccessControlType.Allow));
+        try
+        {
+            using WindowsIdentity current = WindowsIdentity.GetCurrent();
+            if (current.User is { } user && user != system && user != admins)
+            {
+                security.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl, AccessControlType.Allow));
+            }
+        }
+        catch (Exception ex) when (IsAclFailure(ex))
+        {
+            // SYSTEM and Administrators remain granted.
+        }
+
+        return security;
     }
 
     [SupportedOSPlatform("windows")]

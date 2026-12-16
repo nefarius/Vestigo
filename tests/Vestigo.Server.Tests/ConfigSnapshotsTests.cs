@@ -754,6 +754,194 @@ public sealed class ConfigSnapshotsTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task PurgeExpired_RetainsExpiredSuccessorWhileReplacingBackupCannotBeRemoved()
+    {
+        string file = Write("app.json", "v1"u8.ToArray());
+        bool blockReplacingDelete = true;
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        using ConfigSnapshotManager manager = new(
+            options,
+            new RootPolicy(options),
+            new FileDeployer(new FakeRebootScheduler()),
+            _acl,
+            _store,
+            _clock)
+        {
+            DeleteTreeOverride = path =>
+            {
+                if (blockReplacingDelete &&
+                    Path.GetFileName(path).StartsWith(".replacing-", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                Directory.Delete(path, recursive: true);
+                return !Directory.Exists(path);
+            }
+        };
+
+        ConfigSnapshotSummary first = Ok(await manager.CreateAsync(
+            "cfg",
+            [Alias("app.json")],
+            ttlMinutes: 120,
+            overwrite: false,
+            cancellationToken: TestContext.Current.CancellationToken));
+        string v1Sha = Entry(first, "app.json").Sha256;
+
+        _clock.Advance(TimeSpan.FromMinutes(10));
+        Write("app.json", "v2"u8.ToArray());
+        ConfigSnapshotSummary second = Ok(await manager.CreateAsync(
+            "cfg",
+            [Alias("app.json")],
+            ttlMinutes: 5,
+            overwrite: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+        string v2Sha = Entry(second, "app.json").Sha256;
+        Assert.NotEqual(v1Sha, v2Sha);
+
+        string[] replacingBackups = Directory.GetDirectories(_store, ".replacing-cfg-*");
+        Assert.Single(replacingBackups);
+
+        // Advance past the successor's 5-minute TTL while the predecessor backup still has time remaining.
+        _clock.Advance(TimeSpan.FromMinutes(10));
+
+        Assert.Equal(0, manager.PurgeExpired());
+        Assert.True(Directory.Exists(Path.Combine(_store, "cfg")));
+        Assert.Single(Directory.GetDirectories(_store, ".replacing-cfg-*"));
+
+        // Neither List nor Diff may resurrect the retired v1 predecessor.
+        IReadOnlyList<ConfigSnapshotSummary> listed = Ok(manager.List());
+        Assert.Empty(listed);
+        OperationResult<ConfigSnapshotDiffResult> diffed = await manager.DiffAsync(
+            "cfg",
+            TestContext.Current.CancellationToken);
+        Assert.False(diffed.Success);
+        Assert.Equal("expired", diffed.ErrorCode);
+
+        // Once backup deletion succeeds, expiry retires both backup and expired successor cleanly.
+        blockReplacingDelete = false;
+        Assert.Equal(1, manager.PurgeExpired());
+        Assert.False(Directory.Exists(Path.Combine(_store, "cfg")));
+        Assert.Empty(Directory.GetDirectories(_store, ".replacing-cfg-*"));
+        Assert.Empty(Ok(manager.List()));
+        Assert.True(File.Exists(file));
+    }
+
+    [Fact]
+    public async Task Restore_WithRestorePermissions_AppliesSddlToProtectedStageBeforeCommit()
+    {
+        string file = Write("secret.txt", "top-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using ConfigSnapshotManager manager = Manager();
+        Ok(await manager.CreateAsync(
+            "sec",
+            [Alias("secret.txt")],
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        File.Delete(file);
+        bool targetExistedWhenStagedSddlApplied = true;
+        _acl.OnTryApplySddl = (path, _) =>
+        {
+            if (Path.GetFileName(path).StartsWith(".vestigo-upload-", StringComparison.OrdinalIgnoreCase))
+            {
+                targetExistedWhenStagedSddlApplied = File.Exists(file);
+            }
+        };
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "sec",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            verify: true,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = AssertVerified(restored, "secret.txt", "restored");
+        Assert.True(item.PermissionsRestored);
+        Assert.False(targetExistedWhenStagedSddlApplied);
+        Assert.Contains(
+            _acl.ProtectedStagesCreated,
+            path => Path.GetFileName(path).StartsWith(".vestigo-upload-", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(
+            _acl.AppliedPaths,
+            path => Path.GetFileName(path).StartsWith(".vestigo-upload-", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal("top-secret", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task Restore_WithRestorePermissions_FailsClosedBeforeCommitWhenStagedSddlFails()
+    {
+        string file = Write("secret.txt", "top-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using ConfigSnapshotManager manager = Manager();
+        Ok(await manager.CreateAsync(
+            "sec-fail",
+            [Alias("secret.txt")],
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        File.Delete(file);
+        _acl.FailApplyError = "Simulated DACL failure.";
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "sec-fail",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            verify: true,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("failed", item.Status);
+        Assert.Contains("Simulated DACL failure.", item.Error);
+        Assert.False(File.Exists(file));
+        Assert.Empty(Directory.GetFiles(_root, ".vestigo-upload-*"));
+    }
+
+    [Fact]
+    public async Task Restore_WithRestorePermissions_RestrictsExistingTargetBeforeReplaceWhenAclDiffers()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using ConfigSnapshotManager manager = Manager();
+        Ok(await manager.CreateAsync(
+            "sec-replace",
+            [Alias("secret.txt")],
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        Write("secret.txt", "modified-secret"u8.ToArray());
+        _acl.Set("secret.txt", "O:SYG:SYD:(A;;FA;;;WD)");
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "sec-replace",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            verify: true,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = AssertVerified(restored, "secret.txt", "restored");
+        Assert.True(item.PermissionsRestored);
+        Assert.Contains(file, _acl.PrivateProtectedPaths, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("original-secret", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
+        Assert.Equal(capturedSddl, _acl.ReadSddl(file));
+    }
+
     private ConfigSnapshotManager Manager(VestigoOptions? options = null, string? store = null)
     {
         VestigoOptions resolved = options ?? Options(RootAccess.Read | RootAccess.Write);
@@ -1000,6 +1188,16 @@ public sealed class ConfigSnapshotsTests : IDisposable
 
         public List<string> Applied { get; } = [];
 
+        public List<string> AppliedPaths { get; } = [];
+
+        public List<string> ProtectedStagesCreated { get; } = [];
+
+        public List<string> PrivateProtectedPaths { get; } = [];
+
+        public string? FailApplyError { get; set; }
+
+        public Action<string, string>? OnTryApplySddl { get; set; }
+
         public void Set(string fileName, string? sddl) => _sddl[fileName] = sddl;
 
         public string? ReadSddl(string fullPath)
@@ -1010,9 +1208,29 @@ public sealed class ConfigSnapshotsTests : IDisposable
 
         public bool TryApplySddl(string fullPath, string sddl, out string? error)
         {
+            OnTryApplySddl?.Invoke(fullPath, sddl);
+            if (FailApplyError is not null)
+            {
+                error = FailApplyError;
+                return false;
+            }
+
             Applied.Add(sddl);
+            AppliedPaths.Add(fullPath);
             _sddl[Path.GetFileName(fullPath)] = sddl;
             error = null;
+            return true;
+        }
+
+        public FileStream CreateProtectedStageFile(string fullPath)
+        {
+            ProtectedStagesCreated.Add(fullPath);
+            return new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+        }
+
+        public bool TryApplyPrivateProtection(string fullPath)
+        {
+            PrivateProtectedPaths.Add(fullPath);
             return true;
         }
     }

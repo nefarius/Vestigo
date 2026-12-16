@@ -51,7 +51,10 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         Stream content,
         DeployRequest request,
         CancellationToken cancellationToken,
-        Func<CancellationToken, Task<string?>>? confirmBeforeCommit = null)
+        Func<CancellationToken, Task<string?>>? confirmBeforeCommit = null,
+        Func<string, FileStream>? createStagedFile = null,
+        Func<string, CancellationToken, Task<string?>>? prepareStagedBeforeCommit = null,
+        Action<string>? beforeCleanupStagedFile = null)
     {
         string? expected = null;
         if (request.ExpectedSha256 is not null)
@@ -93,8 +96,9 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
             string hash;
             using (IncrementalHash hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
             {
-                await using FileStream output = new(
-                    temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous);
+                await using FileStream output = createStagedFile is not null
+                    ? createStagedFile(temp)
+                    : new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous);
                 byte[] buffer = new byte[81920];
                 size = 0;
                 int read;
@@ -123,6 +127,15 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
             if (rejected is not null)
             {
                 return rejected;
+            }
+
+            if (prepareStagedBeforeCommit is not null)
+            {
+                string? prepareFailure = await prepareStagedBeforeCommit(temp, cancellationToken).ConfigureAwait(false);
+                if (prepareFailure is not null)
+                {
+                    return Fail("stage_prepare_failed", prepareFailure);
+                }
             }
 
             existed = File.Exists(target);
@@ -180,8 +193,17 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         }
         finally
         {
-            if (!keepTemp)
+            if (!keepTemp && !TryDelete(temp) && beforeCleanupStagedFile is not null && File.Exists(temp))
             {
+                try
+                {
+                    beforeCleanupStagedFile(temp);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Best-effort permission relaxation before retrying temp cleanup.
+                }
+
                 TryDelete(temp);
             }
         }

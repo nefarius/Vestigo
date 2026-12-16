@@ -927,6 +927,8 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 return await FinishAsync(entry, "unchanged", false, live.Sha256, verify, cancellationToken).ConfigureAwait(false);
             }
 
+            bool stagedPermissionsApplied = false;
+            bool replacedExisting = false;
             if (!contentMatches)
             {
                 OperationResult<string> blob = await ValidateBlobAsync(snapshotDirectory, entry, cancellationToken)
@@ -941,6 +943,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     clearedReadOnly = ClearReadOnly(entry.FullPath);
                 }
 
+                bool protectStage = restorePermissions && !string.IsNullOrEmpty(entry.Sddl);
                 await using FileStream stream = OpenRead(blob.Value!);
                 OperationResult<DeployResult> deployed = await _deployer.DeployAsync(
                     stream,
@@ -966,13 +969,50 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                 ? null
                                 : "Current content does not match expectedCurrentHashes.";
                         }
-                        : null).ConfigureAwait(false);
+                        : null,
+                    createStagedFile: protectStage ? _acl.CreateProtectedStageFile : null,
+                    prepareStagedBeforeCommit: protectStage
+                        ? (stagedPath, _) =>
+                        {
+                            TryApplyLastWriteUtc(stagedPath, entry.LastWriteUtc);
+                            bool applied = false;
+                            string? aclError = null;
+                            try
+                            {
+                                applied = _acl.TryApplySddl(stagedPath, entry.Sddl!, out aclError);
+                            }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                            {
+                                applied = false;
+                            }
+
+                            if (!applied)
+                            {
+                                return Task.FromResult<string?>(
+                                    string.IsNullOrWhiteSpace(aclError)
+                                        ? "Captured permissions could not be restored."
+                                        : aclError);
+                            }
+
+                            if (File.Exists(entry.FullPath) && !SddlEqual(entry.Sddl, _acl.ReadSddl(entry.FullPath)))
+                            {
+                                // Restrict an existing target before ReplaceFileW so the replacement never
+                                // inherits a widened live ACL while awaiting post-replace SDDL application.
+                                _acl.TryApplyPrivateProtection(entry.FullPath);
+                            }
+
+                            stagedPermissionsApplied = true;
+                            return Task.FromResult<string?>(null);
+                        }
+                        : null,
+                    beforeCleanupStagedFile: protectStage ? path => _acl.TryApplyPrivateProtection(path) : null).ConfigureAwait(false);
                 if (!deployed.Success)
                 {
                     string status = deployed.ErrorCode == "conflict" ? "conflict" : "failed";
                     return Item(entry, status, false, false, live.Sha256, deployed.Error, []);
                 }
 
+                replacedExisting = deployed.Value!.ReplacedExisting;
                 committed = true;
             }
             else
@@ -994,26 +1034,35 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             }
 
             // Last-write time is applied before read-only attributes. Setting it on a read-only file fails.
-            bool timestampOk = TryApplyLastWriteUtc(entry.FullPath, entry.LastWriteUtc);
+            bool timestampOk = stagedPermissionsApplied && LastWriteMatches(entry.LastWriteUtc, File.GetLastWriteTimeUtc(entry.FullPath))
+                ? true
+                : TryApplyLastWriteUtc(entry.FullPath, entry.LastWriteUtc);
             bool attributesOk = TryApplyAttributes(entry.FullPath, entry.Attributes);
             bool permissionsRestored = false;
             string? permissionNote = null;
             if (restorePermissions && !string.IsNullOrEmpty(entry.Sddl))
             {
-                try
+                if (stagedPermissionsApplied && !replacedExisting && SddlEqual(entry.Sddl, _acl.ReadSddl(entry.FullPath)))
                 {
-                    permissionsRestored = _acl.TryApplySddl(entry.FullPath, entry.Sddl, out string? aclError);
-                    if (!permissionsRestored)
-                    {
-                        permissionNote = string.IsNullOrWhiteSpace(aclError)
-                            ? "Captured permissions could not be restored."
-                            : aclError;
-                    }
+                    permissionsRestored = true;
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                else
                 {
-                    permissionsRestored = false;
-                    permissionNote = "Captured permissions could not be restored.";
+                    try
+                    {
+                        permissionsRestored = _acl.TryApplySddl(entry.FullPath, entry.Sddl, out string? aclError);
+                        if (!permissionsRestored)
+                        {
+                            permissionNote = string.IsNullOrWhiteSpace(aclError)
+                                ? "Captured permissions could not be restored."
+                                : aclError;
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        permissionsRestored = false;
+                        permissionNote = "Captured permissions could not be restored.";
+                    }
                 }
             }
 
@@ -1156,6 +1205,13 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             }
 
             if (manifest.ExpiresUtc > now)
+            {
+                continue;
+            }
+
+            string directoryName = Path.GetFileName(directory);
+            if (!TryRetireReplacingBackups(manifest.Name) ||
+                (!SameSnapshotName(manifest.Name, directoryName) && !TryRetireReplacingBackups(directoryName)))
             {
                 continue;
             }
@@ -1526,6 +1582,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                full.StartsWith(root + Path.DirectorySeparatorChar, PathComparison);
     }
 
+    /// <summary>Optional test hook overriding directory deletion to simulate locked backup retirement failures.</summary>
+    internal Func<string, bool>? DeleteTreeOverride { get; init; }
+
     private bool TryDeleteTree(string directory)
     {
         try
@@ -1535,6 +1594,11 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             {
                 _logger?.LogWarning("Refusing to delete snapshot directory that is not a real child of the store");
                 return false;
+            }
+
+            if (DeleteTreeOverride is not null)
+            {
+                return DeleteTreeOverride(full);
             }
 
             Directory.Delete(full, recursive: true);

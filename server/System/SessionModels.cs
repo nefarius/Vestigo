@@ -28,7 +28,7 @@ public sealed record SessionExecutionCapabilities(
 /// <param name="LockState"><c>locked</c>, <c>unlocked</c>, <c>logonScreen</c>, <c>no_token</c>, <c>not_applicable</c>, or <c>unknown</c>.</param>
 /// <param name="HasUserToken">True when the session has a logged-on user token.</param>
 /// <param name="DesktopAvailability"><c>interactive_ready</c>, <c>locked_secure_desktop</c>, <c>disconnected_no_display</c>, <c>non_console_active</c>, <c>no_user_token</c>, <c>session_0</c>, <c>listener</c>, or <c>unavailable</c>.</param>
-/// <param name="ManagedDesktopIds">Managed desktop session ids on this console, or empty when none are known.</param>
+/// <param name="ManagedDesktopIds">Managed desktop session ids recorded for this Windows session, or empty when none belong to it.</param>
 /// <param name="Capabilities">What the current configuration can do in this session.</param>
 public sealed record LogonSession(
     uint SessionId,
@@ -71,7 +71,7 @@ public sealed record LogonSessionList(IReadOnlyList<LogonSession> Sessions, int 
 /// <param name="LockState"><c>locked</c>, <c>unlocked</c>, <c>logonScreen</c>, <c>no_token</c>, <c>not_applicable</c>, or <c>unknown</c>.</param>
 /// <param name="HasUserToken">True when the session has a logged-on user token.</param>
 /// <param name="DesktopAvailability"><c>interactive_ready</c>, <c>locked_secure_desktop</c>, <c>disconnected_no_display</c>, <c>non_console_active</c>, <c>no_user_token</c>, <c>session_0</c>, <c>listener</c>, or <c>unavailable</c>.</param>
-/// <param name="ManagedDesktopIds">Managed desktop session ids on this console, or empty when none are known.</param>
+/// <param name="ManagedDesktopIds">Managed desktop session ids recorded for this Windows session, or empty when none belong to it.</param>
 /// <param name="Capabilities">What the current configuration can do in this session. <c>canElevate</c> is refined from the token.</param>
 public sealed record LogonSessionDetail(
     uint SessionId,
