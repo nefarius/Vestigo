@@ -127,12 +127,14 @@ Generated from `VestigoOptions` property defaults. Do not edit by hand.
 | `Plugins:TrustMode` | `Disabled` |
 | `Processes:AllowPathLookup` | `true` |
 | `Processes:AllowSessionTargeting` | `false` |
+| `Registry:AllowSnapshotRestore` | `false` |
 | `Registry:AllowedPrefixes` | `empty` |
 | `Registry:DeniedPrefixes` | `HKLM\SAM, HKLM\SECURITY, HKLM\SYSTEM\CurrentControlSet\Control\Lsa, HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon` |
 | `Registry:MaxBinaryBytes` | `4096` |
 | `Registry:MaxEntries` | `500` |
 | `Registry:MaxRecursionDepth` | `4` |
 | `Registry:MaxValueStringLength` | `4096` |
+| `Registry:WriteAllowedPrefixes` | `empty` |
 | `RemoteDebugger:DefaultPort` | `4026` |
 | `RemoteDebugger:ExtraSearchPaths` | `empty` |
 | `RemoteDebugger:InstallerDownloadTimeout` | `00:10:00` |
