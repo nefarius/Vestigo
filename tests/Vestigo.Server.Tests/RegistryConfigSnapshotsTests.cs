@@ -752,12 +752,15 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
             restorePermissions: false,
             verify: true,
             cancellationToken)).Value!;
+        Assert.Equal(2, ambiguousHash.Items.Count);
+        Assert.Contains(ambiguousHash.Items, entry => entry.ValueName == "Tail::Flag");
+        Assert.Contains(ambiguousHash.Items, entry => entry.ValueName == "Flag");
         Assert.All(ambiguousHash.Items, entry => Assert.Equal("conflict", entry.Status));
         Assert.Equal(firstNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part", "Tail::Flag").Data);
         Assert.Equal(secondNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag").Data);
 
-        // Structured JSON selector disambiguates both paths and expectedCurrentHashes cleanly.
-        const string secondSelector = """{"path":"HKLM\\SOFTWARE\\Contoso\\Part::Tail","valueName":"Flag","view":"64"}""";
+        // Structured JSON selector disambiguates both paths and expectedCurrentHashes cleanly (including outer whitespace).
+        const string secondSelector = "  {\"path\":\"HKLM\\\\SOFTWARE\\\\Contoso\\\\Part::Tail\",\"valueName\":\"Flag\",\"view\":\"64\"}\n";
         ConfigSnapshotRestoreResult structured = Ok(await manager.RestoreAsync(
             "double-colon",
             [secondSelector],
@@ -775,7 +778,28 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
         Assert.Equal(firstNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part", "Tail::Flag").Data);
         Assert.Equal(secondOriginal, registry.Read(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag").Data);
 
-        // When only the key with '::' is captured, the :: selector resolves uniquely.
+        // Malformed structured JSON (duplicate case-insensitive keys or unpaired surrogate) must not throw or match.
+        OperationResult<ConfigSnapshotRestoreResult> duplicateField = await manager.RestoreAsync(
+            "double-colon",
+            ["""{"path":"HKLM\\SOFTWARE\\Contoso\\Part::Tail","valueName":"Flag","view":"32","View":"64"}"""],
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: false,
+            cancellationToken);
+        Assert.Equal("not_in_snapshot", duplicateField.ErrorCode);
+
+        OperationResult<ConfigSnapshotRestoreResult> badSurrogate = await manager.RestoreAsync(
+            "double-colon",
+            ["""{"path":"HKLM\\SOFTWARE\\Contoso\\Part","valueName":"\ud800"}"""],
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: false,
+            cancellationToken);
+        Assert.Equal("not_in_snapshot", badSurrogate.ErrorCode);
+
+        // When only the key with '::' is captured, both :: and legacy backslash selectors resolve uniquely.
         Ok(await manager.CreateAsync(
             "double-colon-single",
             files: null,
@@ -797,6 +821,76 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
             cancellationToken)).Value!;
         Assert.Equal("restored", Assert.Single(unique.Items).Status);
         Assert.Equal(secondOriginal, registry.Read(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag").Data);
+
+        // Conflicting expected hashes at the same rank must fail deterministically regardless of dictionary order.
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "REG_DWORD", secondNow);
+        string liveHash = Convert.ToHexString(SHA256.HashData(secondNow));
+        string wrongHash = Convert.ToHexString(SHA256.HashData(secondOriginal));
+        const string colonKey = @"HKLM\SOFTWARE\Contoso\Part::Tail::Flag::64";
+        const string jsonKey = """{"path":"HKLM\\SOFTWARE\\Contoso\\Part::Tail","valueName":"Flag","view":"64"}""";
+        foreach (Dictionary<string, string> hashes in new[]
+        {
+            new Dictionary<string, string> { [colonKey] = liveHash, [jsonKey] = wrongHash },
+            new Dictionary<string, string> { [jsonKey] = wrongHash, [colonKey] = liveHash }
+        })
+        {
+            ConfigSnapshotRestoreResult conflict = Ok(await manager.RestoreAsync(
+                "double-colon-single",
+                paths: null,
+                expectedCurrentHashes: hashes,
+                force: false,
+                restorePermissions: false,
+                verify: false,
+                cancellationToken)).Value!;
+            ConfigSnapshotRestoreItem item = Assert.Single(conflict.Items);
+            Assert.Equal("conflict", item.Status);
+            Assert.Equal(secondNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag").Data);
+        }
+
+        // Explicit :: vs legacy backslash collision (Part + Tail\Flag vs Part::Tail + Flag) must fail closed.
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part", @"Tail\Flag", "REG_DWORD", firstOriginal);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "REG_DWORD", secondOriginal);
+        Ok(await manager.CreateAsync(
+            "explicit-vs-legacy",
+            files: null,
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken,
+            registryValues:
+            [
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso\Part", @"Tail\Flag", "64"),
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "64")
+            ]));
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part", @"Tail\Flag", "REG_DWORD", firstNow);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "REG_DWORD", secondNow);
+
+        OperationResult<ConfigSnapshotRestoreResult> crossCollision = await manager.RestoreAsync(
+            "explicit-vs-legacy",
+            [@"HKLM\SOFTWARE\Contoso\Part::Tail\Flag"],
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: false,
+            cancellationToken);
+        Assert.Equal("ambiguous_selector", crossCollision.ErrorCode);
+        Assert.Equal(firstNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part", @"Tail\Flag").Data);
+        Assert.Equal(secondNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag").Data);
+
+        ConfigSnapshotRestoreResult crossCollisionHash = Ok(await manager.RestoreAsync(
+            "explicit-vs-legacy",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string>
+            {
+                [@"HKLM\SOFTWARE\Contoso\Part::Tail\Flag"] = Convert.ToHexString(SHA256.HashData(firstNow))
+            },
+            force: false,
+            restorePermissions: false,
+            verify: false,
+            cancellationToken)).Value!;
+        Assert.Equal(2, crossCollisionHash.Items.Count);
+        Assert.All(crossCollisionHash.Items, entry => Assert.Equal("conflict", entry.Status));
+        Assert.Equal(firstNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part", @"Tail\Flag").Data);
+        Assert.Equal(secondNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag").Data);
     }
 
     [Fact]

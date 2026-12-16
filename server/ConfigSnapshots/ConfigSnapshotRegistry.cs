@@ -265,8 +265,7 @@ public sealed partial class ConfigSnapshotManager
     private async Task<ConfigSnapshotRestoreItem> RestoreRegistryOneAsync(
         string snapshotDirectory,
         SnapshotRegistryEntry entry,
-        IReadOnlyList<SnapshotRegistryEntry> registryEntries,
-        IReadOnlyDictionary<string, string>? expectedCurrentHashes,
+        IReadOnlyDictionary<SnapshotRegistryEntry, ResolvedExpectedHash>? resolvedExpectedHashes,
         bool force,
         bool verify,
         CancellationToken cancellationToken)
@@ -296,7 +295,7 @@ public sealed partial class ConfigSnapshotManager
             return RegistryItem(entry, "failed", false, null, "Snapshot registry view is not supported.", []);
         }
 
-        bool hashGuard = expectedCurrentHashes is not null && !force;
+        bool hashGuard = resolvedExpectedHashes is not null && !force;
         LiveRegistryValue? live = null;
         if (hashGuard)
         {
@@ -304,8 +303,7 @@ public sealed partial class ConfigSnapshotManager
                 entry,
                 view,
                 decision.Value,
-                registryEntries,
-                expectedCurrentHashes!,
+                resolvedExpectedHashes!,
                 out live);
             if (blocked is not null)
             {
@@ -346,8 +344,7 @@ public sealed partial class ConfigSnapshotManager
                     entry,
                     view,
                     decision.Value,
-                    registryEntries,
-                    expectedCurrentHashes!,
+                    resolvedExpectedHashes!,
                     out _);
                 if (raced is not null)
                 {
@@ -386,8 +383,7 @@ public sealed partial class ConfigSnapshotManager
                 entry,
                 view,
                 decision.Value,
-                registryEntries,
-                expectedCurrentHashes!,
+                resolvedExpectedHashes!,
                 out _);
             if (raced is not null)
             {
@@ -420,8 +416,7 @@ public sealed partial class ConfigSnapshotManager
         SnapshotRegistryEntry entry,
         RegistryViewKind view,
         RegistryPathDecision decision,
-        IReadOnlyList<SnapshotRegistryEntry> registryEntries,
-        IReadOnlyDictionary<string, string> expectedCurrentHashes,
+        IReadOnlyDictionary<SnapshotRegistryEntry, ResolvedExpectedHash> resolvedExpectedHashes,
         out LiveRegistryValue? live)
     {
         live = null;
@@ -447,13 +442,18 @@ public sealed partial class ConfigSnapshotManager
         {
             live = liveResult.Value;
         }
-        string? expected = LookupExpectedRegistry(expectedCurrentHashes, entry, registryEntries);
-        if (expected is null)
+
+        if (!resolvedExpectedHashes.TryGetValue(entry, out ResolvedExpectedHash resolved))
         {
             return RegistryItem(entry, "conflict", false, live.Sha256, "Not listed in expectedCurrentHashes.", []);
         }
 
-        if (!TokenEquals(expected, LiveRegistryToken(live)))
+        if (resolved.Conflicting)
+        {
+            return RegistryItem(entry, "conflict", false, live.Sha256, "Conflicting expectedCurrentHashes entries for this registry value.", []);
+        }
+
+        if (!TokenEquals(resolved.Hash!, LiveRegistryToken(live)))
         {
             return RegistryItem(
                 entry,
@@ -731,67 +731,199 @@ public sealed partial class ConfigSnapshotManager
         _ => false
     };
 
-    private static string? LookupExpectedRegistry(
-        IReadOnlyDictionary<string, string> expected,
-        SnapshotRegistryEntry entry,
-        IReadOnlyList<SnapshotRegistryEntry> entries)
+    private readonly record struct ResolvedExpectedHash(string? Hash, bool Conflicting);
+
+    private sealed class EntryHashAccumulator
     {
-        string? viewRequested = null;
-        string? viewCanonical = null;
-        string? plainRequested = null;
-        string? plainCanonical = null;
-        foreach ((string key, string value) in expected)
+        public string? ViewRequested;
+        public bool ViewRequestedConflict;
+        public string? ViewCanonical;
+        public bool ViewCanonicalConflict;
+        public string? PlainRequested;
+        public bool PlainRequestedConflict;
+        public string? PlainCanonical;
+        public bool PlainCanonicalConflict;
+
+        public void Record(HashRank rank, string hash)
         {
-            switch (RankExpectedKey(key, entry, entries))
+            switch (rank)
             {
-                case HashRank.ViewRequested when viewRequested is null:
-                    viewRequested = value;
+                case HashRank.ViewRequested:
+                    Merge(ref ViewRequested, ref ViewRequestedConflict, hash);
                     break;
-                case HashRank.ViewCanonical when viewCanonical is null:
-                    viewCanonical = value;
+                case HashRank.ViewCanonical:
+                    Merge(ref ViewCanonical, ref ViewCanonicalConflict, hash);
                     break;
-                case HashRank.PlainRequested when plainRequested is null:
-                    plainRequested = value;
+                case HashRank.PlainRequested:
+                    Merge(ref PlainRequested, ref PlainRequestedConflict, hash);
                     break;
-                case HashRank.PlainCanonical when plainCanonical is null:
-                    plainCanonical = value;
+                case HashRank.PlainCanonical:
+                    Merge(ref PlainCanonical, ref PlainCanonicalConflict, hash);
                     break;
             }
         }
 
-        return viewRequested ?? viewCanonical ?? plainRequested ?? plainCanonical;
+        public bool TryFinalize(out ResolvedExpectedHash result)
+        {
+            if (ViewRequested is not null || ViewRequestedConflict)
+            {
+                result = new ResolvedExpectedHash(ViewRequested, ViewRequestedConflict);
+                return true;
+            }
+
+            if (ViewCanonical is not null || ViewCanonicalConflict)
+            {
+                result = new ResolvedExpectedHash(ViewCanonical, ViewCanonicalConflict);
+                return true;
+            }
+
+            if (PlainRequested is not null || PlainRequestedConflict)
+            {
+                result = new ResolvedExpectedHash(PlainRequested, PlainRequestedConflict);
+                return true;
+            }
+
+            if (PlainCanonical is not null || PlainCanonicalConflict)
+            {
+                result = new ResolvedExpectedHash(PlainCanonical, PlainCanonicalConflict);
+                return true;
+            }
+
+            result = default;
+            return false;
+        }
+
+        private static void Merge(ref string? slot, ref bool conflict, string value)
+        {
+            if (slot is null)
+            {
+                slot = value;
+            }
+            else if (!TokenEquals(slot, value))
+            {
+                conflict = true;
+            }
+        }
     }
 
-    private static HashRank RankExpectedKey(
+    /// <summary>
+    ///     Resolves every <paramref name="expected"/> key once per restore so selector parsing is never repeated
+    ///     per entry or on pre-write re-checks, ambiguous explicit/legacy keys are excluded, and conflicting
+    ///     hashes at the same winning rank fail deterministically regardless of dictionary iteration order.
+    /// </summary>
+    private static Dictionary<SnapshotRegistryEntry, ResolvedExpectedHash> ResolveExpectedRegistryHashes(
+        IReadOnlyDictionary<string, string> expected,
+        IReadOnlyList<SnapshotRegistryEntry> entries)
+    {
+        Dictionary<SnapshotRegistryEntry, EntryHashAccumulator> accumulators = [];
+        foreach ((string key, string value) in expected)
+        {
+            if (key.Length > MaxSelectorLength)
+            {
+                continue;
+            }
+
+            if (TryParseStructuredRegistrySelector(key, out string structuredKey, out string structuredValue, out string? structuredView))
+            {
+                ReadOnlySpan<char> keySpan = structuredKey.AsSpan();
+                ReadOnlySpan<char> valueSpan = structuredValue.AsSpan();
+                foreach (SnapshotRegistryEntry entry in entries)
+                {
+                    HashRank rank = RankParsedSelector(entry, keySpan, valueSpan, structuredView);
+                    if (rank != HashRank.None)
+                    {
+                        GetOrAddAccumulator(accumulators, entry).Record(rank, value);
+                    }
+                }
+
+                continue;
+            }
+
+            bool explicitAmbiguous = false;
+            bool hasExplicit = TryParseExplicitRegistrySelector(key, out ParsedExplicitSelector explicitSelector);
+            List<SnapshotRegistryEntry> explicitMatches = hasExplicit
+                ? MatchExplicitRegistrySelector(explicitSelector, entries, out explicitAmbiguous)
+                : [];
+
+            List<(SnapshotRegistryEntry Entry, HashRank Rank)> legacyMatches = [];
+            foreach (SnapshotRegistryEntry entry in entries)
+            {
+                HashRank rank = RankLegacyExpectedKey(key, entry, entries);
+                if (rank != HashRank.None)
+                {
+                    legacyMatches.Add((entry, rank));
+                }
+            }
+
+            if (explicitMatches.Count > 0)
+            {
+                if (explicitAmbiguous)
+                {
+                    continue;
+                }
+
+                if (legacyMatches.Count > 0)
+                {
+                    List<SnapshotRegistryEntry> legacyEntries = legacyMatches.ConvertAll(match => match.Entry);
+                    if (HasMultipleRegistryIdentities(explicitMatches, legacyEntries))
+                    {
+                        continue;
+                    }
+                }
+
+                ReadOnlySpan<char> body = explicitSelector.Text.AsSpan(explicitSelector.StartOffset, explicitSelector.Length);
+                foreach (SnapshotRegistryEntry entry in explicitMatches)
+                {
+                    foreach (int split in explicitSelector.Splits)
+                    {
+                        HashRank rank = RankParsedSelector(entry, body[..split], body[(split + 2)..], explicitSelector.View);
+                        if (rank != HashRank.None)
+                        {
+                            GetOrAddAccumulator(accumulators, entry).Record(rank, value);
+                            break;
+                        }
+                    }
+                }
+
+                continue;
+            }
+
+            foreach ((SnapshotRegistryEntry entry, HashRank rank) in legacyMatches)
+            {
+                GetOrAddAccumulator(accumulators, entry).Record(rank, value);
+            }
+        }
+
+        Dictionary<SnapshotRegistryEntry, ResolvedExpectedHash> resolved = [];
+        foreach ((SnapshotRegistryEntry entry, EntryHashAccumulator acc) in accumulators)
+        {
+            if (acc.TryFinalize(out ResolvedExpectedHash final))
+            {
+                resolved[entry] = final;
+            }
+        }
+
+        return resolved;
+    }
+
+    private static EntryHashAccumulator GetOrAddAccumulator(
+        Dictionary<SnapshotRegistryEntry, EntryHashAccumulator> map,
+        SnapshotRegistryEntry entry)
+    {
+        if (!map.TryGetValue(entry, out EntryHashAccumulator? acc))
+        {
+            acc = new EntryHashAccumulator();
+            map[entry] = acc;
+        }
+
+        return acc;
+    }
+
+    private static HashRank RankLegacyExpectedKey(
         string key,
         SnapshotRegistryEntry entry,
         IReadOnlyList<SnapshotRegistryEntry> entries)
     {
-        if (TryParseStructuredRegistrySelector(key, out string structuredKey, out string structuredValue, out string? structuredView))
-        {
-            return RankParsedSelector(entry, structuredKey, structuredValue, structuredView);
-        }
-
-        if (TryParseExplicitRegistryCandidates(key, out List<RegistrySelectorCandidate> candidates))
-        {
-            _ = MatchExplicitRegistryCandidates(candidates, entries, out bool ambiguous);
-            if (ambiguous)
-            {
-                return HashRank.None;
-            }
-
-            foreach (RegistrySelectorCandidate candidate in candidates)
-            {
-                HashRank rank = RankParsedSelector(entry, candidate.KeyPath, candidate.ValueName, candidate.View);
-                if (rank != HashRank.None)
-                {
-                    return rank;
-                }
-            }
-
-            return HashRank.None;
-        }
-
         string requestedJoined = entry.RequestedPath + "\\" + entry.ValueName;
         string canonicalJoined = entry.CanonicalPath + "\\" + entry.ValueName;
         if (string.Equals(key, requestedJoined + "\\" + entry.View, StringComparison.OrdinalIgnoreCase)
@@ -828,11 +960,11 @@ public sealed partial class ConfigSnapshotManager
 
     private static HashRank RankParsedSelector(
         SnapshotRegistryEntry entry,
-        string keyPath,
-        string valueName,
+        ReadOnlySpan<char> keyPath,
+        ReadOnlySpan<char> valueName,
         string? view)
     {
-        if (!string.Equals(entry.ValueName, valueName, StringComparison.OrdinalIgnoreCase))
+        if (!MemoryExtensions.Equals(entry.ValueName.AsSpan(), valueName, StringComparison.OrdinalIgnoreCase))
         {
             return HashRank.None;
         }
@@ -842,8 +974,8 @@ public sealed partial class ConfigSnapshotManager
             return HashRank.None;
         }
 
-        bool requested = string.Equals(entry.RequestedPath, keyPath, StringComparison.OrdinalIgnoreCase);
-        bool canonical = string.Equals(entry.CanonicalPath, keyPath, StringComparison.OrdinalIgnoreCase);
+        bool requested = MemoryExtensions.Equals(entry.RequestedPath.AsSpan(), keyPath, StringComparison.OrdinalIgnoreCase);
+        bool canonical = MemoryExtensions.Equals(entry.CanonicalPath.AsSpan(), keyPath, StringComparison.OrdinalIgnoreCase);
         if (!requested && !canonical)
         {
             return HashRank.None;
