@@ -138,6 +138,77 @@ public class PowerShellExecutionTests : IDisposable
     }
 
     [Fact]
+    public async Task RunPowerShell_RejectsCaseCollidingAndOverDepthParametersBeforeLaunch()
+    {
+        (ProcessTools tools, JobManager jobs, RecordingLauncher launcher) = Create(Fixed());
+
+        OperationResult<RunPowerShellResult> topCollision = await tools.RunPowerShell(
+            script: "Write-Output 1",
+            parameters: new Dictionary<string, JsonElement>
+            {
+                ["Target"] = JsonSerializer.SerializeToElement("a"),
+                ["target"] = JsonSerializer.SerializeToElement("b")
+            },
+            cancellationToken: Cancel);
+        Assert.Equal("invalid_request", topCollision.ErrorCode);
+        Assert.Contains("case", topCollision.Error, StringComparison.OrdinalIgnoreCase);
+
+        JsonElement nestedCollisionElement;
+        using (JsonDocument document = JsonDocument.Parse("{\"Inner\":{\"Mode\":1,\"mode\":2}}"))
+        {
+            nestedCollisionElement = document.RootElement.Clone();
+        }
+
+        OperationResult<RunPowerShellResult> nestedCollision = await tools.RunPowerShell(
+            script: "Write-Output 1",
+            parameters: new Dictionary<string, JsonElement> { ["Options"] = nestedCollisionElement },
+            cancellationToken: Cancel);
+        Assert.Equal("invalid_request", nestedCollision.ErrorCode);
+        Assert.Contains("case", nestedCollision.Error, StringComparison.OrdinalIgnoreCase);
+
+        // 32 nested arrays around a scalar reaches depth 33 (> MaxParameterDepth = 32).
+        string tooDeepJson = new string('[', 32) + "1" + new string(']', 32);
+        JsonElement tooDeepElement;
+        using (JsonDocument document = JsonDocument.Parse(tooDeepJson))
+        {
+            tooDeepElement = document.RootElement.Clone();
+        }
+
+        OperationResult<RunPowerShellResult> tooDeep = await tools.RunPowerShell(
+            script: "Write-Output 1",
+            parameters: new Dictionary<string, JsonElement> { ["Nested"] = tooDeepElement },
+            cancellationToken: Cancel);
+        Assert.Equal("invalid_request", tooDeep.ErrorCode);
+        Assert.Contains("depth", tooDeep.Error, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Empty(launcher.Requests);
+        Assert.Empty(jobs.List());
+
+        // 31 nested arrays around a scalar reaches depth 32 (== MaxParameterDepth) and is accepted.
+        string boundaryJson = new string('[', 31) + "1" + new string(']', 31);
+        JsonElement boundaryElement;
+        using (JsonDocument document = JsonDocument.Parse(boundaryJson))
+        {
+            boundaryElement = document.RootElement.Clone();
+        }
+
+        OperationResult<RunPowerShellResult> accepted = await tools.RunPowerShell(
+            script: "Write-Output 1",
+            parameters: new Dictionary<string, JsonElement> { ["Nested"] = boundaryElement },
+            wait: 1,
+            cancellationToken: Cancel);
+        Assert.True(accepted.Success, accepted.Error);
+        LaunchRequest request = Assert.Single(launcher.Requests);
+        string stdin = request.StandardInputText!;
+        Assert.Contains("ConvertFrom-Json", stdin, StringComparison.Ordinal);
+        Assert.Contains("-ErrorAction Stop", stdin, StringComparison.Ordinal);
+        Assert.Contains("throw 'Parameters exceed the maximum nesting depth of 32.'", stdin, StringComparison.Ordinal);
+        Assert.True(
+            stdin.IndexOf("try {", StringComparison.Ordinal) < stdin.IndexOf("ConvertFrom-Json", StringComparison.Ordinal),
+            "Parameter decoding must run inside the fail-closed try block before invoking the script.");
+    }
+
+    [Fact]
     public async Task RunPowerShell_SelectorConflict_IsReportedBeforeSessionTargetingGate()
     {
         (ProcessTools tools, JobManager jobs, RecordingLauncher launcher) = Create(Fixed(), allowSessionTargeting: false);
@@ -234,7 +305,7 @@ public class PowerShellExecutionTests : IDisposable
         foreach (string mode in new[] { PowerShellLaunchPlanner.OutputText, PowerShellLaunchPlanner.OutputJson })
         {
             PowerShellBootstrap bootstrap = PowerShellLaunchPlanner.Create("Write-Output 1", null, """{"Name":"a"}""", mode, 4, "continue");
-            Assert.Equal(5, CountSubmittedTopLevelBlocks(bootstrap.StandardInput));
+            Assert.Equal(4, CountSubmittedTopLevelBlocks(bootstrap.StandardInput));
         }
     }
 

@@ -14,6 +14,8 @@ public static class PowerShellLaunchPlanner
 
     public const int MaxParameterBytes = 256 * 1024;
 
+    public const int MaxParameterDepth = 32;
+
     public const int MinJsonDepth = 1;
 
     public const int MaxJsonDepth = 16;
@@ -125,7 +127,7 @@ public static class PowerShellLaunchPlanner
         builder.AppendLine("function ConvertTo-VestigoValue {");
         builder.AppendLine("    param($Value, [int]$Depth = 0)");
         builder.AppendLine("    if ($null -eq $Value) { return $null }");
-        builder.AppendLine("    if ($Depth -gt 32) { return [string]$Value }");
+        builder.Append("    if ($Depth -gt ").Append(MaxParameterDepth).Append(") { throw 'Parameters exceed the maximum nesting depth of ").Append(MaxParameterDepth).AppendLine(".' }");
         builder.AppendLine("    if ($Value -is [string] -or $Value -is [bool] -or $Value -is [byte] -or $Value -is [int16] -or $Value -is [int] -or $Value -is [int64] -or $Value -is [uint16] -or $Value -is [uint32] -or $Value -is [uint64] -or $Value -is [single] -or $Value -is [double] -or $Value -is [decimal] -or $Value -is [datetime]) {");
         builder.AppendLine("        return $Value");
         builder.AppendLine("    }");
@@ -158,17 +160,18 @@ public static class PowerShellLaunchPlanner
         builder.Append("$VestigoScriptFile = '").Append(pathBase64).AppendLine("'");
         builder.Append("$VestigoJsonDepth = ").Append(jsonDepth).AppendLine();
         builder.AppendLine("$VestigoParams = @{}");
-        builder.AppendLine("if ($VestigoParamJson.Length -gt 0) {");
-        builder.AppendLine("    $vestigoParsed = ConvertFrom-Json -InputObject ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($VestigoParamJson)))");
-        builder.AppendLine("    $vestigoConverted = ConvertTo-VestigoValue -Value $vestigoParsed");
-        builder.AppendLine("    if ($vestigoConverted -is [System.Collections.IDictionary]) { $VestigoParams = $vestigoConverted }");
-        builder.AppendLine("}");
-        builder.AppendLine();
-        builder.Append("$ErrorActionPreference = '").Append(preference).AppendLine("'");
         builder.AppendLine("$vestigoBefore = $Error.Count");
         builder.AppendLine("$vestigoTerm = $false");
         builder.AppendLine("$vestigoCollected = New-Object System.Collections.Generic.List[object]");
         builder.AppendLine("try {");
+        builder.AppendLine("    if ($VestigoParamJson.Length -gt 0) {");
+        builder.AppendLine("        $ErrorActionPreference = 'Stop'");
+        builder.AppendLine("        $vestigoParsed = ConvertFrom-Json -InputObject ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($VestigoParamJson))) -ErrorAction Stop");
+        builder.AppendLine("        $vestigoConverted = ConvertTo-VestigoValue -Value $vestigoParsed");
+        builder.AppendLine("        if ($vestigoConverted -isnot [System.Collections.IDictionary]) { throw 'Parameters must decode to a JSON object.' }");
+        builder.AppendLine("        $VestigoParams = $vestigoConverted");
+        builder.AppendLine("    }");
+        builder.Append("    $ErrorActionPreference = '").Append(preference).AppendLine("'");
         builder.AppendLine("    if ($VestigoScriptFile.Length -gt 0) {");
         builder.AppendLine("        $vestigoPath = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($VestigoScriptFile))");
         if (mode == OutputJson)

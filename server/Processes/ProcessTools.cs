@@ -771,19 +771,26 @@ public sealed class ProcessTools(
             return null;
         }
 
+        HashSet<string> topLevelKeys = new(StringComparer.OrdinalIgnoreCase);
         foreach (string key in parameters.Keys)
         {
             if (string.IsNullOrEmpty(key) || key.Contains('\0'))
             {
                 return ("invalid_request", "parameter names cannot be empty or contain NUL characters.");
             }
+
+            if (!topLevelKeys.Add(key))
+            {
+                return ("invalid_request", "parameter names cannot differ only by case.");
+            }
         }
 
         foreach (JsonElement value in parameters.Values)
         {
-            if (HasEmptyOrNulPropertyName(value))
+            (string Code, string Message)? error = ValidateParameterElement(value, depth: 1);
+            if (error is not null)
             {
-                return ("invalid_request", "parameter names cannot be empty or contain NUL characters.");
+                return error;
             }
         }
 
@@ -796,32 +803,52 @@ public sealed class ProcessTools(
         return null;
     }
 
-    private static bool HasEmptyOrNulPropertyName(JsonElement element)
+    private static (string Code, string Message)? ValidateParameterElement(JsonElement element, int depth)
     {
+        if (depth > PowerShellLaunchPlanner.MaxParameterDepth)
+        {
+            return ("invalid_request", $"parameters exceed the maximum nesting depth of {PowerShellLaunchPlanner.MaxParameterDepth}.");
+        }
+
         switch (element.ValueKind)
         {
             case JsonValueKind.Object:
+            {
+                HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
                 foreach (JsonProperty property in element.EnumerateObject())
                 {
-                    if (property.Name.Length == 0 || property.Name.Contains('\0') || HasEmptyOrNulPropertyName(property.Value))
+                    if (property.Name.Length == 0 || property.Name.Contains('\0'))
                     {
-                        return true;
+                        return ("invalid_request", "parameter names cannot be empty or contain NUL characters.");
+                    }
+
+                    if (!seen.Add(property.Name))
+                    {
+                        return ("invalid_request", "parameter names cannot differ only by case.");
+                    }
+
+                    (string Code, string Message)? nested = ValidateParameterElement(property.Value, depth + 1);
+                    if (nested is not null)
+                    {
+                        return nested;
                     }
                 }
 
-                return false;
+                return null;
+            }
             case JsonValueKind.Array:
                 foreach (JsonElement item in element.EnumerateArray())
                 {
-                    if (HasEmptyOrNulPropertyName(item))
+                    (string Code, string Message)? nested = ValidateParameterElement(item, depth + 1);
+                    if (nested is not null)
                     {
-                        return true;
+                        return nested;
                     }
                 }
 
-                return false;
+                return null;
             default:
-                return false;
+                return null;
         }
     }
 
