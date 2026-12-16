@@ -1055,6 +1055,12 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     {
                         error = DescribeRestrictedFailure(entry, restrictedSddl, restrictedIdentity, error, commitFailure);
                     }
+                    else if (protectStage && commitFailure?.Disposition == DeployCommitDisposition.SnapshotPublished)
+                    {
+                        // The live ACL already matched, so the file was not narrowed, but the staged
+                        // bytes were published with the private ACL. Put the captured ACL on that file.
+                        error = DescribePublishedPermissions(entry, error, commitFailure);
+                    }
 
                     string status = deployed.ErrorCode == "conflict" ? "conflict" : "failed";
                     return Item(entry, status, false, false, live.Sha256, error, []);
@@ -2244,6 +2250,21 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         return AppendNote(
             error,
             "The previous permissions were not restored because the original file is no longer the one at that path.");
+    }
+
+    private string DescribePublishedPermissions(
+        SnapshotFileEntry entry,
+        string? error,
+        DeployCommitReport? report)
+    {
+        bool captured = report?.Instance is { } published
+            && PublishedInstanceRemains(entry.FullPath, previous: null, published)
+            && TryRestoreObservedSddl(entry.FullPath, entry.Sddl, published);
+        return AppendNote(
+            error,
+            captured
+                ? "The snapshot bytes are in place with the captured permissions."
+                : "The snapshot bytes are in place with restricted permissions; the captured permissions could not be applied.");
     }
 
     private static bool OriginalInstanceRemains(

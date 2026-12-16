@@ -68,7 +68,7 @@ public interface IFileAclStore
     /// </summary>
     bool TryApplyPrivateProtectionToInstance(string fullPath, FileInstanceIdentity expected)
     {
-        if (FileInstanceIdentity.TryRead(fullPath, out FileInstanceIdentity now) && now != expected)
+        if (!FileInstanceIdentity.TryRead(fullPath, out FileInstanceIdentity now) || now != expected)
         {
             return false;
         }
@@ -82,7 +82,9 @@ public interface IFileAclStore
     /// </summary>
     bool TryApplySddlToInstance(string fullPath, string sddl, FileInstanceIdentity expected, out string? error)
     {
-        if (FileInstanceIdentity.TryRead(fullPath, out FileInstanceIdentity now) && now != expected)
+        // An unreadable path is not proof that the saved file is still there, so this does not
+        // fall back to a path write.
+        if (!FileInstanceIdentity.TryRead(fullPath, out FileInstanceIdentity now) || now != expected)
         {
             error = "The file at the path is a different file.";
             return false;

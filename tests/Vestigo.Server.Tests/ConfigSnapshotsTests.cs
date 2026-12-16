@@ -1210,6 +1210,64 @@ public sealed class ConfigSnapshotsTests : IDisposable
     }
 
     [Fact]
+    public async Task Restore_WithRestorePermissions_AppliesCapturedAclWhenMatchingLiveFileIsReplacedByPrivateStage()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-matching-publish",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        Write("secret.txt", "modified-secret"u8.ToArray());
+        _acl.Set("secret.txt", capturedSddl);
+
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        FileDeployer deployer = new(new FakeRebootScheduler())
+        {
+            ReplaceFile = (_, target) =>
+            {
+                File.Delete(target);
+                throw new IOException("Replace removed the target.");
+            }
+        };
+        using ConfigSnapshotManager manager = new(
+            options,
+            new RootPolicy(options),
+            deployer,
+            _acl,
+            _store,
+            _clock);
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "sec-matching-publish",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("failed", item.Status);
+        Assert.Contains("snapshot bytes are in place", item.Error);
+        Assert.Contains("captured permissions", item.Error);
+        Assert.Equal("original-secret", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
+        Assert.Equal(capturedSddl, _acl.ReadSddl(file));
+        Assert.Contains(
+            _acl.AppliedPaths.Zip(_acl.Applied),
+            pair => pair.First.EndsWith("secret.txt", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(pair.Second, capturedSddl, StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Restore_WithRestorePermissions_KeepsObservedAclWhenSameFileChangesInPlace()
     {
         string file = Write("secret.txt", "original-secret"u8.ToArray());
