@@ -892,6 +892,22 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         bool clearedReadOnly = false;
         FileInstanceIdentity? clearedReadOnlyInstance = null;
         bool committed = false;
+        bool ClearTrackedReadOnly(string path)
+        {
+            if (!ClearReadOnly(path))
+            {
+                return false;
+            }
+
+            clearedReadOnly = true;
+            if (FileInstanceIdentity.TryRead(path, out FileInstanceIdentity cleared))
+            {
+                clearedReadOnlyInstance = cleared;
+            }
+
+            return true;
+        }
+
         try
         {
             if (!entry.Existed)
@@ -913,7 +929,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     }
                 }
 
-                clearedReadOnly = ClearReadOnly(entry.FullPath);
+                ClearTrackedReadOnly(entry.FullPath);
                 File.Delete(entry.FullPath);
                 committed = true;
                 return await FinishAsync(entry, "deleted", false, null, verify, cancellationToken).ConfigureAwait(false);
@@ -958,12 +974,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
                 if (live.Exists)
                 {
-                    clearedReadOnly = ClearReadOnly(entry.FullPath);
-                    if (clearedReadOnly
-                        && FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity cleared))
-                    {
-                        clearedReadOnlyInstance = cleared;
-                    }
+                    ClearTrackedReadOnly(entry.FullPath);
                 }
 
                 bool protectStage = restorePermissions && !string.IsNullOrEmpty(entry.Sddl);
@@ -971,6 +982,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 string? restrictedSddl = null;
                 FileInstanceIdentity? restrictedIdentity = null;
                 FileInstanceIdentity? preparedIdentity = null;
+                string? preparedSddl = null;
                 bool preparedAbsent = false;
                 DeployCommitReport? commitFailure = null;
                 await using FileStream stream = OpenRead(blob.Value!);
@@ -1059,6 +1071,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                 }
 
                                 preparedIdentity = observedIdentity;
+                                preparedSddl = currentSddl;
                                 if (!SddlEqual(entry.Sddl, currentSddl))
                                 {
                                     if (!FileInstanceIdentity.TryGetLinkCount(entry.FullPath, out int links) || links != 1)
@@ -1071,6 +1084,13 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                                     {
                                         return Task.FromResult<string?>(
                                             "The existing file could not be restricted before replacement.");
+                                    }
+
+                                    preparedSddl = _acl.ReadSddl(entry.FullPath);
+                                    if (string.IsNullOrWhiteSpace(preparedSddl))
+                                    {
+                                        return Task.FromResult<string?>(
+                                            "The existing file's permissions could not be read after they were restricted.");
                                     }
 
                                     restrictedSddl = currentSddl;
@@ -1102,11 +1122,16 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                         {
                             if (preparedIdentity is { } expected)
                             {
-                                return File.Exists(entry.FullPath)
-                                    && FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity now)
-                                    && now == expected
+                                if (!File.Exists(entry.FullPath)
+                                    || !FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity now)
+                                    || now != expected)
+                                {
+                                    return "The existing file changed after its permissions were prepared, so it was left unchanged.";
+                                }
+
+                                return SddlEqual(preparedSddl, _acl.ReadSddl(entry.FullPath))
                                     ? null
-                                    : "The existing file changed after its permissions were prepared, so it was left unchanged.";
+                                    : "The existing file's permissions changed after they were prepared, so it was left unchanged.";
                             }
 
                             return preparedAbsent && File.Exists(entry.FullPath)
@@ -1175,7 +1200,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     }
                 }
 
-                clearedReadOnly = ClearReadOnly(entry.FullPath);
+                ClearTrackedReadOnly(entry.FullPath);
                 committed = true;
             }
 

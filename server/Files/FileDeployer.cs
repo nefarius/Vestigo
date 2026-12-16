@@ -478,7 +478,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            reportCommitFailure?.Invoke(ClassifyExistingTarget(beforeMove, ReadIdentity(target)));
+            reportCommitFailure?.Invoke(ClassifyExistingTarget(beforeMove ?? identityBeforeReplace, ReadIdentity(target)));
             return Fail(
                 "file_locked",
                 $"'{target}' is locked and cannot be renamed ({ex.Message}). Retry with deferToReboot=true to replace it at the next reboot.");

@@ -1899,37 +1899,141 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Write("secret.txt", "modified-secret"u8.ToArray());
         File.SetAttributes(file, File.GetAttributes(file) | FileAttributes.ReadOnly);
         _acl.Set("secret.txt", widenedSddl);
+        try
+        {
+            VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+            FileDeployer deployer = new(new FakeRebootScheduler())
+            {
+                BeforeReplaceAttempt = () => throw new IOException("Disk full while preparing the replacement.")
+            };
+            using ConfigSnapshotManager manager = new(
+                options,
+                new RootPolicy(options),
+                deployer,
+                _acl,
+                _store,
+                _clock);
+
+            ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+                "sec-before-replace",
+                paths: null,
+                expectedCurrentHashes: null,
+                force: false,
+                verify: false,
+                restorePermissions: true,
+                cancellationToken: TestContext.Current.CancellationToken));
+
+            ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+            Assert.Equal("failed", item.Status);
+            Assert.Contains("Disk full", item.Error);
+            Assert.DoesNotContain("no longer the one at that path", item.Error);
+            Assert.DoesNotContain("snapshot bytes are in place", item.Error);
+            Assert.Equal(widenedSddl, _acl.ReadSddl(file));
+            Assert.Equal("modified-secret", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
+            Assert.True(File.GetAttributes(file).HasFlag(FileAttributes.ReadOnly));
+        }
+        finally
+        {
+            if (File.Exists(file))
+            {
+                File.SetAttributes(file, File.GetAttributes(file) & ~FileAttributes.ReadOnly);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Restore_WithRestorePermissions_LeavesAFileWhosePermissionsChangedAfterPreparation()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        const string widenedAgainSddl = "O:SYG:SYD:(A;;FA;;;AU)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-acl-race",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        byte[] modified = "modified-secret"u8.ToArray();
+        File.WriteAllBytes(file, modified);
+        _acl.Set("secret.txt", widenedSddl);
 
         VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
         FileDeployer deployer = new(new FakeRebootScheduler())
         {
-            BeforeReplaceAttempt = () => throw new IOException("Disk full while preparing the replacement.")
+            BeforeReplaceAttempt = () => _acl.Set("secret.txt", widenedAgainSddl)
         };
-        using ConfigSnapshotManager manager = new(
-            options,
-            new RootPolicy(options),
-            deployer,
-            _acl,
-            _store,
-            _clock);
+        using ConfigSnapshotManager manager = new(options, new RootPolicy(options), deployer, _acl, _store, _clock);
 
         ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
-            "sec-before-replace",
+            "sec-acl-race",
             paths: null,
-            expectedCurrentHashes: null,
+            expectedCurrentHashes: new Dictionary<string, string> { [Alias("secret.txt")] = Sha(modified) },
             force: false,
             verify: false,
             restorePermissions: true,
             cancellationToken: TestContext.Current.CancellationToken));
 
         ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
-        Assert.Equal("failed", item.Status);
-        Assert.Contains("Disk full", item.Error);
-        Assert.DoesNotContain("no longer the one at that path", item.Error);
-        Assert.DoesNotContain("snapshot bytes are in place", item.Error);
+        Assert.Equal("conflict", item.Status);
+        Assert.Contains("permissions changed after they were prepared", item.Error);
+        Assert.Equal("modified-secret", File.ReadAllText(file));
         Assert.Equal(widenedSddl, _acl.ReadSddl(file));
-        Assert.Equal("modified-secret", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
-        Assert.True(File.GetAttributes(file).HasFlag(FileAttributes.ReadOnly));
+    }
+
+    [Fact]
+    public async Task Restore_DeleteFailure_RestoresReadOnlyOnTheSameFile()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Skip("This check removes write permission from the directory.");
+        }
+
+        string path = Path.Combine(_root, "missing.txt");
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "absent-ro",
+                [Alias("missing.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        File.WriteAllBytes(path, "appeared"u8.ToArray());
+        File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
+        UnixFileMode mode = File.GetUnixFileMode(_root);
+        File.SetUnixFileMode(_root, mode & ~UnixFileMode.UserWrite);
+        try
+        {
+            ConfigSnapshotRestoreResult restored = Ok(await Manager().RestoreAsync(
+                "absent-ro",
+                paths: null,
+                expectedCurrentHashes: null,
+                force: false,
+                verify: false,
+                restorePermissions: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+
+            ConfigSnapshotRestoreItem item = Item(restored, "missing.txt");
+            Assert.Equal("failed", item.Status);
+            Assert.True(File.Exists(path));
+            Assert.True(File.GetAttributes(path).HasFlag(FileAttributes.ReadOnly));
+        }
+        finally
+        {
+            File.SetUnixFileMode(_root, mode);
+            if (File.Exists(path))
+            {
+                File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
+            }
+        }
     }
 
     [Fact]
