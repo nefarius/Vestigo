@@ -838,7 +838,31 @@ public sealed class ConfigSnapshotsTests : IDisposable
         }
 
         Write("app.json", "v1"u8.ToArray());
-        using ConfigSnapshotManager manager = Manager();
+        bool blockDottedBackup = true;
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        using ConfigSnapshotManager manager = new(
+            options,
+            new RootPolicy(options),
+            new FileDeployer(new FakeRebootScheduler()),
+            _acl,
+            _store,
+            _clock)
+        {
+            DeleteTreeOverride = path =>
+            {
+                // A successful replace deletes its backup. Hold the cfg. backup so the next
+                // cfg replace has to retire it by name.
+                if (blockDottedBackup &&
+                    Path.GetFileName(path).StartsWith(".replacing-cfg.-", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                Directory.Delete(path, recursive: true);
+                return !Directory.Exists(path);
+            }
+        };
+
         Ok(await manager.CreateAsync(
             "cfg",
             [Alias("app.json")],
@@ -854,8 +878,9 @@ public sealed class ConfigSnapshotsTests : IDisposable
             ttlMinutes: 120,
             overwrite: true,
             cancellationToken: TestContext.Current.CancellationToken));
-        Assert.Single(Directory.GetDirectories(_store, ".replacing-cfg.-*"));
+        Assert.Single(DottedReplacingBackups(_store));
 
+        blockDottedBackup = false;
         _clock.Advance(TimeSpan.FromMinutes(10));
         Write("app.json", "v3"u8.ToArray());
         Ok(await manager.CreateAsync(
@@ -864,13 +889,18 @@ public sealed class ConfigSnapshotsTests : IDisposable
             ttlMinutes: 5,
             overwrite: true,
             cancellationToken: TestContext.Current.CancellationToken));
-        Assert.Empty(Directory.GetDirectories(_store, ".replacing-cfg.-*"));
+        Assert.Empty(DottedReplacingBackups(_store));
 
         _clock.Advance(TimeSpan.FromMinutes(10));
         Assert.Equal(1, manager.PurgeExpired());
         Assert.Empty(Directory.GetDirectories(_store, ".replacing-*"));
         Assert.Empty(Ok(manager.List()));
     }
+
+    private static string[] DottedReplacingBackups(string store) =>
+        Directory.GetDirectories(store, ".replacing-*")
+            .Where(path => Path.GetFileName(path).StartsWith(".replacing-cfg.-", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
 
     [Fact]
     public async Task Restore_WithRestorePermissions_AppliesSddlToProtectedStageBeforeCommit()
