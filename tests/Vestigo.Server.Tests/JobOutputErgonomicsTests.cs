@@ -451,6 +451,44 @@ public class JobOutputErgonomicsTests : IDisposable
     }
 
     [Fact]
+    public async Task DirectSpools_TruncationMarkerEndsCombinedOutputAndPurgePreventsRecreation()
+    {
+        JobManager jobs = new(new VestigoOptions { MaxJobOutputBytes = 8 }, Path.Combine(_root, Guid.NewGuid().ToString("N")));
+        JobContext? captured = null;
+        string id = await Start(jobs, async (context, token) =>
+        {
+            captured = context;
+            context.UseDirectSpools();
+            await AppendSpoolBytesAsync(context.StdoutPath, [.. Encoding.UTF8.GetBytes("01234567"), 0xE2, 0x82], token);
+            context.SyncDirectSpools();
+            Assert.True(context.LimitExceeded);
+            context.MarkOutputLimitKilled();
+            // Remaining UTF-8 byte arrives before the process tree stops; marker is written after exit.
+            await AppendSpoolBytesAsync(context.StdoutPath, [0xAC], token);
+            context.WriteTruncationMarker();
+            // Late split bytes or a redundant finalize call must never append after the truncation marker.
+            await AppendSpoolAsync(context.StderrPath, "after-marker\n", token);
+            context.MaterializeCombined();
+            return 1;
+        });
+        await AwaitJob(jobs, id);
+
+        JobOutputPage page = await Read(jobs, id, stream: "combined");
+        Assert.Contains("01234567\u20AC", page.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain('\uFFFD', page.Text);
+        Assert.EndsWith("[output truncated by MaxJobOutputBytes]" + Environment.NewLine, page.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("after-marker", page.Text, StringComparison.Ordinal);
+
+        // Purging must prevent any retained JobContext from recreating the deleted combined log.
+        Assert.NotNull(captured);
+        Assert.Equal(1, jobs.Purge(DateTimeOffset.UtcNow + TimeSpan.FromDays(2)));
+        Assert.False(File.Exists(captured.OutputPath));
+        await AppendSpoolAsync(captured.StdoutPath, "orphan\n", Cancel);
+        captured.MaterializeCombined();
+        Assert.False(File.Exists(captured.OutputPath));
+    }
+
+    [Fact]
     public async Task ReadOutputAsync_FromEndKeepsUtf8CharactersIntact()
     {
         string tail = "\u00E9\u00DF\u20AC\U0001F642";

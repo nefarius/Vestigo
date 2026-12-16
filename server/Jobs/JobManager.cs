@@ -69,6 +69,7 @@ public sealed class JobContext
     private volatile bool _truncated;
     private volatile bool _outputLimitKilled;
     private bool _markerWritten;
+    private bool _purged;
     private bool _directSpools;
     private long _syncedStdout;
     private long _syncedStderr;
@@ -153,9 +154,14 @@ public sealed class JobContext
     {
         lock (_gate)
         {
-            if (_markerWritten)
+            if (_markerWritten || _purged)
             {
                 return;
+            }
+
+            if (_directSpools)
+            {
+                SyncPendingUnlocked(flushIncompleteUtf8: true);
             }
 
             _markerWritten = true;
@@ -163,7 +169,6 @@ public sealed class JobContext
             byte[] bytes = TruncationMarker();
             if (_directSpools)
             {
-                SyncPendingUnlocked(flushIncompleteUtf8: true);
                 Append(OutputPath, bytes);
             }
             else
@@ -183,6 +188,15 @@ public sealed class JobContext
             }
 
             SignalOutput();
+        }
+    }
+
+    /// <summary>Marks this job purged so late combined-log syncs cannot recreate deleted spool files.</summary>
+    internal void MarkPurged()
+    {
+        lock (_gate)
+        {
+            _purged = true;
         }
     }
 
@@ -307,7 +321,7 @@ public sealed class JobContext
     /// <summary>Caller holds <see cref="_gate" />. Returns how many new bytes were appended to the combined log.</summary>
     private long SyncPendingUnlocked(bool flushIncompleteUtf8)
     {
-        if (!_directSpools)
+        if (!_directSpools || _purged || _markerWritten)
         {
             return 0;
         }
@@ -692,6 +706,7 @@ public sealed class JobManager : BackgroundService
         {
             if (entry.EndedAt is { } ended && now - ended > _options.JobRetention && _jobs.TryRemove(entry.Id, out _))
             {
+                entry.Context.MarkPurged();
                 TryDelete(entry.Context.OutputPath);
                 TryDelete(entry.Context.StdoutPath);
                 TryDelete(entry.Context.StderrPath);

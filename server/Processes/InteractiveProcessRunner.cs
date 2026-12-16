@@ -107,8 +107,17 @@ internal static class InteractiveProcessRunner
 
             // KILL_ON_JOB_CLOSE: closing the job (by disposing `job`) ends any descendants still running.
             PInvoke.TerminateJobObject(job, 1);
-            // The process tree is stopped, so the split spools will not grow. Append whatever is still missing.
-            output.MaterializeCombined();
+            // The process tree is stopped, so the split spools will not grow.
+            // Write the truncation marker here (after exit) so an in-flight UTF-8 character is never split,
+            // and nothing is appended after the marker.
+            if (output.OutputLimitKilled)
+            {
+                output.WriteTruncationMarker();
+            }
+            else
+            {
+                output.MaterializeCombined();
+            }
         }
     }
 
@@ -136,7 +145,6 @@ internal static class InteractiveProcessRunner
                 if (output.LimitExceeded)
                 {
                     output.MarkOutputLimitKilled();
-                    output.WriteTruncationMarker();
                     PInvoke.TerminateJobObject(job, 1);
                     return;
                 }
