@@ -40,6 +40,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     private readonly TimeProvider _time;
     private readonly ILogger<ConfigSnapshotManager>? _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private volatile bool _shuttingDown;
 
     public ConfigSnapshotManager(
         VestigoOptions options,
@@ -112,12 +113,11 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             return Fail<ConfigSnapshotSummary>("invalid_ttl", ttlError!);
         }
 
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await EnterAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            PurgeExpiredCore();
-            OperationResult<List<SnapshotFileEntry>> planned = await PlanAsync(files, limits.MaxSnapshotBytes, cancellationToken)
-                .ConfigureAwait(false);
+            PurgeExpiredCore(cancellationToken);
+            OperationResult<List<SnapshotFileEntry>> planned = Plan(files, cancellationToken);
             if (!planned.Success)
             {
                 return planned.FailAs<ConfigSnapshotSummary>();
@@ -147,11 +147,11 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 total,
                 planned.Value!);
             string staging = Path.Combine(_directory, ".staging-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(staging);
             string? backup = null;
             bool committed = false;
             try
             {
+                Directory.CreateDirectory(staging);
                 OperationResult<List<SnapshotFileEntry>> copied = await CopyEntriesAsync(
                     staging,
                     planned.Value!,
@@ -170,7 +170,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 WriteManifest(Path.Combine(staging, ManifestName), manifest);
                 if (replacing)
                 {
-                    backup = Path.Combine(_directory, ".replacing-" + Guid.NewGuid().ToString("N"));
+                    backup = ReplacingBackupDirectory(name);
                     Directory.Move(finalDirectory, backup);
                 }
 
@@ -214,20 +214,21 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
         finally
         {
-            _gate.Release();
+            Exit();
         }
     }
 
     public OperationResult<IReadOnlyList<ConfigSnapshotSummary>> List()
     {
-        _gate.Wait();
+        Enter();
         try
         {
-            PurgeExpiredCore();
+            PurgeExpiredCore(CancellationToken.None);
+            DateTimeOffset now = _time.GetUtcNow();
             List<ConfigSnapshotSummary> summaries = [];
             foreach (string directory in SnapshotDirectories())
             {
-                if (TryReadManifest(directory, out ConfigSnapshotManifest? manifest, out _))
+                if (TryReadActiveManifest(directory, now, out ConfigSnapshotManifest? manifest))
                 {
                     summaries.Add(manifest!.ToSummary());
                 }
@@ -242,7 +243,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
         finally
         {
-            _gate.Release();
+            Exit();
         }
     }
 
@@ -253,9 +254,10 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             return Fail<ConfigSnapshotSummary>("invalid_name", nameError!);
         }
 
-        _gate.Wait();
+        Enter();
         try
         {
+            RecoverReplacingBackups(CancellationToken.None);
             string directory = SnapshotDirectory(name);
             if (!Directory.Exists(directory))
             {
@@ -280,13 +282,26 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
         finally
         {
-            _gate.Release();
+            Exit();
         }
     }
 
     public async Task<OperationResult<ConfigSnapshotDiffResult>> DiffAsync(string name, CancellationToken cancellationToken)
     {
-        OperationResult<ConfigSnapshotManifest> loaded = LoadForUse(name);
+        await EnterAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await DiffCoreAsync(name, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Exit();
+        }
+    }
+
+    private async Task<OperationResult<ConfigSnapshotDiffResult>> DiffCoreAsync(string name, CancellationToken cancellationToken)
+    {
+        OperationResult<ConfigSnapshotManifest> loaded = LoadForUseCore(name, cancellationToken);
         if (!loaded.Success)
         {
             return loaded.FailAs<ConfigSnapshotDiffResult>();
@@ -297,7 +312,13 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         foreach (SnapshotFileEntry entry in loaded.Value!.Files)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            OperationResult<LiveFile> live = await ReadLiveAsync(entry.FullPath, cancellationToken).ConfigureAwait(false);
+            OperationResult<string> allowed = AuthorizeLiveRead(entry);
+            if (!allowed.Success)
+            {
+                return allowed.FailAs<ConfigSnapshotDiffResult>();
+            }
+
+            OperationResult<LiveFile> live = await ReadLiveAsync(allowed.Value!, cancellationToken).ConfigureAwait(false);
             if (!live.Success)
             {
                 return live.FailAs<ConfigSnapshotDiffResult>();
@@ -328,7 +349,34 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         bool verify,
         CancellationToken cancellationToken)
     {
-        OperationResult<ConfigSnapshotManifest> loaded = LoadForUse(name);
+        await EnterAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await RestoreCoreAsync(
+                name,
+                paths,
+                expectedCurrentHashes,
+                force,
+                restorePermissions,
+                verify,
+                cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Exit();
+        }
+    }
+
+    private async Task<OperationResult<ConfigSnapshotRestoreResult>> RestoreCoreAsync(
+        string name,
+        IReadOnlyList<string>? paths,
+        IReadOnlyDictionary<string, string>? expectedCurrentHashes,
+        bool force,
+        bool restorePermissions,
+        bool verify,
+        CancellationToken cancellationToken)
+    {
+        OperationResult<ConfigSnapshotManifest> loaded = LoadForUseCore(name, cancellationToken);
         if (!loaded.Success)
         {
             return loaded.FailAs<ConfigSnapshotRestoreResult>();
@@ -384,20 +432,50 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     /// <summary>Removes snapshots whose lifetime has elapsed. Returns how many were removed.</summary>
     public int PurgeExpired()
     {
-        _gate.Wait();
+        Enter();
         try
         {
-            return PurgeExpiredCore();
+            return PurgeExpiredCore(CancellationToken.None);
         }
         finally
         {
-            _gate.Release();
+            Exit();
+        }
+    }
+
+    /// <summary>Removes expired snapshots. Waiting for the gate and the walk both honor cancellation.</summary>
+    public async Task<int> PurgeExpiredAsync(CancellationToken cancellationToken)
+    {
+        await EnterAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return PurgeExpiredCore(cancellationToken);
+        }
+        finally
+        {
+            Exit();
         }
     }
 
     public override void Dispose()
     {
-        _gate.Dispose();
+        if (_shuttingDown)
+        {
+            base.Dispose();
+            return;
+        }
+
+        _shuttingDown = true;
+        try
+        {
+            _gate.Wait();
+            _gate.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+            // A concurrent dispose already released the gate.
+        }
+
         base.Dispose();
     }
 
@@ -405,28 +483,30 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     {
         try
         {
-            PurgeExpired();
+            await PurgeExpiredAsync(stoppingToken).ConfigureAwait(false);
             using PeriodicTimer timer = new(TimeSpan.FromMinutes(5));
             while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
             {
-                PurgeExpired();
+                await PurgeExpiredAsync(stoppingToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
         {
             // Host is stopping.
         }
+        catch (ObjectDisposedException)
+        {
+            // Host is stopping.
+        }
     }
 
-    private async Task<OperationResult<List<SnapshotFileEntry>>> PlanAsync(
+    private OperationResult<List<SnapshotFileEntry>> Plan(
         IReadOnlyList<string> files,
-        long maxBytes,
         CancellationToken cancellationToken)
     {
         List<SnapshotFileEntry> planned = [];
         HashSet<string> requested = new(PathComparer);
         HashSet<string> fullPaths = new(PathComparer);
-        long total = 0;
         int index = 0;
         foreach (string file in files)
         {
@@ -459,53 +539,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             }
 
             index++;
-            if (!resolved.Exists)
-            {
-                planned.Add(new SnapshotFileEntry(file, resolved.FullPath, false, null, 0, null, null, null, null));
-                continue;
-            }
-
-            long length;
-            try
-            {
-                length = new FileInfo(resolved.FullPath).Length;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                return Fail<List<SnapshotFileEntry>>("io_error", $"Could not read '{resolved.FullPath}'.");
-            }
-
-            if (total > maxBytes - length)
-            {
-                return Fail<List<SnapshotFileEntry>>(
-                    "snapshot_too_large",
-                    $"Snapshot bytes would exceed the {maxBytes} byte limit.");
-            }
-
-            total += length;
-            string? attributes = null;
-            DateTimeOffset? written = null;
-            try
-            {
-                FileInfo info = new(resolved.FullPath);
-                attributes = info.Attributes.ToString();
-                written = new DateTimeOffset(DateTime.SpecifyKind(info.LastWriteTimeUtc, DateTimeKind.Utc));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                return Fail<List<SnapshotFileEntry>>("io_error", $"Could not read '{resolved.FullPath}'.");
-            }
-
-            planned.Add(new SnapshotFileEntry(
-                file,
-                resolved.FullPath,
-                true,
-                null,
-                length,
-                attributes,
-                written,
-                _acl.ReadSddl(resolved.FullPath),
-                BlobFileName(index)));
+            planned.Add(resolved.Exists
+                ? new SnapshotFileEntry(file, resolved.FullPath, true, null, 0, null, null, null, BlobFileName(index))
+                : new SnapshotFileEntry(file, resolved.FullPath, false, null, 0, null, null, null, null));
         }
 
         return OperationResult<List<SnapshotFileEntry>>.Ok(planned);
@@ -521,25 +557,90 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         long total = 0;
         foreach (SnapshotFileEntry entry in planned)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!entry.Existed)
             {
                 copied.Add(entry);
                 continue;
             }
 
-            string blob = Path.Combine(staging, entry.BlobName!);
-            OperationResult<HashedFile> hashed = await CopyExactAsync(entry.FullPath, blob, maxBytes - total, cancellationToken)
-                .ConfigureAwait(false);
-            if (!hashed.Success)
+            OperationResult<SnapshotFileEntry> captured = await CaptureEntryAsync(
+                staging,
+                entry,
+                maxBytes - total,
+                cancellationToken).ConfigureAwait(false);
+            if (!captured.Success)
             {
-                return hashed.FailAs<List<SnapshotFileEntry>>();
+                return captured.FailAs<List<SnapshotFileEntry>>();
             }
 
-            total += hashed.Value!.Length;
-            copied.Add(entry with { Sha256 = hashed.Value.Sha256, Length = hashed.Value.Length });
+            total += captured.Value!.Length;
+            copied.Add(captured.Value);
         }
 
         return OperationResult<List<SnapshotFileEntry>>.Ok(copied);
+    }
+
+    private async Task<OperationResult<SnapshotFileEntry>> CaptureEntryAsync(
+        string staging,
+        SnapshotFileEntry entry,
+        long room,
+        CancellationToken cancellationToken)
+    {
+        string blob = Path.Combine(staging, entry.BlobName!);
+        for (int attempt = 1; attempt <= 2; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            TryDeleteFile(blob);
+            if (!TryReadCaptureStamp(entry.FullPath, out CaptureStamp before, out string? error))
+            {
+                return Fail<SnapshotFileEntry>("io_error", error!);
+            }
+
+            if (before.Length > room)
+            {
+                return Fail<SnapshotFileEntry>(
+                    "snapshot_too_large",
+                    "Snapshot bytes would exceed the configured limit.");
+            }
+
+            string? sddl = _acl.ReadSddl(entry.FullPath);
+            OperationResult<HashedFile> copied = await CopyExactAsync(entry.FullPath, blob, room, cancellationToken)
+                .ConfigureAwait(false);
+            if (!copied.Success)
+            {
+                TryDeleteFile(blob);
+                return copied.FailAs<SnapshotFileEntry>();
+            }
+
+            if (!TryReadCaptureStamp(entry.FullPath, out CaptureStamp after, out error))
+            {
+                TryDeleteFile(blob);
+                return Fail<SnapshotFileEntry>("io_error", error!);
+            }
+
+            HashedFile hashed = copied.Value!;
+            bool stable = before.Length == after.Length &&
+                          before.LastWriteUtc == after.LastWriteUtc &&
+                          hashed.Length == before.Length;
+            if (stable)
+            {
+                return OperationResult<SnapshotFileEntry>.Ok(entry with
+                {
+                    Sha256 = hashed.Sha256,
+                    Length = hashed.Length,
+                    Attributes = before.Attributes,
+                    LastWriteUtc = before.LastWriteUtc,
+                    Sddl = sddl
+                });
+            }
+
+            TryDeleteFile(blob);
+        }
+
+        return Fail<SnapshotFileEntry>(
+            "file_changed_during_capture",
+            $"'{entry.FullPath}' changed while it was being copied.");
     }
 
     private static async Task<OperationResult<HashedFile>> CopyExactAsync(
@@ -596,7 +697,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         {
             status = "deleted";
         }
-        else if (!entry.Existed && live.Exists)
+        else if (!entry.Existed && (live.Exists || live.IsDirectory))
         {
             status = "created";
         }
@@ -652,11 +753,17 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
 
         LiveFile live = liveResult.Value!;
-        if (live.IsDirectory || IsReparse(entry.FullPath))
+        if (IsReparse(entry.FullPath) || (live.IsDirectory && entry.Existed))
         {
             return Item(entry, "failed", false, false, null, $"Refusing to replace '{entry.FullPath}'.", []);
         }
 
+        if (!entry.Existed && live.IsDirectory)
+        {
+            return await FinishAsync(entry, "failed", false, null, verify, cancellationToken).ConfigureAwait(false);
+        }
+
+        bool guard = expectedCurrentHashes is not null && !force;
         if (expectedCurrentHashes is not null)
         {
             string? expected = LookupExpected(expectedCurrentHashes, entry);
@@ -671,6 +778,8 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             }
         }
 
+        bool clearedReadOnly = false;
+        bool committed = false;
         try
         {
             if (!entry.Existed)
@@ -680,8 +789,21 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     return await FinishAsync(entry, "unchanged", false, null, verify, cancellationToken).ConfigureAwait(false);
                 }
 
-                ClearReadOnly(entry.FullPath);
+                if (guard)
+                {
+                    ConfigSnapshotRestoreItem? conflict = await ConfirmLiveTokenAsync(
+                        entry,
+                        expectedCurrentHashes!,
+                        cancellationToken).ConfigureAwait(false);
+                    if (conflict is not null)
+                    {
+                        return conflict;
+                    }
+                }
+
+                clearedReadOnly = ClearReadOnly(entry.FullPath);
                 File.Delete(entry.FullPath);
+                committed = true;
                 return await FinishAsync(entry, "deleted", false, null, verify, cancellationToken).ConfigureAwait(false);
             }
 
@@ -693,70 +815,101 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 return await FinishAsync(entry, "unchanged", false, live.Sha256, verify, cancellationToken).ConfigureAwait(false);
             }
 
-            bool permissionsRestored = false;
             if (!contentMatches)
             {
-                if (string.IsNullOrEmpty(entry.BlobName) || string.IsNullOrEmpty(entry.Sha256) || !IsSafeBlobName(entry.BlobName))
+                OperationResult<string> blob = await ValidateBlobAsync(snapshotDirectory, entry, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!blob.Success)
                 {
-                    return Item(entry, "failed", false, false, null, "Snapshot entry is missing its stored bytes.", []);
-                }
-
-                string blob = Path.Combine(snapshotDirectory, entry.BlobName);
-                if (!IsContained(blob))
-                {
-                    return Item(entry, "failed", false, false, null, "Snapshot blob escapes the snapshot directory.", []);
+                    return Item(entry, "failed", false, false, null, blob.Error, []);
                 }
 
                 if (live.Exists)
                 {
-                    ClearReadOnly(entry.FullPath);
+                    clearedReadOnly = ClearReadOnly(entry.FullPath);
                 }
 
-                await using FileStream stream = OpenRead(blob);
+                await using FileStream stream = OpenRead(blob.Value!);
                 OperationResult<DeployResult> deployed = await _deployer.DeployAsync(
                     stream,
                     new DeployRequest(entry.FullPath, Overwrite: true, ExpectedSha256: entry.Sha256),
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    guard
+                        ? async token =>
+                        {
+                            OperationResult<string> current = await ReadCommitTokenAsync(entry.FullPath, token)
+                                .ConfigureAwait(false);
+                            if (!current.Success)
+                            {
+                                throw new IOException(current.Error);
+                            }
+
+                            string? expected = LookupExpected(expectedCurrentHashes!, entry);
+                            if (expected is null)
+                            {
+                                return "Not listed in expectedCurrentHashes.";
+                            }
+
+                            return TokenEquals(expected, current.Value!)
+                                ? null
+                                : "Current content does not match expectedCurrentHashes.";
+                        }
+                        : null).ConfigureAwait(false);
                 if (!deployed.Success)
                 {
-                    return Item(entry, "failed", false, false, null, deployed.Error, []);
+                    string status = deployed.ErrorCode == "conflict" ? "conflict" : "failed";
+                    return Item(entry, status, false, false, live.Sha256, deployed.Error, []);
                 }
-            }
 
-            if (!TryApplyAttributes(entry.FullPath, entry.Attributes))
+                committed = true;
+            }
+            else
             {
-                return await FinishAsync(
-                    entry,
-                    "restored",
-                    false,
-                    entry.Sha256,
-                    verify,
-                    cancellationToken,
-                    attributeNote: true).ConfigureAwait(false);
+                committed = true;
             }
 
+            bool attributesOk = TryApplyAttributes(entry.FullPath, entry.Attributes);
+            bool permissionsRestored = false;
+            string? permissionNote = null;
             if (restorePermissions && !string.IsNullOrEmpty(entry.Sddl))
             {
-                permissionsRestored = _acl.TryApplySddl(entry.FullPath, entry.Sddl, out string? aclError);
-                if (!permissionsRestored)
+                try
                 {
-                    return await FinishAsync(
-                        entry,
-                        "restored",
-                        false,
-                        entry.Sha256,
-                        verify,
-                        cancellationToken,
-                        permissionNote: aclError).ConfigureAwait(false);
+                    permissionsRestored = _acl.TryApplySddl(entry.FullPath, entry.Sddl, out string? aclError);
+                    if (!permissionsRestored)
+                    {
+                        permissionNote = string.IsNullOrWhiteSpace(aclError)
+                            ? "Captured permissions could not be restored."
+                            : aclError;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    permissionsRestored = false;
+                    permissionNote = "Captured permissions could not be restored.";
                 }
             }
 
-            return await FinishAsync(entry, "restored", permissionsRestored, entry.Sha256, verify, cancellationToken)
-                .ConfigureAwait(false);
+            return await FinishAsync(
+                entry,
+                "restored",
+                permissionsRestored,
+                entry.Sha256,
+                verify,
+                cancellationToken,
+                attributeNote: !attributesOk,
+                permissionNote: permissionNote).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return Item(entry, "failed", false, false, null, "The file could not be restored.", []);
+        }
+        finally
+        {
+            if (clearedReadOnly && !committed && File.Exists(entry.FullPath))
+            {
+                RestoreReadOnly(entry.FullPath);
+            }
         }
     }
 
@@ -772,8 +925,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     {
         if (!verify)
         {
-            string? error = permissionNote ?? (attributeNote ? "Captured attributes could not be restored." : null);
-            return Item(entry, status, false, permissionsRestored, sha256, error, []);
+            return Item(entry, status, false, permissionsRestored, sha256, RestoreNote(attributeNote, permissionNote), []);
         }
 
         OperationResult<LiveFile> liveResult = await ReadLiveAsync(entry.FullPath, cancellationToken).ConfigureAwait(false);
@@ -808,12 +960,12 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 }
             }
         }
-        else if (live.Exists)
+        else if (live.Exists || live.IsDirectory)
         {
             differences.Add("existence");
         }
 
-        string? note = permissionNote ?? (attributeNote ? "Captured attributes could not be restored." : null);
+        string? note = RestoreNote(attributeNote, permissionNote);
         return Item(entry, status, differences.Count == 0, permissionsRestored, live.Sha256 ?? sha256, note, differences);
     }
 
@@ -850,13 +1002,26 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
     }
 
-    private int PurgeExpiredCore()
+    private int PurgeExpiredCore(CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        RecoverReplacingBackups(cancellationToken);
         int removed = 0;
         DateTimeOffset now = _time.GetUtcNow();
         foreach (string directory in SnapshotDirectories().ToArray())
         {
-            if (!TryReadManifest(directory, out ConfigSnapshotManifest? manifest, out _) || manifest!.ExpiresUtc > now)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!TryReadManifest(directory, out ConfigSnapshotManifest? manifest, out _))
+            {
+                continue;
+            }
+
+            if (manifest!.SnapshotVersion != ConfigSnapshotManifest.SupportedVersion)
+            {
+                continue;
+            }
+
+            if (manifest.ExpiresUtc > now)
             {
                 continue;
             }
@@ -872,6 +1037,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                      ? Directory.EnumerateDirectories(_directory, ".staging-*").ToArray()
                      : [])
         {
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 if (now - Directory.GetCreationTimeUtc(staging) > TimeSpan.FromHours(1))
@@ -888,43 +1054,40 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         return removed;
     }
 
-    private OperationResult<ConfigSnapshotManifest> LoadForUse(string name)
+    private OperationResult<ConfigSnapshotManifest> LoadForUseCore(string name, CancellationToken cancellationToken)
     {
         if (!TryValidateName(name, out string? nameError))
         {
             return Fail<ConfigSnapshotManifest>("invalid_name", nameError!);
         }
 
-        _gate.Wait();
-        try
+        PurgeExpiredCore(cancellationToken);
+        string directory = SnapshotDirectory(name);
+        if (!TryReadManifest(directory, out ConfigSnapshotManifest? manifest, out string? error))
         {
-            PurgeExpiredCore();
-            string directory = SnapshotDirectory(name);
-            if (!TryReadManifest(directory, out ConfigSnapshotManifest? manifest, out string? error))
-            {
-                return Fail<ConfigSnapshotManifest>(
-                    Directory.Exists(directory) ? "invalid_manifest" : "not_found",
-                    error ?? $"Snapshot '{name}' does not exist.");
-            }
-
-            if (manifest!.SnapshotVersion != ConfigSnapshotManifest.SupportedVersion)
-            {
-                return Fail<ConfigSnapshotManifest>(
-                    "unsupported_version",
-                    $"Snapshot '{name}' uses manifest version {manifest.SnapshotVersion}, which this build cannot read.");
-            }
-
-            if (manifest.Files is null)
-            {
-                return Fail<ConfigSnapshotManifest>("invalid_manifest", $"Snapshot '{name}' has no file list.");
-            }
-
-            return OperationResult<ConfigSnapshotManifest>.Ok(manifest);
+            return Fail<ConfigSnapshotManifest>(
+                Directory.Exists(directory) ? "invalid_manifest" : "not_found",
+                error ?? $"Snapshot '{name}' does not exist.");
         }
-        finally
+
+        if (manifest!.SnapshotVersion != ConfigSnapshotManifest.SupportedVersion)
         {
-            _gate.Release();
+            return Fail<ConfigSnapshotManifest>(
+                "unsupported_version",
+                $"Snapshot '{name}' uses manifest version {manifest.SnapshotVersion}, which this build cannot read.");
         }
+
+        if (manifest.Files is null)
+        {
+            return Fail<ConfigSnapshotManifest>("invalid_manifest", $"Snapshot '{name}' has no file list.");
+        }
+
+        if (manifest.ExpiresUtc <= _time.GetUtcNow())
+        {
+            return Fail<ConfigSnapshotManifest>("expired", $"Snapshot '{name}' has expired.");
+        }
+
+        return OperationResult<ConfigSnapshotManifest>.Ok(manifest);
     }
 
     private OperationResult<TargetFile> ResolveTarget(string requested)
@@ -1090,7 +1253,8 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 hashed.Sha256,
                 info.Attributes.ToString(),
                 _acl.ReadSddl(fullPath),
-                hashed.SmallBytes));
+                hashed.SmallBytes,
+                hashed.Length));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -1101,36 +1265,40 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     private static async Task<HashedFile> HashFileAsync(string path, CancellationToken cancellationToken)
     {
         await using FileStream stream = OpenRead(path);
-        if (stream.Length <= MaxTextDiffBytes)
-        {
-            byte[] bytes = new byte[stream.Length];
-            if (bytes.Length > 0)
-            {
-                await stream.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
-            }
+        return await HashStreamAsync(stream, cancellationToken).ConfigureAwait(false);
+    }
 
-            return new HashedFile(Convert.ToHexString(SHA256.HashData(bytes)), bytes.Length, bytes);
-        }
-
+    private static async Task<HashedFile> HashStreamAsync(Stream stream, CancellationToken cancellationToken)
+    {
         using IncrementalHash hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] buffer = new byte[81920];
+        using MemoryStream preview = new();
         long length = 0;
         int read;
         while ((read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
         {
             hasher.AppendData(buffer.AsSpan(0, read));
+            if (length < MaxTextDiffBytes)
+            {
+                long room = MaxTextDiffBytes - length;
+                int keep = (int)Math.Min((long)read, room);
+                preview.Write(buffer, 0, keep);
+            }
+
             length += read;
         }
 
-        return new HashedFile(Convert.ToHexString(hasher.GetHashAndReset()), length, null);
+        byte[]? small = length <= MaxTextDiffBytes ? preview.ToArray() : null;
+        return new HashedFile(Convert.ToHexString(hasher.GetHashAndReset()), length, small);
     }
 
     private int CountSnapshots()
     {
+        DateTimeOffset now = _time.GetUtcNow();
         int count = 0;
         foreach (string directory in SnapshotDirectories())
         {
-            if (TryReadManifest(directory, out _, out _))
+            if (TryReadActiveManifest(directory, now, out _))
             {
                 count++;
             }
@@ -1245,9 +1413,16 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
     private static OperationResult<List<SnapshotFileEntry>> Select(ConfigSnapshotManifest manifest, IReadOnlyList<string>? paths)
     {
-        if (paths is null || paths.Count == 0)
+        if (paths is null)
         {
             return OperationResult<List<SnapshotFileEntry>>.Ok([.. manifest.Files]);
+        }
+
+        if (paths.Count == 0)
+        {
+            return Fail<List<SnapshotFileEntry>>(
+                "invalid_request",
+                "paths must be omitted for a full rollback, or list at least one path.");
         }
 
         List<SnapshotFileEntry> selected = [];
@@ -1390,19 +1565,44 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
     }
 
-    private static void ClearReadOnly(string path)
+    private static bool ClearReadOnly(string path)
     {
         try
         {
             FileAttributes attributes = File.GetAttributes(path);
-            if ((attributes & FileAttributes.ReadOnly) != 0)
+            if ((attributes & FileAttributes.ReadOnly) == 0)
             {
-                File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+                return false;
             }
+
+            File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
             // The deployer reports a locked or read-only target itself.
+            return false;
+        }
+    }
+
+    private static void RestoreReadOnly(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return;
+            }
+
+            FileAttributes attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReadOnly) == 0)
+            {
+                File.SetAttributes(path, attributes | FileAttributes.ReadOnly);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            // The original file is still protected by the restore error returned to the caller.
         }
     }
 
@@ -1550,6 +1750,284 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
     }
 
+    private async Task EnterAsync(CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_shuttingDown, this);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (_shuttingDown)
+        {
+            _gate.Release();
+            throw new ObjectDisposedException(GetType().Name);
+        }
+    }
+
+    private void Enter()
+    {
+        ObjectDisposedException.ThrowIf(_shuttingDown, this);
+        _gate.Wait();
+        if (_shuttingDown)
+        {
+            _gate.Release();
+            throw new ObjectDisposedException(GetType().Name);
+        }
+    }
+
+    private void Exit() => _gate.Release();
+
+    private bool TryReadActiveManifest(string directory, DateTimeOffset now, out ConfigSnapshotManifest? manifest)
+    {
+        if (!TryReadManifest(directory, out manifest, out _) ||
+            manifest!.SnapshotVersion != ConfigSnapshotManifest.SupportedVersion ||
+            manifest.ExpiresUtc <= now)
+        {
+            manifest = null;
+            return false;
+        }
+
+        return true;
+    }
+
+    private OperationResult<string> AuthorizeLiveRead(SnapshotFileEntry entry)
+    {
+        if (!LivePathStillAllowed(entry.FullPath, entry.FullPath))
+        {
+            return Fail<string>(
+                "path_not_allowed",
+                $"'{entry.FullPath}' is outside the roots that currently allow Read access.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(entry.RequestedPath) &&
+            !SamePath(entry.RequestedPath, entry.FullPath) &&
+            !LivePathStillAllowed(entry.RequestedPath, entry.FullPath))
+        {
+            return Fail<string>(
+                "path_not_allowed",
+                $"'{entry.RequestedPath}' is outside the roots that currently allow Read access.");
+        }
+
+        return OperationResult<string>.Ok(entry.FullPath);
+    }
+
+    private bool LivePathStillAllowed(string requested, string capturedFullPath)
+    {
+        PathCheck check = _roots.Resolve(requested, RootAccess.Read);
+        if (!check.Success || string.IsNullOrEmpty(check.FullPath) || !SamePath(check.FullPath, capturedFullPath))
+        {
+            return false;
+        }
+
+        check = FileAccessGuard.Validate(check);
+        return check.Success && !string.IsNullOrEmpty(check.FullPath) && SamePath(check.FullPath, capturedFullPath);
+    }
+
+    private void RecoverReplacingBackups(CancellationToken cancellationToken)
+    {
+        if (!Directory.Exists(_directory))
+        {
+            return;
+        }
+
+        foreach (string backup in Directory.EnumerateDirectories(_directory, ".replacing-*").ToArray())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!TryParseReplacingBackup(Path.GetFileName(backup), out string? name))
+            {
+                continue;
+            }
+
+            string target = SnapshotDirectory(name!);
+            bool backupValid = TryReadManifest(backup, out _, out _);
+            bool targetValid = Directory.Exists(target) && TryReadManifest(target, out _, out _);
+            if (targetValid)
+            {
+                TryDeleteTree(backup);
+                continue;
+            }
+
+            if (!backupValid)
+            {
+                continue;
+            }
+
+            try
+            {
+                if (Directory.Exists(target))
+                {
+                    string junk = Path.Combine(_directory, ".staging-" + Guid.NewGuid().ToString("N"));
+                    Directory.Move(target, junk);
+                    TryDeleteTree(junk);
+                }
+
+                if (!Directory.Exists(target))
+                {
+                    Directory.Move(backup, target);
+                    _logger?.LogInformation(
+                        "Restored configuration snapshot {Name} from an interrupted replace",
+                        name);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger?.LogWarning("Could not restore configuration snapshot {Name} from an interrupted replace", name);
+            }
+        }
+    }
+
+    private string ReplacingBackupDirectory(string name) =>
+        Path.Combine(_directory, ".replacing-" + name + "-" + Guid.NewGuid().ToString("N"));
+
+    private static bool TryParseReplacingBackup(string fileName, out string? name)
+    {
+        name = null;
+        Match match = ReplacingBackupPattern().Match(fileName);
+        if (!match.Success || !TryValidateName(match.Groups["name"].Value, out _))
+        {
+            return false;
+        }
+
+        name = match.Groups["name"].Value;
+        return true;
+    }
+
+    private static bool TryReadCaptureStamp(string path, out CaptureStamp stamp, out string? error)
+    {
+        stamp = default;
+        error = null;
+        try
+        {
+            FileInfo info = new(path);
+            info.Refresh();
+            stamp = new CaptureStamp(
+                info.Length,
+                new DateTimeOffset(DateTime.SpecifyKind(info.LastWriteTimeUtc, DateTimeKind.Utc)),
+                info.Attributes.ToString());
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = $"Could not read '{path}'.";
+            return false;
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private async Task<OperationResult<string>> ValidateBlobAsync(
+        string snapshotDirectory,
+        SnapshotFileEntry entry,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(entry.BlobName) || string.IsNullOrEmpty(entry.Sha256) || !IsSafeBlobName(entry.BlobName))
+        {
+            return Fail<string>("invalid_manifest", "Snapshot entry is missing its stored bytes.");
+        }
+
+        string blob = Path.Combine(snapshotDirectory, entry.BlobName);
+        if (!IsContained(blob) || !File.Exists(blob))
+        {
+            return Fail<string>("invalid_manifest", "Snapshot blob is missing.");
+        }
+
+        try
+        {
+            HashedFile hashed = await HashFileAsync(blob, cancellationToken).ConfigureAwait(false);
+            if (!string.Equals(hashed.Sha256, entry.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                return Fail<string>("invalid_manifest", "Snapshot blob does not match its manifest.");
+            }
+
+            return OperationResult<string>.Ok(blob);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Fail<string>("io_error", "Snapshot blob could not be read.");
+        }
+    }
+
+    private async Task<ConfigSnapshotRestoreItem?> ConfirmLiveTokenAsync(
+        SnapshotFileEntry entry,
+        IReadOnlyDictionary<string, string> expectedCurrentHashes,
+        CancellationToken cancellationToken)
+    {
+        OperationResult<string> token = await ReadCommitTokenAsync(entry.FullPath, cancellationToken).ConfigureAwait(false);
+        if (!token.Success)
+        {
+            return Item(entry, "failed", false, false, null, token.Error, []);
+        }
+
+        string? expected = LookupExpected(expectedCurrentHashes, entry);
+        if (expected is null)
+        {
+            return Item(entry, "conflict", false, false, null, "Not listed in expectedCurrentHashes.", []);
+        }
+
+        if (!TokenEquals(expected, token.Value!))
+        {
+            string? sha = token.Value!.Equals(AbsentToken, StringComparison.OrdinalIgnoreCase) ? null : token.Value;
+            return Item(entry, "conflict", false, false, sha, "Current content does not match expectedCurrentHashes.", []);
+        }
+
+        return null;
+    }
+
+    private async Task<OperationResult<string>> ReadCommitTokenAsync(string fullPath, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (IsReparse(fullPath))
+            {
+                return Fail<string>("reparse_point", $"Refusing reparse point '{fullPath}'.");
+            }
+
+            if (Directory.Exists(fullPath))
+            {
+                return Fail<string>("is_directory", $"Target is a directory: '{fullPath}'.");
+            }
+
+            if (!File.Exists(fullPath))
+            {
+                return OperationResult<string>.Ok(AbsentToken);
+            }
+
+            await using FileStream stream = new(
+                fullPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                81920,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+            HashedFile hashed = await HashStreamAsync(stream, cancellationToken).ConfigureAwait(false);
+            return OperationResult<string>.Ok(hashed.Sha256);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Fail<string>("io_error", $"Could not read '{fullPath}'.");
+        }
+    }
+
+    private static string? RestoreNote(bool attributeNote, string? permissionNote)
+    {
+        string? attributes = attributeNote ? "Captured attributes could not be restored." : null;
+        if (attributes is null)
+        {
+            return permissionNote;
+        }
+
+        return permissionNote is null ? attributes : attributes + " " + permissionNote;
+    }
+
     private static FileStream OpenRead(string path) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
 
@@ -1577,6 +2055,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     [GeneratedRegex(@"^(?<name>[A-Za-z][A-Za-z0-9_-]+):(?<rest>.*)$", RegexOptions.CultureInvariant | RegexOptions.Singleline)]
     private static partial Regex NamedRootPattern();
 
+    [GeneratedRegex(@"^\.replacing-(?<name>[A-Za-z0-9][A-Za-z0-9._-]{0,63})-(?<id>[0-9a-fA-F]{32})$", RegexOptions.CultureInvariant)]
+    private static partial Regex ReplacingBackupPattern();
+
     private sealed record TargetFile(string FullPath, bool Exists, bool IsDirectory);
 
     private sealed record HashedFile(string Sha256, long Length, byte[]? SmallBytes);
@@ -1587,5 +2068,8 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         string? Sha256,
         string? Attributes,
         string? Sddl,
-        byte[]? SmallBytes);
+        byte[]? SmallBytes,
+        long Length = 0);
+
+    private readonly record struct CaptureStamp(long Length, DateTimeOffset LastWriteUtc, string Attributes);
 }

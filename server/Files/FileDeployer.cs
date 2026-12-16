@@ -50,7 +50,8 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
     public async Task<OperationResult<DeployResult>> DeployAsync(
         Stream content,
         DeployRequest request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task<string?>>? confirmBeforeCommit = null)
     {
         string? expected = null;
         if (request.ExpectedSha256 is not null)
@@ -118,6 +119,12 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
                 return Fail("hash_mismatch", $"SHA-256 mismatch: expected {expected}, received {hash}. Nothing was written.");
             }
 
+            OperationResult<DeployResult>? rejected = await RejectIfChangedAsync().ConfigureAwait(false);
+            if (rejected is not null)
+            {
+                return rejected;
+            }
+
             existed = File.Exists(target);
             if (!existed)
             {
@@ -158,6 +165,12 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
                 logger?.LogInformation(ex, "Replace of {Target} failed; renaming the old file aside", target);
             }
 
+            rejected = await RejectIfChangedAsync().ConfigureAwait(false);
+            if (rejected is not null)
+            {
+                return rejected;
+            }
+
             return MoveAside(temp, target, size, hash);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -170,6 +183,17 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
             {
                 TryDelete(temp);
             }
+        }
+
+        async Task<OperationResult<DeployResult>?> RejectIfChangedAsync()
+        {
+            if (confirmBeforeCommit is null)
+            {
+                return null;
+            }
+
+            string? denial = await confirmBeforeCommit(cancellationToken).ConfigureAwait(false);
+            return denial is null ? null : Fail("conflict", denial);
         }
     }
 

@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 using ModelContextProtocol.Server;
 
@@ -249,21 +250,32 @@ public sealed class ConfigSnapshotsTests : IDisposable
     {
         CancellationToken cancellationToken = TestContext.Current.CancellationToken;
         Write("inside.txt", "inside\r\n"u8.ToArray());
-        ConfigSnapshotManager manager = Manager();
-        string parent = Directory.GetParent(_store)!.FullName;
+        string scratch = Directory.CreateTempSubdirectory("vestigo-snapshot-traversal-").FullName;
+        string store = Path.Combine(scratch, "store");
+        Directory.CreateDirectory(store);
+        try
+        {
+            ConfigSnapshotManager manager = Manager(store: store);
 
-        OperationResult<ConfigSnapshotSummary> traversal = await manager.CreateAsync(
-            "../bad",
-            [Alias("inside.txt")],
-            null,
-            false,
-            cancellationToken);
-        Assert.False(traversal.Success);
-        Assert.False(Directory.Exists(Path.Combine(parent, "bad")));
+            OperationResult<ConfigSnapshotSummary> traversal = await manager.CreateAsync(
+                "../bad",
+                [Alias("inside.txt")],
+                null,
+                false,
+                cancellationToken);
+            Assert.False(traversal.Success);
+            Assert.False(Directory.Exists(Path.Combine(scratch, "bad")));
+        }
+        finally
+        {
+            Delete(scratch);
+        }
+
+        ConfigSnapshotManager shared = Manager();
 
         string outside = Path.Combine(_outside, "secret.txt");
         File.WriteAllBytes(outside, "secret\r\n"u8.ToArray());
-        OperationResult<ConfigSnapshotSummary> escaped = await manager.CreateAsync(
+        OperationResult<ConfigSnapshotSummary> escaped = await shared.CreateAsync(
             "escaped",
             [outside],
             null,
@@ -392,7 +404,130 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Assert.Null(ModuleRegistry.GetPrivilegedModuleWarning(enabled));
     }
 
-    private ConfigSnapshotManager Manager(VestigoOptions? options = null)
+    [Fact]
+    public async Task Recovery_RestoresInterruptedReplacingBackup()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        byte[] original = "previous\r\n"u8.ToArray();
+        string path = Write("keep.txt", original);
+        ConfigSnapshotManager manager = Manager();
+        Ok(await manager.CreateAsync("keep", [Alias("keep.txt")], null, false, cancellationToken));
+
+        string snapshot = Path.Combine(_store, "keep");
+        string backup = Path.Combine(_store, ".replacing-keep-" + Guid.NewGuid().ToString("N"));
+        Directory.Move(snapshot, backup);
+        Assert.False(Directory.Exists(snapshot));
+
+        ConfigSnapshotManager recovered = Manager();
+        ConfigSnapshotSummary listed = Assert.Single(Ok(recovered.List()));
+        Assert.Equal("keep", listed.Name);
+        Assert.True(Directory.Exists(snapshot));
+        Assert.False(Directory.Exists(backup));
+
+        File.WriteAllBytes(path, "changed\r\n"u8.ToArray());
+        ConfigSnapshotRestoreResult restored = Ok(await recovered.RestoreAsync(
+            "keep",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken));
+        AssertVerified(restored, "keep.txt", "restored");
+        Assert.Equal(original, File.ReadAllBytes(path));
+    }
+
+    [Fact]
+    public async Task Diff_DeniesLiveReadWhenCapturedRootIsRemoved()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        Write("secret.txt", "secret\r\n"u8.ToArray());
+        ConfigSnapshotManager manager = Manager();
+        Ok(await manager.CreateAsync("rooted", [Alias("secret.txt")], null, false, cancellationToken));
+
+        ConfigSnapshotManager narrowed = Manager(new VestigoOptions());
+        OperationResult<ConfigSnapshotDiffResult> diff = await narrowed.DiffAsync("rooted", cancellationToken);
+        Assert.False(diff.Success);
+        Assert.Equal("path_not_allowed", diff.ErrorCode);
+    }
+
+    [Fact]
+    public async Task Restore_AbsentEntry_IsNotVerifiedWhenDirectoryOccupiesThePath()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        string path = Path.Combine(_root, "missing.txt");
+        ConfigSnapshotManager manager = Manager();
+        Ok(await manager.CreateAsync("absent-dir", [Alias("missing.txt")], null, false, cancellationToken));
+        Directory.CreateDirectory(path);
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "absent-dir",
+            [Alias("missing.txt")],
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "missing.txt");
+        Assert.False(item.Verified);
+        Assert.Contains("existence", item.Differences);
+        Assert.True(Directory.Exists(path));
+    }
+
+    [Fact]
+    public async Task UnknownManifestVersion_IsNotExpiredAndLoadFailsClosed()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        _clock.UtcNow = new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero);
+        Write("future.txt", "future\r\n"u8.ToArray());
+        ConfigSnapshotManager manager = Manager();
+        Ok(await manager.CreateAsync("future", [Alias("future.txt")], ttlMinutes: 1, overwrite: false, cancellationToken));
+
+        string manifestPath = Path.Combine(_store, "future", "manifest.json");
+        JsonSerializerOptions json = new(JsonSerializerDefaults.Web);
+        ConfigSnapshotManifest manifest = JsonSerializer.Deserialize<ConfigSnapshotManifest>(File.ReadAllText(manifestPath), json)!;
+        manifest = manifest with
+        {
+            SnapshotVersion = 999,
+            ExpiresUtc = _clock.UtcNow.AddMinutes(-5)
+        };
+        File.WriteAllText(manifestPath, JsonSerializer.Serialize(manifest, json) + "\n");
+
+        _clock.Advance(TimeSpan.FromHours(2));
+        Assert.Equal(0, manager.PurgeExpired());
+        Assert.True(Directory.Exists(Path.Combine(_store, "future")));
+        Assert.Empty(Ok(manager.List()));
+
+        OperationResult<ConfigSnapshotDiffResult> diff = await manager.DiffAsync("future", cancellationToken);
+        Assert.False(diff.Success);
+        Assert.Equal("unsupported_version", diff.ErrorCode);
+    }
+
+    [Fact]
+    public async Task Restore_RejectsExplicitEmptyPathSelection()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        byte[] edited = "changed\r\n"u8.ToArray();
+        string path = Write("keep.txt", "original\r\n"u8.ToArray());
+        ConfigSnapshotManager manager = Manager();
+        Ok(await manager.CreateAsync("selection", [Alias("keep.txt")], null, false, cancellationToken));
+        File.WriteAllBytes(path, edited);
+
+        OperationResult<ConfigSnapshotRestoreResult> rejected = await manager.RestoreAsync(
+            "selection",
+            [],
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken);
+        Assert.False(rejected.Success);
+        Assert.Equal("invalid_request", rejected.ErrorCode);
+        Assert.Equal(edited, File.ReadAllBytes(path));
+    }
+
+    private ConfigSnapshotManager Manager(VestigoOptions? options = null, string? store = null)
     {
         VestigoOptions resolved = options ?? Options(RootAccess.Read | RootAccess.Write);
         return new ConfigSnapshotManager(
@@ -400,7 +535,7 @@ public sealed class ConfigSnapshotsTests : IDisposable
             new RootPolicy(resolved),
             new FileDeployer(new FakeRebootScheduler()),
             _acl,
-            _store,
+            store ?? _store,
             _clock);
     }
 

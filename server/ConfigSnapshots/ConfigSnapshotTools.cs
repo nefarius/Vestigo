@@ -39,7 +39,7 @@ public sealed class ConfigSnapshotTools(ConfigSnapshotManager snapshots)
     [Description("Writes snapshot bytes back through the file deployer. An entry that was absent is deleted when the live file exists. expectedCurrentHashes (SHA-256 or absent), keyed by the requested path or the full path, leaves a file untouched when the live hash does not match unless force is true. A selected file omitted from a non-empty map conflicts. An omitted or empty map is a normal rollback. restorePermissions reapplies the captured security descriptor. verify re-reads bytes and permissions.")]
     public Task<OperationResult<ConfigSnapshotRestoreResult>> RestoreConfigSnapshot(
         [Description("Snapshot name.")] string name,
-        [Description("Requested or full paths to roll back. Omit to roll back every entry.")] string[]? paths = null,
+        [Description("Requested or full paths to roll back. Omit to roll back every entry. An empty list is rejected.")] string[]? paths = null,
         [Description("Expected live SHA-256, or absent when the file should be missing, keyed by requested or full path.")] Dictionary<string, string>? expectedCurrentHashes = null,
         [Description("Restore even when the live hash does not match expectedCurrentHashes.")] bool force = false,
         [Description("Reapply the security descriptor captured with the snapshot.")] bool restorePermissions = false,

@@ -1596,7 +1596,7 @@ Writes snapshot bytes back through the file deployer. An entry that was absent i
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `name` | `string` | yes |  | Snapshot name. |
-| `paths` | `string[]` | no | `null` | Requested or full paths to roll back. Omit to roll back every entry. |
+| `paths` | `string[]` | no | `null` | Requested or full paths to roll back. Omit to roll back every entry. An empty list is rejected. |
 | `expectedCurrentHashes` | `Dictionary<string, string>` | no | `null` | Expected live SHA-256, or absent when the file should be missing, keyed by requested or full path. |
 | `force` | `bool` | no | `false` | Restore even when the live hash does not match expectedCurrentHashes. |
 | `restorePermissions` | `bool` | no | `false` | Reapply the security descriptor captured with the snapshot. |
