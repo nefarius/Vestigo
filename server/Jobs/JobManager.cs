@@ -846,6 +846,11 @@ public sealed class JobManager : BackgroundService
         // finished stays false so the caller polls once more and cannot miss the tail.
         bool finished = entry.State != JobState.Running;
         List<SpoolSpan> spans = SpansFor(entry.Context, stream, flushIncompleteUtf8: finished);
+        if (spans.Any(span => !File.Exists(span.Path)))
+        {
+            return OperationResult<JobOutputPage>.Fail("job_output_expired", $"Output for job '{entry.Id}' is no longer on disk.");
+        }
+
         long total = 0;
         foreach (SpoolSpan span in spans)
         {

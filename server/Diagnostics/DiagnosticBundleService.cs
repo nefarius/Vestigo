@@ -574,7 +574,16 @@ public sealed class DiagnosticBundleService
                 return;
             }
 
-            if (!page.Success || page.Value is null || page.Value.Text.Length == 0)
+            if (!page.Success)
+            {
+                string reason = string.IsNullOrWhiteSpace(page.ErrorCode) || page.ErrorCode == "job_not_found"
+                    ? "job_output_expired"
+                    : page.ErrorCode;
+                items.Add(Item(outputPath, "job", "failed", 0, null, 0, reason));
+                return;
+            }
+
+            if (page.Value is null || page.Value.Text.Length == 0)
             {
                 break;
             }
