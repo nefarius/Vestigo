@@ -944,6 +944,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 }
 
                 bool protectStage = restorePermissions && !string.IsNullOrEmpty(entry.Sddl);
+                bool targetRestricted = false;
                 await using FileStream stream = OpenRead(blob.Value!);
                 OperationResult<DeployResult> deployed = await _deployer.DeployAsync(
                     stream,
@@ -997,8 +998,15 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                             if (File.Exists(entry.FullPath) && !SddlEqual(entry.Sddl, _acl.ReadSddl(entry.FullPath)))
                             {
                                 // Restrict an existing target before ReplaceFileW so the replacement never
-                                // inherits a widened live ACL while awaiting post-replace SDDL application.
-                                _acl.TryApplyPrivateProtection(entry.FullPath);
+                                // inherits a widened live ACL. Failure stops the commit; a later deploy
+                                // failure restores the ACL observed at the start of this restore.
+                                if (!_acl.TryApplyPrivateProtection(entry.FullPath))
+                                {
+                                    return Task.FromResult<string?>(
+                                        "The existing file could not be restricted before replacement.");
+                                }
+
+                                targetRestricted = true;
                             }
 
                             stagedPermissionsApplied = true;
@@ -1008,8 +1016,16 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     beforeCleanupStagedFile: protectStage ? path => _acl.TryApplyPrivateProtection(path) : null).ConfigureAwait(false);
                 if (!deployed.Success)
                 {
+                    string? error = deployed.Error;
+                    if (targetRestricted && !TryRestoreObservedSddl(entry.FullPath, live.Sddl))
+                    {
+                        error = string.IsNullOrWhiteSpace(error)
+                            ? "The existing file's permissions were narrowed and could not be restored."
+                            : error + " The existing file's permissions were narrowed and could not be restored.";
+                    }
+
                     string status = deployed.ErrorCode == "conflict" ? "conflict" : "failed";
-                    return Item(entry, status, false, false, live.Sha256, deployed.Error, []);
+                    return Item(entry, status, false, false, live.Sha256, error, []);
                 }
 
                 replacedExisting = deployed.Value!.ReplacedExisting;
@@ -2148,6 +2164,23 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         return Enum.TryParse(left, out FileAttributes leftFlags) &&
                Enum.TryParse(right, out FileAttributes rightFlags) &&
                (leftFlags & RestoredAttributes) == (rightFlags & RestoredAttributes);
+    }
+
+    private bool TryRestoreObservedSddl(string fullPath, string? sddl)
+    {
+        if (string.IsNullOrWhiteSpace(sddl))
+        {
+            return false;
+        }
+
+        try
+        {
+            return _acl.TryApplySddl(fullPath, sddl, out _);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     private static bool SddlEqual(string? left, string? right) =>

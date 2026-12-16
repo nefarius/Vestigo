@@ -942,6 +942,128 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Assert.Equal(capturedSddl, _acl.ReadSddl(file));
     }
 
+    [Fact]
+    public async Task Restore_WithRestorePermissions_FailsBeforeReplaceWhenLiveRestrictionFails()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using ConfigSnapshotManager manager = Manager();
+        Ok(await manager.CreateAsync(
+            "sec-restrict-fail",
+            [Alias("secret.txt")],
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        Write("secret.txt", "modified-secret"u8.ToArray());
+        _acl.Set("secret.txt", widenedSddl);
+        _acl.FailLivePrivateProtection = true;
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "sec-restrict-fail",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            verify: true,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("failed", item.Status);
+        Assert.Contains("could not be restricted", item.Error);
+        Assert.Equal("modified-secret", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
+        Assert.Equal(widenedSddl, _acl.ReadSddl(file));
+        Assert.Empty(Directory.GetFiles(_root, ".vestigo-upload-*"));
+    }
+
+    [Fact]
+    public async Task Restore_WithRestorePermissions_RestoresObservedAclWhenReplacementFails()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using ConfigSnapshotManager manager = Manager();
+        Ok(await manager.CreateAsync(
+            "sec-restrict-rollback",
+            [Alias("secret.txt")],
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        Write("secret.txt", "modified-secret"u8.ToArray());
+        _acl.Set("secret.txt", widenedSddl);
+
+        // Replace throws, and the target cannot be renamed aside, so deployment fails after the
+        // live ACL was narrowed. Linux does not honor FileShare.None as a rename lock.
+        string directory = Path.GetDirectoryName(file)!;
+        UnixFileMode directoryMode = OperatingSystem.IsWindows()
+            ? UnixFileMode.None
+            : File.GetUnixFileMode(directory);
+        FileStream? hold = null;
+        _acl.OnPrivateProtection = path =>
+        {
+            if (!string.Equals(Path.GetFileName(path), "secret.txt", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (OperatingSystem.IsWindows())
+            {
+                hold ??= new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+                return;
+            }
+
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        };
+
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        FileDeployer deployer = new(new FakeRebootScheduler())
+        {
+            ReplaceFile = (_, _) => throw new IOException("The process cannot access the file.")
+        };
+        using ConfigSnapshotManager failing = new(
+            options,
+            new RootPolicy(options),
+            deployer,
+            _acl,
+            _store,
+            _clock);
+
+        try
+        {
+            ConfigSnapshotRestoreResult restored = Ok(await failing.RestoreAsync(
+                "sec-restrict-rollback",
+                paths: null,
+                expectedCurrentHashes: null,
+                force: false,
+                verify: true,
+                restorePermissions: true,
+                cancellationToken: TestContext.Current.CancellationToken));
+
+            ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+            Assert.Equal("failed", item.Status);
+            Assert.Contains("locked", item.Error, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("could not be restored", item.Error);
+            Assert.Equal(widenedSddl, _acl.ReadSddl(file));
+            Assert.Contains(widenedSddl, _acl.Applied);
+        }
+        finally
+        {
+            hold?.Dispose();
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(directory, directoryMode);
+            }
+        }
+
+        Assert.Equal("modified-secret", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
+    }
+
     private ConfigSnapshotManager Manager(VestigoOptions? options = null, string? store = null)
     {
         VestigoOptions resolved = options ?? Options(RootAccess.Read | RootAccess.Write);
@@ -1196,7 +1318,11 @@ public sealed class ConfigSnapshotsTests : IDisposable
 
         public string? FailApplyError { get; set; }
 
+        public bool FailLivePrivateProtection { get; set; }
+
         public Action<string, string>? OnTryApplySddl { get; set; }
+
+        public Action<string>? OnPrivateProtection { get; set; }
 
         public void Set(string fileName, string? sddl) => _sddl[fileName] = sddl;
 
@@ -1231,6 +1357,18 @@ public sealed class ConfigSnapshotsTests : IDisposable
         public bool TryApplyPrivateProtection(string fullPath)
         {
             PrivateProtectedPaths.Add(fullPath);
+            OnPrivateProtection?.Invoke(fullPath);
+            if (FailLivePrivateProtection &&
+                !Path.GetFileName(fullPath).StartsWith(".vestigo-upload-", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (!Path.GetFileName(fullPath).StartsWith(".vestigo-upload-", StringComparison.OrdinalIgnoreCase))
+            {
+                _sddl[Path.GetFileName(fullPath)] = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+            }
+
             return true;
         }
     }
