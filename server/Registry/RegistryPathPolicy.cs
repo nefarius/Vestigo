@@ -71,7 +71,8 @@ public static class RegistryPathPolicy
     ///     Authorizes a registry value snapshot write. <paramref name="options" /> must allow snapshot restore and
     ///     list a write prefix. The built-in deny list, configured deny prefixes, and the
     ///     <c>CurrentControlSet</c>/<c>ControlSetNNN</c> alias are applied before the write allow list.
-    ///     <paramref name="consoleUser" /> is called only for an <c>HKCU</c> path.
+    ///     <paramref name="consoleUser" /> is called for an <c>HKCU</c> path, and for an <c>HKU</c> path when a
+    ///     deny or write-allow prefix uses <c>HKCU</c>. An <c>HKCU</c> deny that cannot be resolved fails closed.
     /// </summary>
     public static OperationResult<RegistryPathDecision> CheckWrite(
         string? rawPath,
@@ -93,27 +94,13 @@ public static class RegistryPathPolicy
                 "Registry snapshot restore requires WriteAllowedPrefixes.");
         }
 
-        string? consoleSid = null;
-        if (NeedsConsoleUser(rawPath))
+        OperationResult<string?> sid = ResolveConsoleSid(rawPath, options, consoleUser);
+        if (!sid.Success)
         {
-            if (consoleUser is null)
-            {
-                return OperationResult<RegistryPathDecision>.Fail(
-                    "no_interactive_session",
-                    "No user is logged on at the console.");
-            }
-
-            ConsoleUserLookup lookup = consoleUser();
-            if (string.IsNullOrWhiteSpace(lookup.Sid))
-            {
-                return OperationResult<RegistryPathDecision>.Fail(
-                    lookup.ErrorCode ?? "no_interactive_session",
-                    lookup.Error ?? "No user is logged on at the console.",
-                    lookup.Reason);
-            }
-
-            consoleSid = lookup.Sid;
+            return sid.FailAs<RegistryPathDecision>();
         }
+
+        string? consoleSid = sid.Value;
 
         OperationResult<RegistryPathDecision> canonical = Canonicalize(rawPath, consoleSid);
         if (!canonical.Success || canonical.Value is null)
@@ -136,6 +123,57 @@ public static class RegistryPathPolicy
         }
 
         return canonical;
+    }
+
+    /// <summary>
+    ///     Resolves the console SID when <paramref name="rawPath" /> is <c>HKCU</c>, or when it is <c>HKU</c> and a
+    ///     configured deny or write-allow prefix targets <c>HKCU</c>. A relevant <c>HKCU</c> deny whose SID cannot
+    ///     be resolved fails closed so the deny is not skipped. Policies with no <c>HKCU</c> prefix do not look up
+    ///     a console user.
+    /// </summary>
+    public static OperationResult<string?> ResolveConsoleSid(
+        string? rawPath,
+        RegistryOptions options,
+        Func<ConsoleUserLookup>? consoleUser)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        bool currentUser = NeedsConsoleUser(rawPath);
+        bool usersHive = IsUsersHive(rawPath);
+        bool policyUsesCurrentUser = options.DeniedPrefixes.Any(NeedsConsoleUser)
+            || options.WriteAllowedPrefixes.Any(NeedsConsoleUser);
+        if (!currentUser && !(usersHive && policyUsesCurrentUser))
+        {
+            return OperationResult<string?>.Ok(null);
+        }
+
+        bool denyNeedsUser = options.DeniedPrefixes.Any(NeedsConsoleUser);
+        if (consoleUser is null)
+        {
+            if (currentUser || (usersHive && denyNeedsUser))
+            {
+                return OperationResult<string?>.Fail(
+                    "no_interactive_session",
+                    "No user is logged on at the console.");
+            }
+
+            return OperationResult<string?>.Ok(null);
+        }
+
+        ConsoleUserLookup lookup = consoleUser();
+        if (string.IsNullOrWhiteSpace(lookup.Sid))
+        {
+            if (currentUser || (usersHive && denyNeedsUser))
+            {
+                return OperationResult<string?>.Fail(
+                    lookup.ErrorCode ?? "no_interactive_session",
+                    lookup.Error ?? "No user is logged on at the console.",
+                    lookup.Reason);
+            }
+
+            return OperationResult<string?>.Ok(null);
+        }
+
+        return OperationResult<string?>.Ok(lookup.Sid);
     }
 
     /// <summary>

@@ -155,7 +155,7 @@ Copies files inside a root with Read and Write access, and optionally registry v
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `name` | `string` | yes |  | Snapshot name: 1-64 characters, starting with a letter or digit, then letters, digits, '.', '_' or '-'. |
-| `files` | `string[]` | no | `null` | Files to capture, as root:relative\path or an absolute path inside a root with Read and Write access. Omit when registryValues is set. |
+| `files` | `string[]` | no | `null` | Files to capture, as root:relative\path or an absolute path inside a root with Read and Write access. Omit for a registry-only snapshot; supply both files and registryValues for a mixed snapshot. |
 | `ttlMinutes` | `int?` | no | `null` | Lifetime in minutes. Omit to use ConfigSnapshots:DefaultTtl. |
 | `overwrite` | `bool` | no | `false` | Replace an existing snapshot of the same name. |
 | `registryValues` | `RegistrySnapshotTarget[]` | no | `null` | Registry values to capture. View is 64 or 32. ValueName is empty for the key default. Each path must pass AllowSnapshotRestore and WriteAllowedPrefixes. |
@@ -1592,13 +1592,13 @@ Stops a service (waiting for Stopped) and starts it again (waiting for Running).
 
 ## `restore_config_snapshot`
 
-Writes snapshot bytes back through the file deployer and registry values back through the registry writer. An entry that was absent is deleted when the live file or value exists. A non-empty expectedCurrentHashes map (SHA-256 or absent), keyed by the requested or full file path or by canonical-or-requested registry path plus backslash plus value name, leaves an entry untouched when the live hash does not match unless force is true. A selected entry omitted from that map conflicts. An omitted or empty map is a normal rollback. Registry writes re-check AllowSnapshotRestore, WriteAllowedPrefixes, and the deny list, and refuse symbolic links. restorePermissions reapplies a captured file security descriptor. verify re-reads file bytes and permissions, or registry existence, type, and SHA-256.
+Writes snapshot bytes back through the file deployer and registry values back through the registry writer. An entry that was absent is deleted when the live file or value exists. A non-empty expectedCurrentHashes map (SHA-256 or absent), keyed by the requested or full file path or by registry keyPath::valueName (optional ::32 or ::64), leaves an entry untouched when the live hash does not match unless force is true. A view-qualified registry hash wins over an unqualified one. A legacy keyPath\valueName key is used only when it matches one value. A selected entry omitted from that map conflicts. An omitted or empty map is a normal rollback. The registry hash check is a pre-write read: RegSetValueExW and RegDeleteValueW have no compare-and-swap. Registry writes re-check AllowSnapshotRestore, WriteAllowedPrefixes, and the deny list, and refuse symbolic links. restorePermissions reapplies a captured file security descriptor. verify re-reads file bytes and permissions, or registry existence, type, and SHA-256. Inspect each item status: an earlier entry may already be restored when a later one conflicts or fails.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `name` | `string` | yes |  | Snapshot name. |
-| `paths` | `string[]` | no | `null` | Requested or full paths to roll back. Omit to roll back every entry. An empty list is rejected. |
-| `expectedCurrentHashes` | `Dictionary<string, string>` | no | `null` | Expected live SHA-256, or absent when the file should be missing, keyed by requested or full path. |
+| `paths` | `string[]` | no | `null` | Requested or full paths to roll back. A registry value is keyPath::valueName, with optional ::32 or ::64. A legacy keyPath\valueName selector is accepted only when it matches one value. Omit to roll back every entry. An empty list is rejected. |
+| `expectedCurrentHashes` | `Dictionary<string, string>` | no | `null` | Expected live SHA-256, or absent when the target should be missing, keyed by requested or full file path or by registry keyPath::valueName. |
 | `force` | `bool` | no | `false` | Restore even when the live hash does not match expectedCurrentHashes. |
 | `restorePermissions` | `bool` | no | `false` | Reapply the security descriptor captured with the snapshot. |
 | `verify` | `bool` | no | `true` | Re-read the live file and report whether bytes and permissions match the snapshot. |

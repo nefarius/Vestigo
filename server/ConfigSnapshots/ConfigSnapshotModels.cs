@@ -111,6 +111,7 @@ public sealed record ConfigSnapshotRestoreResult(
 ///     One restored path.
 ///     <see cref="Status" /> is <c>restored</c>, <c>deleted</c>, <c>unchanged</c>, <c>skipped</c>, <c>conflict</c>, or <c>failed</c>.
 ///     <see cref="Kind" /> is <c>file</c> or <c>registry</c>.
+///     <see cref="View" /> is <c>32</c> or <c>64</c> for a registry value and is omitted for a file.
 /// </summary>
 public sealed record ConfigSnapshotRestoreItem(
     string Kind,
@@ -122,4 +123,5 @@ public sealed record ConfigSnapshotRestoreItem(
     string? Sha256,
     string? Error,
     IReadOnlyList<string> Differences,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ValueName = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ValueName = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? View = null);

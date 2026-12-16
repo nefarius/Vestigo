@@ -265,6 +265,7 @@ public sealed partial class ConfigSnapshotManager
     private async Task<ConfigSnapshotRestoreItem> RestoreRegistryOneAsync(
         string snapshotDirectory,
         SnapshotRegistryEntry entry,
+        IReadOnlyList<SnapshotRegistryEntry> registryEntries,
         IReadOnlyDictionary<string, string>? expectedCurrentHashes,
         bool force,
         bool verify,
@@ -279,45 +280,55 @@ public sealed partial class ConfigSnapshotManager
             return RegistryItem(entry, "failed", false, null, decision.Error, []);
         }
 
+        if (!decision.Value.Canonical.Equals(entry.CanonicalPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return RegistryItem(
+                entry,
+                "failed",
+                false,
+                null,
+                "hkcu_identity_changed: the console user no longer matches the captured registry key.",
+                []);
+        }
+
         if (!TrySnapshotView(entry.View, out RegistryViewKind view, out _))
         {
             return RegistryItem(entry, "failed", false, null, "Snapshot registry view is not supported.", []);
         }
 
-        OperationResult<LiveRegistryValue> liveResult = ReadRegistry(view, decision.Value, entry.ValueName);
-        if (!liveResult.Success || liveResult.Value is null)
+        bool hashGuard = expectedCurrentHashes is not null && !force;
+        LiveRegistryValue? live = null;
+        if (hashGuard)
         {
-            return RegistryItem(entry, "failed", false, null, liveResult.Error, []);
-        }
-
-        LiveRegistryValue live = liveResult.Value;
-        if (expectedCurrentHashes is not null)
-        {
-            string? expected = LookupExpectedRegistry(expectedCurrentHashes, entry);
-            if (expected is null && !force)
+            ConfigSnapshotRestoreItem? blocked = GuardRegistryHash(
+                entry,
+                view,
+                decision.Value,
+                registryEntries,
+                expectedCurrentHashes!,
+                out live);
+            if (blocked is not null)
             {
-                return RegistryItem(entry, "conflict", false, live.Sha256, "Not listed in expectedCurrentHashes.", []);
-            }
-
-            if (expected is not null && !force && !TokenEquals(expected, LiveRegistryToken(live)))
-            {
-                return RegistryItem(entry, "conflict", false, live.Sha256, "Current content does not match expectedCurrentHashes.", []);
+                return blocked;
             }
         }
 
-        bool contentMatches = live.Exists && entry.Existed
-            && string.Equals(entry.ValueType, live.Type, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(entry.Sha256, live.Sha256, StringComparison.OrdinalIgnoreCase);
-        if (!entry.Existed && !live.Exists)
+        if (live is not null)
         {
-            return await FinishRegistryAsync(entry, view, decision.Value, "unchanged", null, verify, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        if (contentMatches)
-        {
-            return await FinishRegistryAsync(entry, view, decision.Value, "unchanged", live.Sha256, verify, cancellationToken)
-                .ConfigureAwait(false);
+            bool contentMatches = live.Exists && entry.Existed
+                && string.Equals(entry.ValueType, live.Type, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(entry.Sha256, live.Sha256, StringComparison.OrdinalIgnoreCase);
+            if ((!entry.Existed && !live.Exists) || contentMatches)
+            {
+                return await FinishRegistryAsync(
+                    entry,
+                    view,
+                    decision.Value,
+                    "unchanged",
+                    contentMatches ? live.Sha256 : null,
+                    verify,
+                    cancellationToken).ConfigureAwait(false);
+            }
         }
 
         if (_registryWriter is null)
@@ -328,6 +339,23 @@ public sealed partial class ConfigSnapshotManager
         OperationResult<bool> written;
         if (!entry.Existed)
         {
+            if (hashGuard)
+            {
+                // Pre-write check only. RegDeleteValueW has no compare-and-swap parameter.
+                ConfigSnapshotRestoreItem? raced = GuardRegistryHash(
+                    entry,
+                    view,
+                    decision.Value,
+                    registryEntries,
+                    expectedCurrentHashes!,
+                    out _);
+                if (raced is not null)
+                {
+                    return raced;
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
             written = _registryWriter.DeleteValue(view, decision.Value.Hive, decision.Value.SubKey, entry.ValueName);
             if (!written.Success)
             {
@@ -345,6 +373,23 @@ public sealed partial class ConfigSnapshotManager
             return RegistryItem(entry, "failed", false, null, payload.Error, []);
         }
 
+        if (hashGuard)
+        {
+            // Pre-write check only. RegSetValueExW has no compare-and-swap parameter.
+            ConfigSnapshotRestoreItem? raced = GuardRegistryHash(
+                entry,
+                view,
+                decision.Value,
+                registryEntries,
+                expectedCurrentHashes!,
+                out _);
+            if (raced is not null)
+            {
+                return raced;
+            }
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
         written = _registryWriter.SetValue(
             view,
             decision.Value.Hive,
@@ -359,6 +404,52 @@ public sealed partial class ConfigSnapshotManager
 
         return await FinishRegistryAsync(entry, view, decision.Value, "restored", entry.Sha256, verify, cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Reads the live value and returns a conflict when the required hash cannot be checked or does not match.
+    ///     Returns null when the guard passes. This is not an atomic compare-and-swap.
+    /// </summary>
+    private ConfigSnapshotRestoreItem? GuardRegistryHash(
+        SnapshotRegistryEntry entry,
+        RegistryViewKind view,
+        RegistryPathDecision decision,
+        IReadOnlyList<SnapshotRegistryEntry> registryEntries,
+        IReadOnlyDictionary<string, string> expectedCurrentHashes,
+        out LiveRegistryValue? live)
+    {
+        live = null;
+        OperationResult<LiveRegistryValue> liveResult = ReadRegistry(view, decision, entry.ValueName);
+        if (!liveResult.Success || liveResult.Value is null)
+        {
+            return RegistryItem(
+                entry,
+                "conflict",
+                false,
+                null,
+                liveResult.Error ?? "Current registry value could not be read.",
+                []);
+        }
+
+        live = liveResult.Value;
+        string? expected = LookupExpectedRegistry(expectedCurrentHashes, entry, registryEntries);
+        if (expected is null)
+        {
+            return RegistryItem(entry, "conflict", false, live.Sha256, "Not listed in expectedCurrentHashes.", []);
+        }
+
+        if (!TokenEquals(expected, LiveRegistryToken(live)))
+        {
+            return RegistryItem(
+                entry,
+                "conflict",
+                false,
+                live.Sha256,
+                "Current content does not match expectedCurrentHashes.",
+                []);
+        }
+
+        return null;
     }
 
     private async Task<ConfigSnapshotRestoreItem> FinishRegistryAsync(
@@ -413,16 +504,16 @@ public sealed partial class ConfigSnapshotManager
 
     private OperationResult<RegistryPathDecision> ResolveRegistryForRead(SnapshotRegistryEntry entry)
     {
-        string? consoleSid = SidFor(entry.RequestedPath);
-        if (RegistryPathPolicy.NeedsConsoleUser(entry.RequestedPath) && string.IsNullOrWhiteSpace(consoleSid))
+        OperationResult<string?> sid = RegistryPathPolicy.ResolveConsoleSid(
+            entry.RequestedPath,
+            _options.Registry,
+            ConsoleLookup());
+        if (!sid.Success)
         {
-            ConsoleUserLookup lookup = _registryStore!.LookupConsoleUser();
-            return OperationResult<RegistryPathDecision>.Fail(
-                lookup.ErrorCode ?? "no_interactive_session",
-                lookup.Error ?? "No user is logged on at the console.",
-                lookup.Reason);
+            return sid.FailAs<RegistryPathDecision>();
         }
 
+        string? consoleSid = sid.Value;
         OperationResult<RegistryPathDecision> canonical = RegistryPathPolicy.Canonicalize(entry.RequestedPath, consoleSid);
         if (!canonical.Success || canonical.Value is null)
         {
@@ -588,16 +679,6 @@ public sealed partial class ConfigSnapshotManager
     private Func<ConsoleUserLookup>? ConsoleLookup() =>
         _registryStore is null ? null : _registryStore.LookupConsoleUser;
 
-    private string? SidFor(string? path)
-    {
-        if (!RegistryPathPolicy.NeedsConsoleUser(path) || _registryStore is null)
-        {
-            return null;
-        }
-
-        return _registryStore.LookupConsoleUser().Sid;
-    }
-
     private static OperationResult<RegistryPathDecision> RefuseRegistryLinks(string logicalPath, string targetPath) =>
         OperationResult<RegistryPathDecision>.Fail(
             "symlink_refused",
@@ -630,42 +711,141 @@ public sealed partial class ConfigSnapshotManager
         _ => false
     };
 
-    private static string? LookupExpectedRegistry(IReadOnlyDictionary<string, string> expected, SnapshotRegistryEntry entry)
+    private static string? LookupExpectedRegistry(
+        IReadOnlyDictionary<string, string> expected,
+        SnapshotRegistryEntry entry,
+        IReadOnlyList<SnapshotRegistryEntry> entries)
     {
-        string requested = entry.RequestedPath + "\\" + entry.ValueName;
-        string canonical = entry.CanonicalPath + "\\" + entry.ValueName;
-        string requestedView = requested + "\\" + entry.View;
-        string canonicalView = canonical + "\\" + entry.View;
-        string? byCanonical = null;
-        string? byView = null;
+        string? viewRequested = null;
+        string? viewCanonical = null;
+        string? plainRequested = null;
+        string? plainCanonical = null;
         foreach ((string key, string value) in expected)
         {
-            if (string.Equals(key, requestedView, StringComparison.OrdinalIgnoreCase))
+            switch (RankExpectedKey(key, entry, entries))
             {
-                return value;
-            }
-
-            if (byView is null && string.Equals(key, canonicalView, StringComparison.OrdinalIgnoreCase))
-            {
-                byView = value;
-            }
-
-            if (string.Equals(key, requested, StringComparison.OrdinalIgnoreCase))
-            {
-                byCanonical ??= value;
-                if (byView is null)
-                {
-                    byView = value;
-                }
-            }
-
-            if (byCanonical is null && string.Equals(key, canonical, StringComparison.OrdinalIgnoreCase))
-            {
-                byCanonical = value;
+                case HashRank.ViewRequested when viewRequested is null:
+                    viewRequested = value;
+                    break;
+                case HashRank.ViewCanonical when viewCanonical is null:
+                    viewCanonical = value;
+                    break;
+                case HashRank.PlainRequested when plainRequested is null:
+                    plainRequested = value;
+                    break;
+                case HashRank.PlainCanonical when plainCanonical is null:
+                    plainCanonical = value;
+                    break;
             }
         }
 
-        return byView ?? byCanonical;
+        return viewRequested ?? viewCanonical ?? plainRequested ?? plainCanonical;
+    }
+
+    private static HashRank RankExpectedKey(
+        string key,
+        SnapshotRegistryEntry entry,
+        IReadOnlyList<SnapshotRegistryEntry> entries)
+    {
+        if (TryParseRegistrySelector(key, out string keyPath, out string valueName, out string? view))
+        {
+            if (!string.Equals(entry.ValueName, valueName, StringComparison.OrdinalIgnoreCase))
+            {
+                return HashRank.None;
+            }
+
+            if (view is not null && !string.Equals(entry.View, view, StringComparison.OrdinalIgnoreCase))
+            {
+                return HashRank.None;
+            }
+
+            bool requested = string.Equals(entry.RequestedPath, keyPath, StringComparison.OrdinalIgnoreCase);
+            bool canonical = string.Equals(entry.CanonicalPath, keyPath, StringComparison.OrdinalIgnoreCase);
+            if (!requested && !canonical)
+            {
+                return HashRank.None;
+            }
+
+            if (view is not null)
+            {
+                return requested ? HashRank.ViewRequested : HashRank.ViewCanonical;
+            }
+
+            return requested ? HashRank.PlainRequested : HashRank.PlainCanonical;
+        }
+
+        string requestedJoined = entry.RequestedPath + "\\" + entry.ValueName;
+        string canonicalJoined = entry.CanonicalPath + "\\" + entry.ValueName;
+        if (string.Equals(key, requestedJoined + "\\" + entry.View, StringComparison.OrdinalIgnoreCase)
+            && LegacyJoinedIsUnique(requestedJoined, entry.View, entries))
+        {
+            return HashRank.ViewRequested;
+        }
+
+        if (string.Equals(key, canonicalJoined + "\\" + entry.View, StringComparison.OrdinalIgnoreCase)
+            && LegacyJoinedIsUnique(canonicalJoined, entry.View, entries))
+        {
+            return HashRank.ViewCanonical;
+        }
+
+        if (string.Equals(key, requestedJoined, StringComparison.OrdinalIgnoreCase)
+            && LegacyJoinedIsUnique(requestedJoined, view: null, entries))
+        {
+            return HashRank.PlainRequested;
+        }
+
+        if (string.Equals(key, canonicalJoined, StringComparison.OrdinalIgnoreCase)
+            && LegacyJoinedIsUnique(canonicalJoined, view: null, entries))
+        {
+            return HashRank.PlainCanonical;
+        }
+
+        return HashRank.None;
+    }
+
+    private static bool LegacyJoinedIsUnique(string joined, string? view, IReadOnlyList<SnapshotRegistryEntry> entries)
+    {
+        string? path = null;
+        string? name = null;
+        foreach (SnapshotRegistryEntry candidate in entries)
+        {
+            string requested = candidate.RequestedPath + "\\" + candidate.ValueName;
+            string canonical = candidate.CanonicalPath + "\\" + candidate.ValueName;
+            if (!string.Equals(requested, joined, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(canonical, joined, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (view is not null && !string.Equals(candidate.View, view, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (path is null)
+            {
+                path = candidate.CanonicalPath;
+                name = candidate.ValueName;
+                continue;
+            }
+
+            if (!string.Equals(path, candidate.CanonicalPath, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(name, candidate.ValueName, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return path is not null;
+    }
+
+    private enum HashRank
+    {
+        None,
+        PlainCanonical,
+        PlainRequested,
+        ViewCanonical,
+        ViewRequested
     }
 
     private static string LiveRegistryToken(LiveRegistryValue live) =>
@@ -680,7 +860,7 @@ public sealed partial class ConfigSnapshotManager
         string? sha256,
         string? error,
         IReadOnlyList<string> differences) =>
-        new(RegistryKind, entry.RequestedPath, entry.CanonicalPath, status, verified, false, sha256, error, differences, entry.ValueName);
+        new(RegistryKind, entry.RequestedPath, entry.CanonicalPath, status, verified, false, sha256, error, differences, entry.ValueName, entry.View);
 
     private sealed record CapturedRegistry(SnapshotRegistryEntry Entry, byte[]? Data);
 

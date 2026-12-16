@@ -510,6 +510,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             items.Add(await RestoreRegistryOneAsync(
                 directory,
                 entry,
+                loaded.Value!.RegistryEntries,
                 guard ? expectedCurrentHashes : null,
                 force,
                 verify,
@@ -1582,17 +1583,47 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 }
             }
 
-            foreach (SnapshotRegistryEntry candidate in registry)
+            if (TryParseRegistrySelector(path, out string keyPath, out string valueName, out string? selectorView))
             {
-                if (!RegistryPathMatches(candidate, path))
+                foreach (SnapshotRegistryEntry candidate in registry)
                 {
-                    continue;
+                    if (!RegistrySelectorMatches(candidate, keyPath, valueName, selectorView))
+                    {
+                        continue;
+                    }
+
+                    matched = true;
+                    if (!values.Contains(candidate))
+                    {
+                        values.Add(candidate);
+                    }
+                }
+            }
+            else
+            {
+                List<SnapshotRegistryEntry> legacy = [];
+                foreach (SnapshotRegistryEntry candidate in registry)
+                {
+                    if (RegistryPathMatches(candidate, path))
+                    {
+                        legacy.Add(candidate);
+                    }
                 }
 
-                matched = true;
-                if (!values.Contains(candidate))
+                if (LegacySelectorIsAmbiguous(path, legacy))
                 {
-                    values.Add(candidate);
+                    return Fail<SnapshotSelection>(
+                        "ambiguous_selector",
+                        $"Registry selector '{path}' matches more than one value. Use keyPath::valueName.");
+                }
+
+                foreach (SnapshotRegistryEntry candidate in legacy)
+                {
+                    matched = true;
+                    if (!values.Contains(candidate))
+                    {
+                        values.Add(candidate);
+                    }
                 }
             }
 
@@ -1610,6 +1641,87 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         || string.Equals(entry.CanonicalPath, path, StringComparison.OrdinalIgnoreCase)
         || string.Equals(entry.RequestedPath + "\\" + entry.ValueName, path, StringComparison.OrdinalIgnoreCase)
         || string.Equals(entry.CanonicalPath + "\\" + entry.ValueName, path, StringComparison.OrdinalIgnoreCase);
+
+    private static bool RegistrySelectorMatches(
+        SnapshotRegistryEntry entry,
+        string keyPath,
+        string valueName,
+        string? view) =>
+        string.Equals(entry.ValueName, valueName, StringComparison.OrdinalIgnoreCase)
+        && (view is null || string.Equals(entry.View, view, StringComparison.OrdinalIgnoreCase))
+        && (string.Equals(entry.RequestedPath, keyPath, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(entry.CanonicalPath, keyPath, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    ///     Accepts <c>keyPath::valueName</c>, <c>keyPath::valueName::32</c>, <c>keyPath::valueName::64</c>,
+    ///     or <c>32:keyPath::valueName</c> / <c>64:keyPath::valueName</c>. An empty value name is the default value.
+    /// </summary>
+    private static bool TryParseRegistrySelector(string path, out string keyPath, out string valueName, out string? view)
+    {
+        keyPath = string.Empty;
+        valueName = string.Empty;
+        view = null;
+        string text = path;
+        if (text.Contains("::", StringComparison.Ordinal)
+            && text.Length > 3
+            && text[2] == ':'
+            && (text.StartsWith("32:", StringComparison.OrdinalIgnoreCase)
+                || text.StartsWith("64:", StringComparison.OrdinalIgnoreCase)))
+        {
+            view = text[..2];
+            text = text[3..];
+        }
+
+        int split = text.IndexOf("::", StringComparison.Ordinal);
+        if (split <= 0)
+        {
+            return false;
+        }
+
+        keyPath = text[..split];
+        string rest = text[(split + 2)..];
+        if (view is null && rest.EndsWith("::32", StringComparison.OrdinalIgnoreCase) && rest.Length > 4)
+        {
+            valueName = rest[..^4];
+            view = "32";
+            return valueName.Length > 0;
+        }
+
+        if (view is null && rest.EndsWith("::64", StringComparison.OrdinalIgnoreCase) && rest.Length > 4)
+        {
+            valueName = rest[..^4];
+            view = "64";
+            return valueName.Length > 0;
+        }
+
+        valueName = rest;
+        return keyPath.Length > 0;
+    }
+
+    private static bool LegacySelectorIsAmbiguous(string path, IReadOnlyList<SnapshotRegistryEntry> matches)
+    {
+        if (matches.Count <= 1)
+        {
+            return false;
+        }
+
+        HashSet<string> pairs = new(StringComparer.OrdinalIgnoreCase);
+        bool joinedOnly = false;
+        foreach (SnapshotRegistryEntry entry in matches)
+        {
+            pairs.Add(entry.CanonicalPath + "\0" + entry.ValueName);
+            bool key = string.Equals(entry.RequestedPath, path, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(entry.CanonicalPath, path, StringComparison.OrdinalIgnoreCase);
+            bool joined = string.Equals(entry.RequestedPath + "\\" + entry.ValueName, path, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(entry.CanonicalPath + "\\" + entry.ValueName, path, StringComparison.OrdinalIgnoreCase);
+            if (joined && !key)
+            {
+                joinedOnly = true;
+            }
+        }
+
+        return pairs.Count > 1 && joinedOnly;
+    }
 
     private sealed record SnapshotSelection(
         List<SnapshotFileEntry> Files,

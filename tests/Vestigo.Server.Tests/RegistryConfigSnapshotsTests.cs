@@ -83,6 +83,34 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
     }
 
     [Fact]
+    public void CheckWrite_AppliesHkcuDenyToTheConsoleUsersExplicitHkuPath()
+    {
+        RegistryOptions options = Writable("HKU");
+        options.DeniedPrefixes.Add(@"HKCU\Software\Private");
+        Func<ConsoleUserLookup> console = () => new ConsoleUserLookup("S-1-5-21-9", null, null);
+
+        Assert.Equal(
+            "denied_path",
+            RegistryPathPolicy.CheckWrite(@"HKU\S-1-5-21-9\Software\Private", options, console).ErrorCode);
+        Assert.True(RegistryPathPolicy.CheckWrite(@"HKU\S-1-5-21-8\Software\Private", options, console).Success);
+        Assert.Equal(
+            "no_interactive_session",
+            RegistryPathPolicy.CheckWrite(
+                @"HKU\S-1-5-21-9\Software\Private",
+                options,
+                () => new ConsoleUserLookup(null, "no_interactive_session", "No user is logged on at the console.")).ErrorCode);
+        Assert.Equal(
+            "access_denied",
+            RegistryPathPolicy.CheckWrite(
+                @"HKU\S-1-5-21-9\Software\Private",
+                options,
+                () => new ConsoleUserLookup(null, "access_denied", "Querying the console user requires the service account.")).ErrorCode);
+
+        RegistryOptions open = Writable("HKU");
+        Assert.True(RegistryPathPolicy.CheckWrite(@"HKU\S-1-5-21-9\Software\Private", open).Success);
+    }
+
+    [Fact]
     public void Validate_RejectsAMalformedWritePrefix()
     {
         Assert.Throws<InvalidOperationException>(() => new RegistryOptions
@@ -238,6 +266,7 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
             cancellationToken)).Value!;
         ConfigSnapshotRestoreItem blob = Item(forced, "Blob");
         Assert.Equal("restored", blob.Status);
+        Assert.Equal("64", blob.View);
         Assert.True(blob.Verified);
         Assert.Empty(blob.Differences);
         Assert.Equal(binary, registry.Read(@"HKLM\SOFTWARE\Contoso", "Blob").Data);
@@ -260,6 +289,7 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
         Assert.Equal(multi, registry.Read(@"HKLM\SOFTWARE\Contoso", "List").Data);
         Assert.Equal(view32, registry.Read(@"HKLM\SOFTWARE\Contoso", "Number", RegistryViewKind.Registry32).Data);
         Assert.Equal("REG_DWORD", registry.Read(@"HKLM\SOFTWARE\Contoso", "Number", RegistryViewKind.Registry32).Type);
+        Assert.Equal("32", rolled.Items.Single(item => item.ValueName == "Number" && item.View == "32").View);
         Assert.All(rolled.Items, item => Assert.True(item.Verified));
     }
 
@@ -302,6 +332,264 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
         Assert.Equal("failed", Assert.Single(linked.Items).Status);
         Assert.Contains("symbolic link", Assert.Single(linked.Items).Error, StringComparison.OrdinalIgnoreCase);
         Assert.Equal([8, 0, 0, 0], registry.Read(@"HKLM\SOFTWARE\Contoso", "Flag").Data);
+    }
+
+    [Fact]
+    public async Task Restore_RejectsHkcuWhenTheConsoleUserChanged()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        MemoryRegistry registry = new();
+        registry.Seed(@"HKU\S-1-5-21-9\Software\Contoso", "Flag", "REG_DWORD", [1, 0, 0, 0]);
+        ConfigSnapshotManager manager = Manager(registry, Options(allow: true, "HKU"));
+        Ok(await manager.CreateAsync(
+            "user",
+            files: null,
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken,
+            registryValues: [new RegistrySnapshotTarget(@"HKCU\Software\Contoso", "Flag", "64")]));
+        registry.Seed(@"HKU\S-1-5-21-9\Software\Contoso", "Flag", "REG_DWORD", [2, 0, 0, 0]);
+        registry.Seed(@"HKU\S-1-5-21-8\Software\Contoso", "Flag", "REG_DWORD", [3, 0, 0, 0]);
+        int lookups = 0;
+        registry.ConsoleSidProvider = () =>
+        {
+            lookups++;
+            return lookups == 1 ? "S-1-5-21-9" : "S-1-5-21-8";
+        };
+        registry.ResetReads();
+        int writes = registry.SetCalls;
+        int deletes = registry.DeleteCalls;
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "user",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+
+        ConfigSnapshotRestoreItem item = Assert.Single(restored.Items);
+        Assert.Equal("failed", item.Status);
+        Assert.Contains("hkcu_identity_changed", item.Error, StringComparison.Ordinal);
+        Assert.Equal("64", item.View);
+        Assert.Equal(0, registry.ReadCalls);
+        Assert.Equal(writes, registry.SetCalls);
+        Assert.Equal(deletes, registry.DeleteCalls);
+        Assert.Equal([2, 0, 0, 0], registry.Read(@"HKU\S-1-5-21-9\Software\Contoso", "Flag").Data);
+        Assert.Equal([3, 0, 0, 0], registry.Read(@"HKU\S-1-5-21-8\Software\Contoso", "Flag").Data);
+    }
+
+    [Fact]
+    public async Task Restore_RollsBackAnOversizedValueWhenNoHashGuardApplies()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        MemoryRegistry registry = new();
+        byte[] captured = [1, 2, 3, 4];
+        byte[] grown = [1, 2, 3, 4, 5];
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "Blob", "REG_BINARY", captured);
+        VestigoOptions options = Options(allow: true, @"HKLM\SOFTWARE\Contoso");
+        options.Registry.MaxBinaryBytes = 4;
+        ConfigSnapshotManager manager = Manager(registry, options);
+        ConfigSnapshotSummary created = Ok(await manager.CreateAsync(
+            "cap",
+            files: null,
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken,
+            registryValues:
+            [
+                Target("Blob"),
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso", "Missing", "64")
+            ])).Value!;
+
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "Blob", "REG_BINARY", grown);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "Missing", "REG_BINARY", grown);
+        ConfigSnapshotRestoreResult rolled = Ok(await manager.RestoreAsync(
+            "cap",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        Assert.Equal("restored", Item(rolled, "Blob").Status);
+        Assert.Equal("deleted", Item(rolled, "Missing").Status);
+        Assert.Equal(captured, registry.Read(@"HKLM\SOFTWARE\Contoso", "Blob").Data);
+        Assert.False(registry.Read(@"HKLM\SOFTWARE\Contoso", "Missing").Found);
+
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "Blob", "REG_BINARY", grown);
+        int writes = registry.SetCalls;
+        ConfigSnapshotRestoreResult guarded = Ok(await manager.RestoreAsync(
+            "cap",
+            paths: [@"HKLM\SOFTWARE\Contoso\Blob"],
+            expectedCurrentHashes: new Dictionary<string, string>
+            {
+                [@"HKLM\SOFTWARE\Contoso\Blob"] = Entry(created, "Blob").Sha256!
+            },
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        Assert.Equal("conflict", Item(guarded, "Blob").Status);
+        Assert.Equal(writes, registry.SetCalls);
+        Assert.Equal(grown, registry.Read(@"HKLM\SOFTWARE\Contoso", "Blob").Data);
+    }
+
+    [Fact]
+    public async Task Restore_RechecksTheRegistryHashImmediatelyBeforeWriting()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        MemoryRegistry registry = new();
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "Flag", "REG_DWORD", [1, 0, 0, 0]);
+        ConfigSnapshotManager manager = Manager(registry, Options(allow: true, @"HKLM\SOFTWARE\Contoso"));
+        Ok(await manager.CreateAsync(
+            "race",
+            files: null,
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken,
+            registryValues: [Target("Flag")]));
+        byte[] current = [2, 0, 0, 0];
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "Flag", "REG_DWORD", current);
+        registry.ResetReads();
+        registry.SwapName = "Flag";
+        registry.SwapData = [3, 0, 0, 0];
+        registry.SwapOnRead = 2;
+        int writes = registry.SetCalls;
+
+        ConfigSnapshotRestoreResult result = Ok(await manager.RestoreAsync(
+            "race",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string>
+            {
+                [@"HKLM\SOFTWARE\Contoso\Flag"] = Convert.ToHexString(SHA256.HashData(current))
+            },
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+
+        Assert.Equal("conflict", Assert.Single(result.Items).Status);
+        Assert.Equal(writes, registry.SetCalls);
+        Assert.Equal([3, 0, 0, 0], registry.Read(@"HKLM\SOFTWARE\Contoso", "Flag").Data);
+    }
+
+    [Fact]
+    public async Task Restore_PrefersViewQualifiedHashesRegardlessOfMapOrder()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        MemoryRegistry registry = new();
+        byte[] live = [4, 0, 0, 0];
+        registry.Seed(@"HKLM\SOFTWARE\Contoso", "Flag", "REG_DWORD", live);
+        ConfigSnapshotManager manager = Manager(registry, Options(allow: true, @"HKLM\SOFTWARE\Contoso"));
+        ConfigSnapshotSummary created = Ok(await manager.CreateAsync(
+            "views",
+            files: null,
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken,
+            registryValues: [Target("Flag")])).Value!;
+        string liveHash = Entry(created, "Flag").Sha256!;
+        string wrong = new('B', 64);
+        const string plain = @"HKLM\SOFTWARE\Contoso\Flag";
+        const string qualified = plain + @"\64";
+        Dictionary<string, string>[] maps =
+        [
+            new() { [plain] = liveHash, [qualified] = wrong },
+            new() { [qualified] = wrong, [plain] = liveHash }
+        ];
+
+        foreach (Dictionary<string, string> map in maps)
+        {
+            int writes = registry.SetCalls;
+            ConfigSnapshotRestoreResult result = Ok(await manager.RestoreAsync(
+                "views",
+                paths: null,
+                expectedCurrentHashes: map,
+                force: false,
+                restorePermissions: false,
+                verify: true,
+                cancellationToken)).Value!;
+            Assert.Equal("conflict", Assert.Single(result.Items).Status);
+            Assert.Equal("64", Assert.Single(result.Items).View);
+            Assert.Equal(writes, registry.SetCalls);
+            Assert.Equal(live, registry.Read(@"HKLM\SOFTWARE\Contoso", "Flag").Data);
+        }
+    }
+
+    [Fact]
+    public async Task Restore_RejectsAnAmbiguousRegistrySelectorAndAcceptsKeyValueForm()
+    {
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        MemoryRegistry registry = new();
+        byte[] parent = [1, 0, 0, 0];
+        byte[] child = [2, 0, 0, 0];
+        registry.Seed(@"HKLM\SOFTWARE\Parent", @"Child\Test", "REG_DWORD", parent);
+        registry.Seed(@"HKLM\SOFTWARE\Parent\Child", "Test", "REG_DWORD", child);
+        ConfigSnapshotManager manager = Manager(registry, Options(allow: true, @"HKLM\SOFTWARE\Parent"));
+        string file = Path.Combine(_root, "note.txt");
+        await File.WriteAllBytesAsync(file, "note"u8.ToArray(), cancellationToken);
+        Ok(await manager.CreateAsync(
+            "slash",
+            files: ["cfg:note.txt"],
+            ttlMinutes: null,
+            overwrite: false,
+            cancellationToken,
+            registryValues:
+            [
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Parent", @"Child\Test", "64"),
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Parent\Child", "Test", "64")
+            ]));
+
+        byte[] parentNow = [3, 0, 0, 0];
+        byte[] childNow = [4, 0, 0, 0];
+        registry.Seed(@"HKLM\SOFTWARE\Parent", @"Child\Test", "REG_DWORD", parentNow);
+        registry.Seed(@"HKLM\SOFTWARE\Parent\Child", "Test", "REG_DWORD", childNow);
+        await File.WriteAllBytesAsync(file, "changed"u8.ToArray(), cancellationToken);
+
+        OperationResult<ConfigSnapshotRestoreResult> ambiguous = await manager.RestoreAsync(
+            "slash",
+            [@"HKLM\SOFTWARE\Parent\Child\Test"],
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken);
+        Assert.Equal("ambiguous_selector", ambiguous.ErrorCode);
+        Assert.Equal(parentNow, registry.Read(@"HKLM\SOFTWARE\Parent", @"Child\Test").Data);
+        Assert.Equal(childNow, registry.Read(@"HKLM\SOFTWARE\Parent\Child", "Test").Data);
+
+        ConfigSnapshotRestoreResult first = Ok(await manager.RestoreAsync(
+            "slash",
+            [@"HKLM\SOFTWARE\Parent::Child\Test", "cfg:note.txt"],
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: true,
+            cancellationToken)).Value!;
+        ConfigSnapshotRestoreItem parentItem = Assert.Single(first.Items, item => item.ValueName == @"Child\Test");
+        Assert.Equal("restored", parentItem.Status);
+        Assert.Equal("64", parentItem.View);
+        ConfigSnapshotRestoreItem fileItem = Assert.Single(first.Items, item => item.Kind == "file");
+        Assert.Null(fileItem.View);
+        Assert.Null(fileItem.ValueName);
+        Assert.Equal(parent, registry.Read(@"HKLM\SOFTWARE\Parent", @"Child\Test").Data);
+        Assert.Equal(childNow, registry.Read(@"HKLM\SOFTWARE\Parent\Child", "Test").Data);
+
+        ConfigSnapshotRestoreResult second = Ok(await manager.RestoreAsync(
+            "slash",
+            [@"HKLM\SOFTWARE\Parent\Child::Test"],
+            expectedCurrentHashes: null,
+            force: false,
+            restorePermissions: false,
+            verify: false,
+            cancellationToken)).Value!;
+        ConfigSnapshotRestoreItem childItem = Assert.Single(second.Items);
+        Assert.Equal("restored", childItem.Status);
+        Assert.Equal("64", childItem.View);
+        Assert.Equal("Test", childItem.ValueName);
+        Assert.Equal(child, registry.Read(@"HKLM\SOFTWARE\Parent\Child", "Test").Data);
     }
 
     [Fact]
@@ -450,7 +738,19 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
 
         public int SetCalls { get; private set; }
 
+        public int DeleteCalls { get; private set; }
+
+        public int ReadCalls { get; private set; }
+
         public bool IgnoreWrites { get; set; }
+
+        public Func<string?>? ConsoleSidProvider { get; set; }
+
+        public int SwapOnRead { get; set; } = int.MaxValue;
+
+        public byte[]? SwapData { get; set; }
+
+        public string? SwapName { get; set; }
 
         public void Seed(string canonical, string name, string type, byte[] data, RegistryViewKind view = RegistryViewKind.Registry64) =>
             _values[new Slot(view, canonical, name)] = new Stored(type, data.ToArray());
@@ -462,7 +762,15 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
                 ? stored
                 : new Stored("REG_NONE", [], false);
 
-        public ConsoleUserLookup LookupConsoleUser() => new("S-1-5-21-9", null, null);
+        public ConsoleUserLookup LookupConsoleUser()
+        {
+            string? sid = ConsoleSidProvider is null ? "S-1-5-21-9" : ConsoleSidProvider();
+            return string.IsNullOrWhiteSpace(sid)
+                ? new ConsoleUserLookup(null, "no_interactive_session", "No user is logged on at the console.")
+                : new ConsoleUserLookup(sid, null, null);
+        }
+
+        public void ResetReads() => ReadCalls = 0;
 
         public RegistryOpen Open(RegistryViewKind view, RegistryHiveKind hive, string subKey, RegistryLinkConfinement confine)
         {
@@ -507,6 +815,7 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
                 return OperationResult<bool>.Fail("symlink_refused", "Registry symbolic links are refused for snapshot restore.");
             }
 
+            DeleteCalls++;
             _values.Remove(new Slot(view, canonical, valueName));
             return OperationResult<bool>.Ok(true);
         }
@@ -563,6 +872,15 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
             public RegistryRawValue Read(string? name, int maxBinaryBytes, int maxStringBytes)
             {
                 string valueName = name ?? "";
+                owner.ReadCalls++;
+                if (owner.ReadCalls == owner.SwapOnRead
+                    && owner.SwapData is not null
+                    && string.Equals(valueName, owner.SwapName ?? valueName, StringComparison.OrdinalIgnoreCase)
+                    && owner._values.TryGetValue(new Slot(view, path, valueName), out Stored? current))
+                {
+                    owner._values[new Slot(view, path, valueName)] = current with { Data = owner.SwapData.ToArray() };
+                }
+
                 if (!owner._values.TryGetValue(new Slot(view, path, valueName), out Stored? stored))
                 {
                     return new RegistryRawValue(false, "value_not_found", "Registry value was not found.", "REG_NONE", 0, null, false);
