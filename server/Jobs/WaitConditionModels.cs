@@ -357,20 +357,28 @@ public sealed class DesktopWindowWaitProbe(DesktopInventory inventory) : IWindow
             return listed.FailAs<WindowWaitList>();
         }
 
-        WindowListResult value = listed.Value!;
-        if (query.SessionId is int session && value.SessionId != session)
+        return OperationResult<WindowWaitList>.Ok(SelectWindows(query, listed.Value!));
+    }
+
+    /// <summary>
+    ///     Applies the caller's session and combined pid/name filters.
+    ///     A truncated listing from a different known session cannot hide a match, so that result is not truncated.
+    /// </summary>
+    internal static WindowWaitList SelectWindows(WindowWaitQuery query, WindowListResult listed)
+    {
+        if (query.SessionId is int session && listed.SessionId != session)
         {
-            return OperationResult<WindowWaitList>.Ok(new WindowWaitList([], value.Truncated));
+            return new WindowWaitList([], false);
         }
 
-        IEnumerable<WindowSnapshot> windows = value.Windows
-            .Select(window => new WindowSnapshot(window.ProcessId, window.ProcessName, window.Title, window.ClassName, value.SessionId));
+        IEnumerable<WindowSnapshot> windows = listed.Windows
+            .Select(window => new WindowSnapshot(window.ProcessId, window.ProcessName, window.Title, window.ClassName, listed.SessionId));
         if (query.Pid is int && !string.IsNullOrWhiteSpace(query.ProcessName))
         {
             string processName = query.ProcessName.Trim();
             windows = windows.Where(window => CloseSelector.NamesEqual(processName, window.ProcessName));
         }
 
-        return OperationResult<WindowWaitList>.Ok(new WindowWaitList(windows.ToArray(), value.Truncated));
+        return new WindowWaitList(windows.ToArray(), listed.Truncated);
     }
 }

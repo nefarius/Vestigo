@@ -29,6 +29,9 @@ public sealed class WaitConditionService
 
     public const int MaxTcpAttemptMilliseconds = 2000;
 
+    /// <summary>Limits synchronous probes so a stuck stat or service call cannot queue unbounded workers.</summary>
+    private const int MaxInFlightProbes = 4;
+
     private readonly TimeProvider _time;
     private readonly JobManager _jobs;
     private readonly RootPolicy _roots;
@@ -40,6 +43,7 @@ public sealed class WaitConditionService
     private readonly ITcpConnectProbe _tcp;
     private readonly Func<TimeSpan, CancellationToken, Task>? _delay;
     private readonly ILogger<WaitConditionService>? _logger;
+    private readonly SemaphoreSlim _probeSlots = new(MaxInFlightProbes, MaxInFlightProbes);
 
     public WaitConditionService(
         TimeProvider time,
@@ -180,32 +184,112 @@ public sealed class WaitConditionService
         TimeSpan remaining,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        DateTimeOffset deadlineAt = _time.GetUtcNow() + remaining;
+        if (remaining <= TimeSpan.Zero || _time.GetUtcNow() > deadlineAt)
+        {
+            return new ProbeResult(true, false, default);
+        }
+
         using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using ITimer timer = _time.CreateTimer(
             static state => CancelQuietly(state as CancellationTokenSource),
             deadline,
             remaining,
             Timeout.InfiniteTimeSpan);
-        Task<CheckOutcome> pending = CheckAsync(kind, request, prepared, remaining, deadline.Token);
+        if (_time.GetUtcNow() > deadlineAt)
+        {
+            return new ProbeResult(true, false, default);
+        }
+
+        bool slotHeld = false;
+        if (UsesBlockingProbe(kind))
+        {
+            slotHeld = await _probeSlots.WaitAsync(remaining, cancellationToken).ConfigureAwait(false);
+            if (!slotHeld || _time.GetUtcNow() > deadlineAt)
+            {
+                if (slotHeld)
+                {
+                    _probeSlots.Release();
+                }
+
+                return new ProbeResult(true, false, default);
+            }
+        }
+
+        Task<CheckOutcome> pending;
+        try
+        {
+            pending = CheckAsync(kind, request, prepared, remaining, deadline.Token);
+        }
+        catch
+        {
+            if (slotHeld)
+            {
+                _probeSlots.Release();
+            }
+
+            throw;
+        }
+
+        if (slotHeld)
+        {
+            ReleaseSlotWhenFinished(pending);
+        }
+
         try
         {
             CheckOutcome check = await pending.WaitAsync(deadline.Token).ConfigureAwait(false);
-            return new ProbeResult(false, false, check);
+            return IsLateMatch(check, deadlineAt)
+                ? new ProbeResult(true, false, default)
+                : new ProbeResult(false, false, check);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             CheckOutcome? match = await CompletedMatch(pending).ConfigureAwait(false);
-            return match is CheckOutcome observed
-                ? new ProbeResult(false, false, observed)
-                : new ProbeResult(false, true, default);
+            return AcceptedMatch(match, deadlineAt, callerCanceled: true);
         }
         catch (OperationCanceledException)
         {
             CheckOutcome? match = await CompletedMatch(pending).ConfigureAwait(false);
-            return match is CheckOutcome observed
-                ? new ProbeResult(false, false, observed)
-                : new ProbeResult(true, false, default);
+            return AcceptedMatch(match, deadlineAt, callerCanceled: false);
         }
+    }
+
+    private static ProbeResult AcceptedMatch(CheckOutcome? match, DateTimeOffset deadlineAt, bool callerCanceled)
+    {
+        if (match is CheckOutcome observed && !IsLateMatch(observed, deadlineAt))
+        {
+            return new ProbeResult(false, false, observed);
+        }
+
+        return new ProbeResult(!callerCanceled, callerCanceled, default);
+    }
+
+    /// <summary>A satisfied check is kept only when the probe observed it at or before the deadline.</summary>
+    private static bool IsLateMatch(CheckOutcome check, DateTimeOffset deadlineAt) =>
+        check.Satisfied && (check.ObservedAt is not DateTimeOffset observed || observed > deadlineAt);
+
+    private static bool UsesBlockingProbe(string kind) => kind is
+        WaitConditionKind.ProcessStarted or
+        WaitConditionKind.ProcessExited or
+        WaitConditionKind.ServiceState or
+        WaitConditionKind.PathExists or
+        WaitConditionKind.PathAbsent or
+        WaitConditionKind.FileContentMatch;
+
+    private void ReleaseSlotWhenFinished(Task pending)
+    {
+        _ = pending.ContinueWith(
+            static (completed, state) =>
+            {
+                _ = completed.Exception;
+                ((SemaphoreSlim)state!).Release();
+            },
+            _probeSlots,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private static async Task<CheckOutcome?> CompletedMatch(Task<CheckOutcome> pending)
@@ -600,37 +684,34 @@ public sealed class WaitConditionService
         return true;
     }
 
-    private async Task<CheckOutcome> CheckAsync(
+    private Task<CheckOutcome> CheckAsync(
         string kind,
         WaitConditionRequest request,
         Prepared prepared,
         TimeSpan remaining,
         CancellationToken cancellationToken)
     {
-        switch (kind)
+        // Synchronous probes run on the pool so a stuck call cannot hold the wait past the deadline.
+        // Soft() records GetUtcNow() on that probe, before the returned task completes.
+        return kind switch
         {
-            case WaitConditionKind.ProcessStarted:
-            case WaitConditionKind.ProcessExited:
-                cancellationToken.ThrowIfCancellationRequested();
-                return CheckProcess(kind, request, prepared);
-            case WaitConditionKind.ServiceState:
-                cancellationToken.ThrowIfCancellationRequested();
-                return CheckService(request, prepared);
-            case WaitConditionKind.PathExists:
-            case WaitConditionKind.PathAbsent:
-                cancellationToken.ThrowIfCancellationRequested();
-                return CheckPath(kind, request, prepared);
-            case WaitConditionKind.FileContentMatch:
-                return await CheckFileAsync(request, prepared, cancellationToken).ConfigureAwait(false);
-            case WaitConditionKind.TcpEndpointReady:
-                return await CheckTcpAsync(prepared, remaining, cancellationToken).ConfigureAwait(false);
-            case WaitConditionKind.WindowPresent:
-            case WaitConditionKind.WindowAbsent:
-                return await CheckWindowAsync(kind, request, prepared, remaining, cancellationToken).ConfigureAwait(false);
-            default:
-                return CheckOutcome.Fail("invalid_request", "kind is not supported.");
-        }
+            WaitConditionKind.ProcessStarted or WaitConditionKind.ProcessExited =>
+                Task.Run(() => CheckProcess(kind, request, prepared)),
+            WaitConditionKind.ServiceState => Task.Run(() => CheckService(request, prepared)),
+            WaitConditionKind.PathExists or WaitConditionKind.PathAbsent =>
+                Task.Run(() => CheckPath(kind, request, prepared)),
+            WaitConditionKind.FileContentMatch =>
+                Task.Run(() => CheckFileAsync(request, prepared, cancellationToken)),
+            WaitConditionKind.TcpEndpointReady => CheckTcpAsync(prepared, remaining, cancellationToken),
+            WaitConditionKind.WindowPresent or WaitConditionKind.WindowAbsent =>
+                CheckWindowAsync(kind, request, prepared, remaining, cancellationToken),
+            _ => Task.FromResult(CheckOutcome.Fail("invalid_request", "kind is not supported."))
+        };
     }
+
+    /// <summary>Stamps a satisfied check with the time the probe produced it.</summary>
+    private CheckOutcome Soft(bool satisfied, object? observed, string? hint) =>
+        new(false, null, null, satisfied, observed, hint, satisfied ? _time.GetUtcNow() : null);
 
     private CheckOutcome CheckProcess(string kind, WaitConditionRequest request, Prepared prepared)
     {
@@ -638,7 +719,7 @@ public sealed class WaitConditionService
         try
         {
             matches = _processes.Query(prepared.ProcessName, request.Pid, request.SessionId)
-                .Where(item => ProcessMatches(item, request, prepared.ProcessName))
+                .Where(item => ProcessMatches(item, request, prepared.ProcessName, kind))
                 .ToArray();
         }
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException or PlatformNotSupportedException)
@@ -649,7 +730,7 @@ public sealed class WaitConditionService
         if (kind == WaitConditionKind.ProcessStarted)
         {
             ProcessSnapshot? match = matches.FirstOrDefault(item => StartMatches(item, request.ExpectedStartTimeUtc));
-            return CheckOutcome.Soft(
+            return Soft(
                 match is not null,
                 ObserveProcess(match, match is not null),
                 match is null ? "No matching process is running." : null);
@@ -666,12 +747,12 @@ public sealed class WaitConditionService
                     ? "The process is still running, but its start time could not be read."
                     : "The process is still running."
                 : null;
-            return CheckOutcome.Soft(!same, ObserveProcess(current, same), hint);
+            return Soft(!same, ObserveProcess(current, same), hint);
         }
 
         bool gone = matches.Count == 0;
         ProcessSnapshot? sample = matches.FirstOrDefault();
-        return CheckOutcome.Soft(
+        return Soft(
             gone,
             ObserveProcess(sample, !gone),
             gone ? null : "A matching process is still running.");
@@ -690,7 +771,7 @@ public sealed class WaitConditionService
                 : found
                     ? $"Service '{name}' is {info!.State}."
                     : $"Service '{name}' was not found.";
-            return CheckOutcome.Soft(satisfied, new ServiceWaitObservation(name, found, info?.State), hint);
+            return Soft(satisfied, new ServiceWaitObservation(name, found, info?.State), hint);
         }
         catch (ServiceControlException ex)
         {
@@ -708,7 +789,7 @@ public sealed class WaitConditionService
         PathEntryLookup entry = DescribeEntry(prepared.FullPath!);
         if (entry.Failed)
         {
-            return CheckOutcome.Soft(
+            return Soft(
                 false,
                 new PathWaitObservation(prepared.DisplayPath!, prepared.EntryType, false, null),
                 "The path could not be read.");
@@ -726,7 +807,7 @@ public sealed class WaitConditionService
             : kind == WaitConditionKind.PathExists
                 ? "The path does not exist as the requested entry type."
                 : "The path still exists.";
-        return CheckOutcome.Soft(
+        return Soft(
             satisfied,
             new PathWaitObservation(prepared.DisplayPath!, prepared.EntryType, exists, entry.Kind),
             satisfied ? null : hint);
@@ -746,17 +827,17 @@ public sealed class WaitConditionService
         PathEntryLookup entry = DescribeEntry(fullPath);
         if (entry.Failed)
         {
-            return CheckOutcome.Soft(false, new FileMatchObservation(prepared.DisplayPath!, false, null, 0, 0), "The file could not be read.");
+            return Soft(false, new FileMatchObservation(prepared.DisplayPath!, false, null, 0, 0), "The file could not be read.");
         }
 
         if (entry.Kind == "directory")
         {
-            return CheckOutcome.Soft(false, new FileMatchObservation(prepared.DisplayPath!, false, null, 0, 0), "The path is a directory.");
+            return Soft(false, new FileMatchObservation(prepared.DisplayPath!, false, null, 0, 0), "The path is a directory.");
         }
 
         if (entry.Absent)
         {
-            return CheckOutcome.Soft(false, new FileMatchObservation(prepared.DisplayPath!, false, null, 0, 0), "The file does not exist.");
+            return Soft(false, new FileMatchObservation(prepared.DisplayPath!, false, null, 0, 0), "The file does not exist.");
         }
 
         try
@@ -782,7 +863,7 @@ public sealed class WaitConditionService
                 long offset = Math.Max(0, request.FromOffset ?? 0);
                 if (offset >= length)
                 {
-                    return CheckOutcome.Soft(
+                    return Soft(
                         false,
                         new FileMatchObservation(prepared.DisplayPath!, false, null, offset, 0),
                         "The file is shorter than fromOffset.");
@@ -794,7 +875,7 @@ public sealed class WaitConditionService
 
             if (count == 0)
             {
-                return CheckOutcome.Soft(false, new FileMatchObservation(prepared.DisplayPath!, false, null, start, 0), "The file is empty.");
+                return Soft(false, new FileMatchObservation(prepared.DisplayPath!, false, null, start, 0), "The file is empty.");
             }
 
             stream.Seek(start, SeekOrigin.Begin);
@@ -827,7 +908,7 @@ public sealed class WaitConditionService
                     Match match = prepared.FilePattern!.Match(text);
                     if (!match.Success)
                     {
-                        return CheckOutcome.Soft(
+                        return Soft(
                             false,
                             new FileMatchObservation(prepared.DisplayPath!, false, null, start, read),
                             "No match in the bounded read window.");
@@ -841,7 +922,7 @@ public sealed class WaitConditionService
                     matchIndex = text.IndexOf(request.Pattern!, StringComparison.Ordinal);
                     if (matchIndex < 0)
                     {
-                        return CheckOutcome.Soft(
+                        return Soft(
                             false,
                             new FileMatchObservation(prepared.DisplayPath!, false, null, start, read),
                             "No match in the bounded read window.");
@@ -856,7 +937,7 @@ public sealed class WaitConditionService
             }
 
             string snippet = Snippet(text, matchIndex, matchLength);
-            return CheckOutcome.Soft(true, new FileMatchObservation(prepared.DisplayPath!, true, snippet, start, read), null);
+            return Soft(true, new FileMatchObservation(prepared.DisplayPath!, true, snippet, start, read), null);
         }
         catch (OperationCanceledException)
         {
@@ -864,7 +945,7 @@ public sealed class WaitConditionService
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return CheckOutcome.Soft(false, new FileMatchObservation(prepared.DisplayPath!, false, null, 0, 0), "The file could not be read.");
+            return Soft(false, new FileMatchObservation(prepared.DisplayPath!, false, null, 0, 0), "The file could not be read.");
         }
     }
 
@@ -876,7 +957,7 @@ public sealed class WaitConditionService
             prepared.Port,
             TimeSpan.FromMilliseconds(attempt),
             cancellationToken).ConfigureAwait(false);
-        return CheckOutcome.Soft(
+        return Soft(
             connected,
             new TcpWaitObservation(prepared.Host!, prepared.Port, connected, prepared.Loopback),
             connected ? null : "The endpoint did not accept a TCP connection.");
@@ -947,7 +1028,7 @@ public sealed class WaitConditionService
             sample?.ProcessName,
             sample?.ClassName,
             SampleTitle(sample?.Title));
-        return CheckOutcome.Soft(satisfied, observed, hint);
+        return Soft(satisfied, observed, hint);
     }
 
     private OperationResult<WaitConditionResult> Finish(
@@ -997,7 +1078,7 @@ public sealed class WaitConditionService
         return $"Timed out after {elapsedMs} ms waiting for {kind}. {detail}";
     }
 
-    private static bool ProcessMatches(ProcessSnapshot item, WaitConditionRequest request, string? processName)
+    private static bool ProcessMatches(ProcessSnapshot item, WaitConditionRequest request, string? processName, string kind)
     {
         if (request.Pid is int pid && item.Pid != pid)
         {
@@ -1009,7 +1090,19 @@ public sealed class WaitConditionService
             return false;
         }
 
-        return processName is null || CloseSelector.NamesEqual(processName, item.Name ?? "");
+        if (processName is null)
+        {
+            return true;
+        }
+
+        // An empty name means the pid is live but ProcessName could not be read. Dropping that row
+        // makes process_exited succeed while the process is still running.
+        if (string.IsNullOrEmpty(item.Name) && kind == WaitConditionKind.ProcessExited && request.Pid is int)
+        {
+            return true;
+        }
+
+        return CloseSelector.NamesEqual(processName, item.Name);
     }
 
     private static bool StartMatches(ProcessSnapshot item, DateTimeOffset? expected) =>
@@ -1318,12 +1411,16 @@ public sealed class WaitConditionService
         public DateTimeOffset? Start { get; set; }
     }
 
-    private readonly record struct CheckOutcome(bool Failed, string? Code, string? Error, bool Satisfied, object? Observed, string? Hint)
+    private readonly record struct CheckOutcome(
+        bool Failed,
+        string? Code,
+        string? Error,
+        bool Satisfied,
+        object? Observed,
+        string? Hint,
+        DateTimeOffset? ObservedAt)
     {
-        public static CheckOutcome Fail(string code, string error) => new(true, code, error, false, null, null);
-
-        public static CheckOutcome Soft(bool satisfied, object? observed, string? hint) =>
-            new(false, null, null, satisfied, observed, hint);
+        public static CheckOutcome Fail(string code, string error) => new(true, code, error, false, null, null, null);
     }
 
     private readonly record struct ProbeResult(bool Deadline, bool CallerCanceled, CheckOutcome Check);

@@ -1030,6 +1030,20 @@ public sealed class WaitConditionTests : IDisposable
         const string secret = "SUPER_SECRET_PAYLOAD";
         string outside = Path.Combine(_outside, "secret.txt");
         File.WriteAllText(outside, secret);
+        string probeLink = Work("symlink-capability");
+        try
+        {
+            File.CreateSymbolicLink(probeLink, outside);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            Assert.Skip("Creating symlinks requires privilege on this runner.");
+        }
+        finally
+        {
+            TryDeleteFile(probeLink);
+        }
+
         string link = Work("link.txt");
         int step = 0;
         WaitConditionService service = Create(delay: (span, token) =>
@@ -1095,6 +1109,15 @@ public sealed class WaitConditionTests : IDisposable
         try
         {
             File.SetUnixFileMode(dir, UnixFileMode.None);
+            try
+            {
+                File.GetAttributes(hidden);
+                Assert.Skip("Runner bypasses UnixFileMode.None permission denial.");
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+            }
+
             WaitConditionService.PathEntryLookup lookup = WaitConditionService.DescribeEntry(hidden);
             Assert.True(lookup.Failed);
             Assert.False(lookup.Absent);
@@ -1246,6 +1269,188 @@ public sealed class WaitConditionTests : IDisposable
     }
 
     [Fact]
+    public async Task ProcessExited_UnreadableNameStaysPending()
+    {
+        DateTimeOffset start = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        FakeProcesses processes = new();
+        processes.Items.Add(new ProcessSnapshot(42, "", 1, start));
+        WaitConditionService service = Create(processes: processes);
+
+        OperationResult<WaitConditionResult> pending = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "process_exited",
+            Pid = 42,
+            ProcessName = "notepad",
+            TimeoutSeconds = 1,
+            PollIntervalMs = 500
+        }, Cancel);
+        processes.Items[0] = new ProcessSnapshot(42, "", 1, null);
+        OperationResult<WaitConditionResult> unreadableStart = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "process_exited",
+            Pid = 42,
+            ProcessName = "notepad",
+            ExpectedStartTimeUtc = start,
+            TimeoutSeconds = 1,
+            PollIntervalMs = 500
+        }, Cancel);
+
+        Assert.True(pending.Success, pending.Error);
+        Assert.True(pending.Value!.TimedOut);
+        Assert.False(pending.Value.Satisfied);
+        ProcessWaitObservation observed = Assert.IsType<ProcessWaitObservation>(pending.Value.Observed);
+        Assert.True(observed.Present);
+        Assert.Equal(42, observed.Pid);
+        Assert.Contains("still running", pending.Value.Diagnostics, StringComparison.OrdinalIgnoreCase);
+        Assert.True(unreadableStart.Value!.TimedOut);
+        Assert.False(unreadableStart.Value.Satisfied);
+        Assert.True(Assert.IsType<ProcessWaitObservation>(unreadableStart.Value.Observed).Present);
+    }
+
+    [Fact]
+    public void WindowList_DropsTruncationWhenTheReportedSessionDiffers()
+    {
+        WindowInfo window = new(
+            "0x1",
+            "Hello",
+            "Notepad",
+            42,
+            7,
+            "notepad",
+            null,
+            null,
+            null,
+            null,
+            true,
+            false,
+            false,
+            false,
+            new DesktopRect(0, 0, 10, 10),
+            null,
+            new DesktopSize(10, 10),
+            96,
+            null,
+            []);
+        WindowWaitQuery requested = new("interactive", null, null, null, null, 2);
+        WindowWaitList mismatched = DesktopWindowWaitProbe.SelectWindows(
+            requested,
+            new WindowListResult([window], [], true, 1));
+        WindowWaitList matched = DesktopWindowWaitProbe.SelectWindows(
+            requested,
+            new WindowListResult([window], [], true, 2));
+        WindowWaitList unscoped = DesktopWindowWaitProbe.SelectWindows(
+            requested with { SessionId = null },
+            new WindowListResult([window], [], true, 1));
+
+        Assert.Empty(mismatched.Windows);
+        Assert.False(mismatched.Truncated);
+        Assert.True(matched.Truncated);
+        Assert.Equal(42, matched.Windows.Single().Pid);
+        Assert.True(unscoped.Truncated);
+        Assert.Equal(42, unscoped.Windows.Single().Pid);
+    }
+
+    [Fact]
+    public async Task MatchObservedAfterDeadline_IsRejectedOnTheNormalPath()
+    {
+        FakeProcesses processes = new()
+        {
+            Items = { new ProcessSnapshot(42, "notepad", 1, DateTimeOffset.UnixEpoch) },
+            OnQuery = () => _clock.Advance(TimeSpan.FromSeconds(2))
+        };
+        WaitConditionService service = Create(processes: processes);
+
+        OperationResult<WaitConditionResult> result = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "process_started",
+            ProcessName = "notepad",
+            TimeoutSeconds = 1,
+            PollIntervalMs = 500
+        }, Cancel);
+
+        Assert.True(result.Success, result.Error);
+        Assert.False(result.Value!.Satisfied);
+        Assert.True(result.Value.TimedOut);
+        Assert.Equal(1, processes.Calls);
+        Assert.Equal(1, result.Value.ChecksPerformed);
+    }
+
+    [Fact]
+    public async Task MatchObservedAfterDeadline_IsRejectedOnTheGracePath()
+    {
+        ManualImmediateTime clock = new();
+        DeferredWindows windows = new(() => clock.Advance(TimeSpan.FromSeconds(2)));
+        WaitConditionService service = Create(windows: windows, time: clock);
+
+        OperationResult<WaitConditionResult> result = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "window_present",
+            ProcessName = "notepad",
+            TimeoutSeconds = 1,
+            PollIntervalMs = 500
+        }, Cancel);
+
+        Assert.True(windows.ProducedMatch);
+        Assert.True(result.Success, result.Error);
+        Assert.False(result.Value!.Satisfied);
+        Assert.True(result.Value.TimedOut);
+    }
+
+    [Fact]
+    public async Task GracePath_KeepsMatchObservedBeforeDeadline()
+    {
+        ManualImmediateTime clock = new();
+        DeferredWindows windows = new(afterPause: null);
+        WaitConditionService service = Create(windows: windows, time: clock);
+
+        OperationResult<WaitConditionResult> result = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "window_present",
+            ProcessName = "notepad",
+            TimeoutSeconds = 1,
+            PollIntervalMs = 500
+        }, Cancel);
+
+        Assert.True(windows.ProducedMatch);
+        Assert.True(result.Success, result.Error);
+        Assert.True(result.Value!.Satisfied);
+        Assert.False(result.Value.TimedOut);
+        Assert.Equal(42, Assert.IsType<WindowWaitObservation>(result.Value.Observed).Pid);
+    }
+
+    [Fact]
+    public async Task SynchronousProbe_ReturnsAtTheDeadlineWhileBlocked()
+    {
+        TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        BlockingServices services = new(started, release);
+        WaitConditionService service = Create(services: services, time: TimeProvider.System, realDelay: true);
+        Task<OperationResult<WaitConditionResult>> waiting = service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "service_state",
+            ServiceName = "Spooler",
+            ExpectedState = "running",
+            TimeoutSeconds = 1,
+            PollIntervalMs = 500
+        }, Cancel);
+
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(2), Cancel);
+            Task early = await Task.WhenAny(waiting, Task.Delay(TimeSpan.FromMilliseconds(200), Cancel));
+            Assert.NotSame(waiting, early);
+            OperationResult<WaitConditionResult> result = await waiting.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            Assert.True(result.Success, result.Error);
+            Assert.False(result.Value!.Satisfied);
+            Assert.True(result.Value.TimedOut);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
+    [Fact]
     public void WindowSelector_PidAndProcessName_DoesNotUseOrSemantics()
     {
         WindowSelector selector = DesktopWindowWaitProbe.CreateSelector(new WindowWaitQuery(
@@ -1367,6 +1572,20 @@ public sealed class WaitConditionTests : IDisposable
         }
     }
 
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
     private sealed class ManualTimeProvider : TimeProvider
     {
         private DateTimeOffset _utc = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
@@ -1388,10 +1607,13 @@ public sealed class WaitConditionTests : IDisposable
 
         public string? QueriedName { get; private set; }
 
+        public Action? OnQuery { get; set; }
+
         public IReadOnlyList<ProcessSnapshot> Query(string? processName, int? pid, int? sessionId)
         {
             Calls++;
             QueriedName = processName;
+            OnQuery?.Invoke();
             return Items.ToArray();
         }
     }
@@ -1466,6 +1688,59 @@ public sealed class WaitConditionTests : IDisposable
         public Task<OperationResult<WindowWaitList>> ListAsync(WindowWaitQuery query, TimeSpan timeout, CancellationToken cancellationToken) =>
             Task.FromResult(OperationResult<WindowWaitList>.Ok(
                 new WindowWaitList([new WindowSnapshot(42, "notepad", "Hello", "Notepad", 1)], false)));
+    }
+
+    private sealed class DeferredWindows(Action? afterPause) : IWindowWaitProbe
+    {
+        public bool ProducedMatch { get; private set; }
+
+        public async Task<OperationResult<WindowWaitList>> ListAsync(WindowWaitQuery query, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(20), CancellationToken.None).ConfigureAwait(false);
+            afterPause?.Invoke();
+            ProducedMatch = true;
+            return OperationResult<WindowWaitList>.Ok(
+                new WindowWaitList([new WindowSnapshot(42, "notepad", "Hello", "Notepad", 1)], false));
+        }
+    }
+
+    private sealed class ManualImmediateTime : TimeProvider
+    {
+        private DateTimeOffset _utc = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        public override DateTimeOffset GetUtcNow() => _utc;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => _utc.UtcTicks;
+
+        public void Advance(TimeSpan by) => _utc = _utc.Add(by);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            callback(state);
+            return new IdleTimer();
+        }
+    }
+
+    private sealed class BlockingServices(TaskCompletionSource started, TaskCompletionSource release) : IServiceControl
+    {
+        public IReadOnlyList<ServiceInfo> List(ServiceKind kind) => throw new NotSupportedException();
+
+        public ServiceInfo? Get(string name)
+        {
+            started.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            return null;
+        }
+
+        public void Start(string name, IReadOnlyList<string> arguments) => throw new NotSupportedException();
+
+        public void Stop(string name) => throw new NotSupportedException();
+
+        public IReadOnlyList<string> ActiveDependents(string name) => throw new NotSupportedException();
+
+        public void SetStartType(string name, ServiceStartType startType) => throw new NotSupportedException();
     }
 
     private sealed class ImmediateDeadlineTime : TimeProvider

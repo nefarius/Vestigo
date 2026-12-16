@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Text;
 
+using Microsoft.Extensions.Logging;
+
 using ModelContextProtocol.Server;
 
 using Vestigo.Configuration;
@@ -890,6 +892,46 @@ public class JobOutputErgonomicsTests : IDisposable
     }
 
     [Fact]
+    public async Task JobManager_SpoolWriteFailureStillPublishesTerminalState()
+    {
+        JobInfo launched = await FinishWithUnwritableSpool(context =>
+            Task.FromException<int>(new ProcessLaunchException("start_failed", "The executable could not be started.")));
+        Assert.Equal(JobState.Failed, launched.State);
+        Assert.NotEqual(JobState.Running, launched.State);
+        Assert.NotNull(launched.EndedAt);
+        Assert.Equal("launch_failed", launched.FailureKind);
+        Assert.Equal("start_failed", launched.ErrorCode);
+        Assert.Contains("could not be started", launched.Error, StringComparison.Ordinal);
+
+        JobInfo broken = await FinishWithUnwritableSpool(_ =>
+            Task.FromException<int>(new InvalidOperationException("boom")));
+        Assert.Equal(JobState.Failed, broken.State);
+        Assert.NotNull(broken.EndedAt);
+        Assert.Equal("internal_error", broken.FailureKind);
+        Assert.Equal("internal_error", broken.ErrorCode);
+        Assert.Contains("boom", broken.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task JobManager_SignalsCompletionOnlyAfterATerminalState()
+    {
+        JobManager jobs = new(
+            new VestigoOptions(),
+            Path.Combine(_root, Guid.NewGuid().ToString("N")),
+            new ThrowingJobLogger());
+        string id = await Start(jobs, (_, _) => Task.FromException<int>(new InvalidOperationException("boom")));
+        Task task = JobTask(jobs, id);
+
+        OperationResult<JobInfo> waited = await jobs.WaitAsync(id, TimeSpan.FromSeconds(5), Cancel);
+        Assert.True(waited.Success, waited.Error);
+        Assert.Equal(JobState.Failed, waited.Value!.State);
+        Assert.NotNull(waited.Value.EndedAt);
+        Assert.Equal("internal_error", waited.Value.FailureKind);
+        Assert.Equal("The job failed before its terminal state was recorded.", waited.Value.Error);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => task);
+    }
+
+    [Fact]
     public async Task RunProcess_WaitZeroReportsImmediateLaunchFailure()
     {
         ScriptedLauncher launcher = new((_, _) =>
@@ -1033,6 +1075,36 @@ public class JobOutputErgonomicsTests : IDisposable
         return (tools, jobs);
     }
 
+    private async Task<JobInfo> FinishWithUnwritableSpool(Func<JobContext, Task<int>> work)
+    {
+        JobManager jobs = new(new VestigoOptions { MaxConcurrentJobs = 1 }, Path.Combine(_root, Guid.NewGuid().ToString("N")));
+        string id = await Start(jobs, (context, _) =>
+        {
+            ReplaceSpoolWithDirectory(context.OutputPath);
+            return work(context);
+        });
+        JobInfo info = await AwaitJob(jobs, id);
+        OperationResult<JobInfo> next = jobs.Start("test", "next", (_, _) => Task.FromResult(0));
+        Assert.True(next.Success, next.Error);
+        return info;
+    }
+
+    private static void ReplaceSpoolWithDirectory(string path)
+    {
+        File.Delete(path);
+        Directory.CreateDirectory(path);
+    }
+
+    private static Task JobTask(JobManager jobs, string id)
+    {
+        FieldInfo jobsField = typeof(JobManager).GetField("_jobs", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        object map = jobsField.GetValue(jobs)!;
+        object?[] args = [id, null];
+        bool found = (bool)map.GetType().GetMethod("TryGetValue")!.Invoke(map, args)!;
+        Assert.True(found);
+        return (Task)args[1]!.GetType().GetProperty("Task")!.GetValue(args[1])!;
+    }
+
     private async Task<string> Start(JobManager jobs, Func<JobContext, CancellationToken, Task<int>> work, TimeSpan? executionTimeout = null)
     {
         OperationResult<JobInfo> started = jobs.Start("test", "case", work, executionTimeout);
@@ -1130,6 +1202,16 @@ public class JobOutputErgonomicsTests : IDisposable
         }
 
         Assert.Equal(names, found.OrderBy(name => name, StringComparer.Ordinal).ToArray());
+    }
+
+    private sealed class ThrowingJobLogger : ILogger<JobManager>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            throw new InvalidOperationException("logger failed");
     }
 
     private sealed class ScriptedLauncher(Func<JobContext, CancellationToken, Task<int>> run, bool publishLaunch = false) : IProcessLauncher

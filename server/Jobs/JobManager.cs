@@ -1181,13 +1181,13 @@ public sealed class JobManager : BackgroundService
         }
         catch (ProcessLaunchException ex)
         {
-            entry.Context.WriteLine($"{ex.GetType().Name}: {ex.Message}");
+            TryWriteFailure(entry, $"{ex.GetType().Name}: {ex.Message}");
             entry.Complete(JobState.Failed, null, ex.Message, FailureLaunch, ex.Code);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             _logger?.LogWarning(ex, "Job {JobId} ({Kind}) failed", entry.Id, entry.Kind);
-            entry.Context.WriteLine($"{ex.GetType().Name}: {ex.Message}");
+            TryWriteFailure(entry, $"{ex.GetType().Name}: {ex.Message}");
             entry.Complete(JobState.Failed, null, $"{ex.GetType().Name}: {ex.Message}", FailureInternal, FailureInternal);
         }
         finally
@@ -1204,11 +1204,33 @@ public sealed class JobManager : BackgroundService
                 }
             }
 
+            // A spool or logging failure must not leave the entry Running when Completion is signaled.
+            if (entry.State == JobState.Running)
+            {
+                entry.Complete(
+                    JobState.Failed,
+                    null,
+                    "The job failed before its terminal state was recorded.",
+                    FailureInternal,
+                    FailureInternal);
+            }
+
             entry.Context.PulseOutput();
             entry.Completion.TrySetResult();
         }
     }
 
+    private static void TryWriteFailure(JobEntry entry, string line)
+    {
+        try
+        {
+            entry.Context.WriteLine(line);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The terminal state is still published when the spool cannot be appended.
+        }
+    }
     private static string StateName(JobState state) => state switch
     {
         JobState.Succeeded => "succeeded",
