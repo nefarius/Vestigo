@@ -375,8 +375,24 @@ namespace Vestigo.Installer.Actions.Logic
         ///     An unselected feature that was never installed reports <c>Absent</c>. That is not an explicit
         ///     removal, so preserved option toggles keep their existing JSON value.
         /// </summary>
-        public static bool IsExplicitFeatureRequest(bool currentlyInstalled, bool requestIsAbsent)
+        public static bool IsExplicitFeatureRequest(bool currentlyInstalled, bool requestIsAbsent) =>
+            IsExplicitFeatureRequest(currentlyInstalled, requestIsAbsent, propertyValue: null);
+
+        /// <summary>
+        ///     A supplied <c>VESTIGO_MOD_*</c> property is an explicit request, including the value <c>0</c>.
+        ///     Feature level 1000 leaves that request <c>Absent</c>, which would otherwise look like the feature
+        ///     was never selected. An omitted property keeps that non-explicit result. A supplied <c>1</c> does
+        ///     not override an absent, never-installed feature: existing JSON is copied into the same property
+        ///     before costing, and writing false from <c>Absent</c> would clear a hand-set true value.
+        /// </summary>
+        public static bool IsExplicitFeatureRequest(bool currentlyInstalled, bool requestIsAbsent, string? propertyValue)
         {
+            if (!string.IsNullOrWhiteSpace(propertyValue)
+                && string.Equals(propertyValue.Trim(), "0", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
             return !requestIsAbsent || currentlyInstalled;
         }
 

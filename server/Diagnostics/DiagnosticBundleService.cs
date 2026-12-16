@@ -385,6 +385,12 @@ public sealed class DiagnosticBundleService
         bool hashes)
     {
         const string path = "system/host-capabilities.json";
+        if (!ModuleEnabled("System"))
+        {
+            items.Add(Item(path, "system", "skipped", 0, null, 0, "module_disabled"));
+            return;
+        }
+
         object? payload = null;
         if (_capabilities is not null)
         {
@@ -633,6 +639,12 @@ public sealed class DiagnosticBundleService
         bool hashes)
     {
         string archivePath = "files/" + index.ToString(System.Globalization.CultureInfo.InvariantCulture) + "-" + SafeToken(FileLeaf(requested));
+        if (!ModuleEnabled("Files"))
+        {
+            items.Add(Item(archivePath, "file", "skipped", 0, null, 0, "module_disabled"));
+            return;
+        }
+
         PathCheck located = Guard(requested, RootAccess.Read);
         if (!located.Success)
         {
@@ -649,7 +661,7 @@ public sealed class DiagnosticBundleService
 
         try
         {
-            using FileStream stream = new(full, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using FileStream stream = new(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             long length = stream.Length;
             long remaining = contentLimit - used;
             if (remaining <= 0)
@@ -701,26 +713,24 @@ public sealed class DiagnosticBundleService
         bool hashes,
         CancellationToken cancellationToken)
     {
-        string archivePath = "events/"
-            + index.ToString("D2", System.Globalization.CultureInfo.InvariantCulture)
-            + "-"
-            + SafeToken(spec.Channel)
-            + ".json";
         if (!ModuleEnabled("EventLog"))
         {
-            items.Add(Item(archivePath, "event", "skipped", 0, null, 0, "module_disabled"));
+            items.Add(Item(EventArchivePath(index, spec.Channel), "event", "skipped", 0, null, 0, "module_disabled"));
             return;
         }
 
         if (string.IsNullOrWhiteSpace(spec.Channel))
         {
-            items.Add(Item(archivePath, "event", "failed", 0, null, 0, "invalid_channel"));
+            items.Add(Item(EventArchivePath(index, spec.Channel), "event", "failed", 0, null, 0, "invalid_channel"));
             return;
         }
 
-        if (spec.Channel.EndsWith(".evtx", StringComparison.OrdinalIgnoreCase))
+        // Trim once. EventLogService.Query trims again, so a trailing space must not skip this guard.
+        string channel = spec.Channel.Trim();
+        string archivePath = EventArchivePath(index, channel);
+        if (channel.EndsWith(".evtx", StringComparison.OrdinalIgnoreCase))
         {
-            PathCheck located = _roots.ResolveExisting(spec.Channel, RootAccess.Read);
+            PathCheck located = _roots.ResolveExisting(channel, RootAccess.Read);
             if (!located.Success)
             {
                 items.Add(Item(archivePath, "event", "failed", 0, null, 0, located.ErrorCode ?? "invalid_path"));
@@ -740,7 +750,7 @@ public sealed class DiagnosticBundleService
             return;
         }
 
-        OperationResult<EventQueryResult> queried = _events.Query(spec, cancellationToken);
+        OperationResult<EventQueryResult> queried = _events.Query(spec with { Channel = channel }, cancellationToken);
         if (!queried.Success)
         {
             items.Add(Item(archivePath, "event", "failed", 0, null, 0, queried.ErrorCode ?? "collector_failed"));
@@ -1150,6 +1160,13 @@ public sealed class DiagnosticBundleService
 
         return text[..chars];
     }
+
+    private static string EventArchivePath(int index, string? channel) =>
+        "events/"
+        + index.ToString("D2", System.Globalization.CultureInfo.InvariantCulture)
+        + "-"
+        + SafeToken(channel ?? string.Empty)
+        + ".json";
 
     private static string FileLeaf(string requested)
     {

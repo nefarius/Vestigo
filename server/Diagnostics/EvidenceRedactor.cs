@@ -22,14 +22,16 @@ public static class EvidenceRedactor
     private const string KeyName =
         "password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|connection[_-]?string|private[_-]?key";
 
+    private const string UnquotedSecret = @"[^\s""',;}\]]+";
+
     private static readonly Regex Bearer = Compile(
-        $@"(?i)(?<prefix>\bAuthorization[ \t]{{0,16}}:[ \t]{{0,16}}Bearer[ \t]+)(?<secret>\S+)");
+        $@"(?i)(?<prefix>\bAuthorization[ \t]{{0,16}}:[ \t]{{0,16}}Bearer[ \t]+)(?<secret>{UnquotedSecret})");
 
     private static readonly Regex Basic = Compile(
-        $@"(?i)(?<prefix>\bAuthorization[ \t]{{0,16}}:[ \t]{{0,16}}Basic[ \t]+)(?<secret>\S+)");
+        $@"(?i)(?<prefix>\bAuthorization[ \t]{{0,16}}:[ \t]{{0,16}}Basic[ \t]+)(?<secret>{UnquotedSecret})");
 
     private static readonly Regex ApiKeyHeader = Compile(
-        $@"(?i)(?<prefix>\b(?:X-API-Key|Api-Key|ApiKey)[ \t]{{0,16}}[:=][ \t]{{0,16}})(?<secret>""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|\S+)");
+        $@"(?i)(?<prefix>\b(?:X-API-Key|Api-Key|ApiKey)[ \t]{{0,16}}[:=][ \t]{{0,16}})(?<secret>""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|{UnquotedSecret})");
 
     private static readonly Regex JsonSecret = Compile(
         $@"(?i)(?<prefix>""(?:{KeyName})""\s*:\s*)(?<secret>""(?:[^""\\]|\\.)*""|[^,\r\n}}]+)");
@@ -65,7 +67,9 @@ public static class EvidenceRedactor
     /// <summary>
     ///     Redacts text. PNG bytes and other NUL-marked binaries are returned unchanged.
     ///     A UTF-8, UTF-16, or UTF-32 byte order mark is decoded and written back in that encoding
-    ///     before the NUL heuristic runs. False when a match timeout fires; the caller must not archive the original bytes.
+    ///     when a replacement is made. When nothing is redacted, the original buffer is returned
+    ///     so a non-UTF-8 log is not rewritten through UTF-8. False when a match timeout fires;
+    ///     the caller must not archive the original bytes.
     /// </summary>
     public static bool TryRedactContent(
         byte[] data,
@@ -83,7 +87,13 @@ public static class EvidenceRedactor
 
         if (TryDecodeMarkedText(data, out string marked, out Encoding encoding))
         {
-            return FinishRedaction(marked, patterns, encoding, emitPreamble: true, out stored, out count);
+            bool markedOk = FinishRedaction(marked, patterns, encoding, emitPreamble: true, out stored, out count);
+            if (markedOk && count == 0)
+            {
+                stored = data;
+            }
+
+            return markedOk;
         }
 
         if (ContainsNul(data))
@@ -91,7 +101,13 @@ public static class EvidenceRedactor
             return true;
         }
 
-        return FinishRedaction(Encoding.UTF8.GetString(data), patterns, Encoding.UTF8, emitPreamble: false, out stored, out count);
+        bool ok = FinishRedaction(Encoding.UTF8.GetString(data), patterns, Encoding.UTF8, emitPreamble: false, out stored, out count);
+        if (ok && count == 0)
+        {
+            stored = data;
+        }
+
+        return ok;
     }
 
     private static Regex Compile(string pattern) =>

@@ -16,18 +16,18 @@ public sealed class DiagnosticBundleTools(DiagnosticBundleService bundles)
         + "The output volume must have Vestigo:Diagnostics:MinBundleFreeBytes free. "
         + "Uncompressed bytes, including the manifest, stop at Vestigo:Diagnostics:MaxBundleBytes. "
         + "Text is redacted by default. PNG screenshots and other binary entries are stored unchanged. "
-        + "Software, Services, Processes, EventLog, and Desktop collectors are skipped when that module or gate is off. "
+        + "Files, Software, Services, Processes, EventLog, Desktop, and System collectors are skipped when that module or gate is off. "
         + "download is returned only when the bundle finishes within wait. It is omitted when wait is 0 or the wait times out, and a later finish does not add a link to that result. "
         + "When the output root also has Read access, that download URL is included. When no API tokens are configured, the URL has no ticket query parameter. "
         + "wait is seconds from 0 to 300.")]
     public Task<OperationResult<CollectDiagnosticBundleResult>> CollectDiagnosticBundle(
         [Description("New or replaced .zip path in a root with Write access.")] string outputPath,
-        [Description("Include host identity and capabilities. Tokens and secrets are not copied. Default false.")] bool includeSystemInfo = false,
+        [Description("Include host identity and capabilities when the System module is enabled. Tokens and secrets are not copied. Default false.")] bool includeSystemInfo = false,
         [Description("Include installed software when the Software module is enabled. Default false.")] bool includeSoftware = false,
         [Description("Include services when the Services module is enabled. Default false.")] bool includeServices = false,
         [Description("Include processes when the Processes module is enabled. Default false.")] bool includeProcesses = false,
         [Description("Job ids to export, at most 20. Each contributes jobs/<id>/info.json and output.txt.")] string[]? jobIds = null,
-        [Description("Files inside a root with Read access, at most 50. Each file is capped by maxFileBytes.")] string[]? files = null,
+        [Description("Files inside a root with Read access, at most 50, when the Files module is enabled. Each file is capped by maxFileBytes.")] string[]? files = null,
         [Description("Event channels, at most 10. Each needs the EventLog module.")] DiagnosticEventLogSpec[]? eventLogs = null,
         [Description("Include a PNG screenshot. Requires the Desktop module and Vestigo:Desktop:AllowScreenshots. Default false.")] bool includeScreenshot = false,
         [Description("GDI display name or primary, used only when includeScreenshot is true.")] string? display = null,

@@ -207,6 +207,17 @@ public sealed class DiagnosticBundleTests : IDisposable
         Assert.DoesNotContain("s3cret", all.RedactedText, StringComparison.Ordinal);
         Assert.DoesNotContain("super-secret-value", all.RedactedText, StringComparison.Ordinal);
         _ = combined;
+
+        const string entry = """{"message":"Authorization: Bearer abc.def","note":"Authorization: Basic dXNlcjpwYXNz","header":"X-API-Key: live-key"}""";
+        EvidenceRedaction jsonEntry = EvidenceRedactor.Redact(entry);
+        Assert.Equal(3, jsonEntry.RedactionCount);
+        Assert.DoesNotContain("abc.def", jsonEntry.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("dXNlcjpwYXNz", jsonEntry.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("live-key", jsonEntry.RedactedText, StringComparison.Ordinal);
+        JsonNode parsed = JsonNode.Parse(jsonEntry.RedactedText)!;
+        Assert.Equal("Authorization: Bearer [REDACTED]", parsed["message"]!.GetValue<string>());
+        Assert.Equal("Authorization: Basic [REDACTED]", parsed["note"]!.GetValue<string>());
+        Assert.Equal("X-API-Key: [REDACTED]", parsed["header"]!.GetValue<string>());
     }
 
     [Fact]
@@ -227,6 +238,33 @@ public sealed class DiagnosticBundleTests : IDisposable
         Assert.True(EvidenceRedactor.TryRedactContent(png, redact: true, ["password=hunter2"], out byte[] stored, out int count));
         Assert.Equal(0, count);
         Assert.Same(png, stored);
+    }
+
+    [Fact]
+    public void Redactor_KeepsJsonDelimitersAroundHeaderSecrets()
+    {
+        const string entry = """{"message": "Authorization: Bearer abc.def", "level": "Error"}""";
+        EvidenceRedaction redacted = EvidenceRedactor.Redact(entry);
+        Assert.Equal(1, redacted.RedactionCount);
+        Assert.DoesNotContain("abc.def", redacted.RedactedText, StringComparison.Ordinal);
+        JsonNode parsed = JsonNode.Parse(redacted.RedactedText)!;
+        Assert.Equal("Authorization: Bearer [REDACTED]", parsed["message"]!.GetValue<string>());
+
+        JsonNode basic = JsonNode.Parse(EvidenceRedactor.Redact("""{"message": "Authorization: Basic dXNlcjpwYXNz", "ok": true}""").RedactedText)!;
+        Assert.Equal("Authorization: Basic [REDACTED]", basic["message"]!.GetValue<string>());
+
+        JsonNode header = JsonNode.Parse(EvidenceRedactor.Redact("""{"message": "X-API-Key: live-key", "ok": true}""").RedactedText)!;
+        Assert.Equal("X-API-Key: [REDACTED]", header["message"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void Redactor_PreservesOriginalBytesWhenNothingIsRedacted()
+    {
+        byte[] original = [0x63, 0x61, 0x66, 0xE9];
+        Assert.True(EvidenceRedactor.TryRedactContent(original, redact: true, patterns: null, out byte[] stored, out int count));
+        Assert.Equal(0, count);
+        Assert.Same(original, stored);
+        Assert.Equal(0xE9, stored[^1]);
     }
 
     [Fact]
@@ -352,6 +390,34 @@ public sealed class DiagnosticBundleTests : IDisposable
         Assert.Null(archive.GetEntry("files/0-secret.txt"));
         Assert.DoesNotContain("hunter2", ReadEntry(archive, "manifest.json"), StringComparison.Ordinal);
         Assert.Equal("collected", Status(manifest, "files/1-note.txt"));
+    }
+
+    [Fact]
+    public async Task DisabledFilesAndSystem_AreSkipped()
+    {
+        Harness harness = Create(configure: options =>
+        {
+            options.Modules["Files"] = new ModuleSettings { Enabled = false };
+            options.Modules["System"] = new ModuleSettings { Enabled = false };
+        });
+
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            includeSystemInfo: true,
+            files: [TextFile("note.txt", "plain-secret-marker")],
+            wait: 5);
+
+        Assert.True(result.Success, result.Error);
+        using ZipArchive archive = ZipFile.OpenRead(ZipPath());
+        JsonNode manifest = JsonNode.Parse(ReadEntry(archive, "manifest.json"))!;
+        Assert.Equal("skipped", Status(manifest, "system/host-capabilities.json"));
+        Assert.Equal("module_disabled", Reason(manifest, "system/host-capabilities.json"));
+        Assert.Equal("skipped", Status(manifest, "files/0-note.txt"));
+        Assert.Equal("module_disabled", Reason(manifest, "files/0-note.txt"));
+        Assert.Null(archive.GetEntry("system/host-capabilities.json"));
+        Assert.Null(archive.GetEntry("files/0-note.txt"));
+        Assert.DoesNotContain("plain-secret-marker", ReadEntry(archive, "manifest.json"), StringComparison.Ordinal);
+        Assert.DoesNotContain("BUNDLE-HOST", ReadEntry(archive, "manifest.json"), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -543,6 +609,125 @@ public sealed class DiagnosticBundleTests : IDisposable
         Assert.Equal("access_denied", Reason(manifest, "events/00-out_plugins_secret.EVTX.json"));
         Assert.Null(archive.GetEntry("events/00-out_plugins_secret.EVTX.json"));
         Assert.DoesNotContain("hunter2", ReadEntry(archive, "manifest.json"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RequestedFile_IsReadWhileAWriterHoldsIt()
+    {
+        string path = Path.Combine(_root, "live.log");
+        await using FileStream writer = new(path, FileMode.Create, FileAccess.Write, FileShare.Read);
+        byte[] payload = "service-line\n"u8.ToArray();
+        await writer.WriteAsync(payload);
+        await writer.FlushAsync();
+
+        Harness harness = Create();
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            files: ["out:live.log"],
+            wait: 5);
+
+        Assert.True(result.Success, result.Error);
+        using ZipArchive archive = ZipFile.OpenRead(ZipPath());
+        JsonNode manifest = JsonNode.Parse(ReadEntry(archive, "manifest.json"))!;
+        Assert.Equal("collected", Status(manifest, "files/0-live.log"));
+        Assert.Equal("service-line\n", ReadEntry(archive, "files/0-live.log"));
+    }
+
+    [Fact]
+    public async Task ProtectedEvtx_TrailingSpaceStillHitsTheGuard()
+    {
+        string plugins = Path.Combine(_root, "plugins");
+        Directory.CreateDirectory(plugins);
+        await File.WriteAllTextAsync(Path.Combine(plugins, "protected.evtx"), "password=hunter2");
+        List<string> queried = [];
+        Harness harness = Create(
+            configure: options =>
+            {
+                options.Plugins.Root = plugins;
+                options.Modules["EventLog"] = new ModuleSettings { Enabled = true };
+            },
+            events: new RecordingEvents(queried));
+
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            eventLogs:
+            [
+                new DiagnosticEventLogSpec("out:plugins/protected.evtx "),
+                new DiagnosticEventLogSpec("Application ")
+            ],
+            wait: 5);
+
+        Assert.True(result.Success, result.Error);
+        Assert.Equal(["Application"], queried);
+        using ZipArchive archive = ZipFile.OpenRead(ZipPath());
+        JsonNode manifest = JsonNode.Parse(ReadEntry(archive, "manifest.json"))!;
+        Assert.Equal("access_denied", Reason(manifest, "events/00-out_plugins_protected.evtx.json"));
+        Assert.Null(archive.GetEntry("events/00-out_plugins_protected.evtx.json"));
+        Assert.Equal("collected", Status(manifest, "events/01-Application.json"));
+        JsonNode events = JsonNode.Parse(ReadEntry(archive, "events/01-Application.json"))!;
+        Assert.DoesNotContain("abc.def", events.ToJsonString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("hunter2", ReadEntry(archive, "manifest.json"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task LiveLog_IsReadableWhileHeldOpenForWriting()
+    {
+        string path = Path.Combine(_root, "live.log");
+        await using FileStream writer = new(path, FileMode.Create, FileAccess.Write, FileShare.Read);
+        byte[] payload = "password=hunter2\n"u8.ToArray();
+        await writer.WriteAsync(payload);
+        await writer.FlushAsync();
+
+        Harness harness = Create();
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            files: ["out:live.log"],
+            wait: 5);
+
+        Assert.True(result.Success, result.Error);
+        Assert.True(writer.CanWrite);
+        using ZipArchive archive = ZipFile.OpenRead(ZipPath());
+        string text = ReadEntry(archive, "files/0-live.log");
+        Assert.Contains("[REDACTED]", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("hunter2", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Latin1WithoutSecrets_IsArchivedUnchanged()
+    {
+        byte[] original = [0x63, 0x61, 0x66, 0xE9];
+        Assert.True(EvidenceRedactor.TryRedactContent(original, redact: true, patterns: null, out byte[] redacted, out int count));
+        Assert.Equal(0, count);
+        Assert.Same(original, redacted);
+
+        string path = Path.Combine(_root, "latin1.log");
+        await File.WriteAllBytesAsync(path, original);
+        Harness harness = Create();
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            files: ["out:latin1.log"],
+            wait: 5);
+
+        Assert.True(result.Success, result.Error);
+        using ZipArchive archive = ZipFile.OpenRead(ZipPath());
+        Assert.Equal(original, ReadEntryBytes(archive, "files/0-latin1.log"));
+    }
+
+    [Fact]
+    public async Task RedactedEventLogEntry_StaysValidJson()
+    {
+        Harness harness = Create(configure: options => options.Modules["EventLog"] = new ModuleSettings { Enabled = true });
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            eventLogs: [new DiagnosticEventLogSpec("Application")],
+            wait: 5);
+
+        Assert.True(result.Success, result.Error);
+        using ZipArchive archive = ZipFile.OpenRead(ZipPath());
+        string entry = ReadEntry(archive, "events/00-Application.json");
+        JsonNode parsed = JsonNode.Parse(entry)!;
+        Assert.Equal("Authorization: Bearer [REDACTED]", parsed["events"]![0]!["message"]!.GetValue<string>());
+        Assert.DoesNotContain("abc.def", entry, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -879,6 +1064,15 @@ public sealed class DiagnosticBundleTests : IDisposable
                 [new EventEntry(1, "Fixture", "Error", DateTimeOffset.UnixEpoch, 10, "HOST", 4, "Authorization: Bearer abc.def", null)],
                 truncated,
                 scanLimitReached));
+    }
+
+    private sealed class RecordingEvents(List<string> channels) : IDiagnosticEventSource
+    {
+        public OperationResult<EventQueryResult> Query(DiagnosticEventLogSpec spec, CancellationToken cancellationToken)
+        {
+            channels.Add(spec.Channel);
+            return new FakeEvents().Query(spec, cancellationToken);
+        }
     }
 
     private sealed class CountingEvents(Action queried) : IDiagnosticEventSource

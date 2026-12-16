@@ -478,6 +478,7 @@ namespace Vestigo.Installer.Actions
         ///     A module is enabled when its feature will be installed locally; when the request state is unknown the
         ///     current state decides (repair and modify keep untouched features as they are). DesktopScreenshots is
         ///     omitted when it is a new, unselected feature so an unelevated upgrade does not write AllowScreenshots=false.
+        ///     A VESTIGO_MOD_* property that was supplied as 0 is an explicit removal even when the request stays Absent.
         /// </summary>
         private static IDictionary<string, bool> ReadFeatureStates(Session session)
         {
@@ -489,12 +490,16 @@ namespace Vestigo.Installer.Actions
                     FeatureInfo feature = session.Features[module.Name];
                     InstallState request = feature.RequestState;
                     bool currentlyInstalled = feature.CurrentState == InstallState.Local;
-                    bool requestIsExplicit = request != InstallState.Unknown &&
+                    string propertyValue = session[module.PropertyName];
+                    bool requestStateKnown = request != InstallState.Unknown &&
                                              request != InstallState.Default &&
-                                             request != InstallState.NotUsed &&
+                                             request != InstallState.NotUsed;
+                    // Supplied includes "0". An unknown request still falls back to the installed state.
+                    bool requestIsExplicit = requestStateKnown &&
                                              ModuleSelection.IsExplicitFeatureRequest(
                                                  currentlyInstalled,
-                                                 request == InstallState.Absent);
+                                                 request == InstallState.Absent,
+                                                 !string.IsNullOrEmpty(propertyValue) ? propertyValue : null);
                     if (!ModuleSelection.ShouldWriteFeatureState(module.Name, requestIsExplicit, currentlyInstalled))
                     {
                         continue;
