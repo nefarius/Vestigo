@@ -67,6 +67,91 @@ public static class RegistryPathPolicy
         return canonical;
     }
 
+    /// <summary>
+    ///     Authorizes a registry value snapshot write. <paramref name="options" /> must allow snapshot restore and
+    ///     list a write prefix. The built-in deny list, configured deny prefixes, and the
+    ///     <c>CurrentControlSet</c>/<c>ControlSetNNN</c> alias are applied before the write allow list.
+    ///     <paramref name="consoleUser" /> is called only for an <c>HKCU</c> path.
+    /// </summary>
+    public static OperationResult<RegistryPathDecision> CheckWrite(
+        string? rawPath,
+        RegistryOptions options,
+        Func<ConsoleUserLookup>? consoleUser = null)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (!options.AllowSnapshotRestore)
+        {
+            return OperationResult<RegistryPathDecision>.Fail(
+                "registry_snapshot_restore_disabled",
+                "Registry snapshot restore is disabled.");
+        }
+
+        if (options.WriteAllowedPrefixes.Count == 0)
+        {
+            return OperationResult<RegistryPathDecision>.Fail(
+                "registry_write_prefix_required",
+                "Registry snapshot restore requires WriteAllowedPrefixes.");
+        }
+
+        string? consoleSid = null;
+        if (NeedsConsoleUser(rawPath))
+        {
+            if (consoleUser is null)
+            {
+                return OperationResult<RegistryPathDecision>.Fail(
+                    "no_interactive_session",
+                    "No user is logged on at the console.");
+            }
+
+            ConsoleUserLookup lookup = consoleUser();
+            if (string.IsNullOrWhiteSpace(lookup.Sid))
+            {
+                return OperationResult<RegistryPathDecision>.Fail(
+                    lookup.ErrorCode ?? "no_interactive_session",
+                    lookup.Error ?? "No user is logged on at the console.",
+                    lookup.Reason);
+            }
+
+            consoleSid = lookup.Sid;
+        }
+
+        OperationResult<RegistryPathDecision> canonical = Canonicalize(rawPath, consoleSid);
+        if (!canonical.Success || canonical.Value is null)
+        {
+            return canonical;
+        }
+
+        if (IsDeniedForWrite(canonical.Value.Canonical, consoleSid, options))
+        {
+            return OperationResult<RegistryPathDecision>.Fail(
+                "denied_path",
+                "Registry path is denied.");
+        }
+
+        if (!MatchesAny(canonical.Value.Canonical, options.WriteAllowedPrefixes, consoleSid))
+        {
+            return OperationResult<RegistryPathDecision>.Fail(
+                "not_allowed",
+                "Registry path is outside WriteAllowedPrefixes.");
+        }
+
+        return canonical;
+    }
+
+    /// <summary>
+    ///     True when <paramref name="canonical" /> matches the non-removable deny list, a configured deny prefix,
+    ///     or the <c>ControlSetNNN</c> image of a denied <c>CurrentControlSet</c> path.
+    /// </summary>
+    public static bool IsDeniedForWrite(string canonical, string? consoleSid, RegistryOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        List<string> denied = new(RegistryOptions.BuiltInDeniedPrefixes.Count + options.DeniedPrefixes.Count);
+        denied.AddRange(RegistryOptions.BuiltInDeniedPrefixes);
+        denied.AddRange(options.DeniedPrefixes);
+        return MatchesAny(canonical, denied, consoleSid)
+            || DeniedAsCurrentControlSet(canonical, denied, consoleSid);
+    }
+
     /// <summary>Canonicalizes a path without applying allow or deny prefixes.</summary>
     public static OperationResult<RegistryPathDecision> Canonicalize(string? path, string? consoleSid)
     {

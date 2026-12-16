@@ -139,7 +139,7 @@ The service context does not see user-session audio. Per-app overrides in Settin
 3. After the case changes those files, `diff_config_snapshot` reports drift: unchanged, modified, created, deleted, or metadata changed.
 4. `restore_config_snapshot` rolls the selected paths back. Pass `expectedCurrentHashes` (SHA-256, or `absent`) so an unexpected live file stays untouched unless `force` is true. `verify` re-reads bytes and permissions. `delete_config_snapshot` removes a snapshot you no longer need.
 
-This module snapshots files only. It does not write the registry. Symlinks, junctions, directories, and alternate data streams are refused. Snapshot copies are kept in the protected spool until their TTL.
+Registry values are included only when Registry snapshot restore and `Registry:WriteAllowedPrefixes` allow the key. A registry symbolic link is refused. Symlinks, junctions, directories, and alternate data streams are refused. Snapshot copies are kept in the protected spool until their TTL.
 
 ## Investigate Windows Update and servicing
 

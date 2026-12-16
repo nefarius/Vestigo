@@ -140,6 +140,9 @@ namespace Vestigo.Installer.Actions.Logic
         /// <summary>Pseudo module: not a server module but <c>Vestigo:Processes:AllowSessionTargeting</c>.</summary>
         public const string ProcessesSessionTargeting = "ProcessesSessionTargeting";
 
+        /// <summary>Pseudo module: not a server module but <c>Vestigo:Registry:AllowSnapshotRestore</c>.</summary>
+        public const string RegistrySnapshotRestore = "RegistrySnapshotRestore";
+
         public static readonly IReadOnlyList<OptionToggle> OptionToggles = new List<OptionToggle>
         {
             new OptionToggle(SoftwareUninstall, "Software", "AllowUninstall"),
@@ -167,7 +170,8 @@ namespace Vestigo.Installer.Actions.Logic
             new OptionToggle(PerformanceRawEtlCapture, "Performance", "AllowRawEtlCapture"),
             new OptionToggle(PerformanceStorageProbes, "Performance", "AllowStorageProbes"),
             new OptionToggle(PerformancePacketDropCapture, "Performance", "AllowPacketDropCapture"),
-            new OptionToggle(ProcessesSessionTargeting, "Processes", "AllowSessionTargeting")
+            new OptionToggle(ProcessesSessionTargeting, "Processes", "AllowSessionTargeting"),
+            new OptionToggle(RegistrySnapshotRestore, "Registry", "AllowSnapshotRestore")
         };
 
         public static readonly IReadOnlyList<ModuleDefinition> All = new List<ModuleDefinition>
@@ -179,7 +183,8 @@ namespace Vestigo.Installer.Actions.Logic
             new ModuleDefinition("System", "System", "Host Windows version, UEFI, Secure Boot, test signing, UAC, code-integrity settings, boot state, logon sessions, opt-in machine reboot, AutoLogon, and interactive logon.", true, null),
             new ModuleDefinition("Power", "Power", "Read AC and battery state, the active power scheme, platform capabilities, AC/DC sleep policy, and the newest Power-Troubleshooter wake event. There is no write tool and no power-request list.", true, null),
             new ModuleDefinition("Logs", "Logs", "Tail, incremental reads and regex search of text log files.", true, null),
-            new ModuleDefinition("Registry", "Registry", "Read allow-listed registry values and key metadata. Opt-in. There is no write tool.", false, null),
+            new ModuleDefinition("Registry", "Registry", "Read allow-listed registry values and key metadata. Opt-in. Snapshot restore is a separate child feature.", false, null),
+            new ModuleDefinition(RegistrySnapshotRestore, "Registry snapshot restore", "Allow configuration snapshots to capture and restore allow-listed registry values (Vestigo:Registry:AllowSnapshotRestore). Writes stay inside WriteAllowedPrefixes. Denied prefixes always win. Does not add a general registry write tool.", false, "Registry"),
             new ModuleDefinition("EventLog", "Event log", "List and query Windows event log channels and .evtx files.", true, null),
             new ModuleDefinition("Desktop", "Desktop", "List and inspect windows, capture window events, and list displays on the console user's or service desktop. Screenshots, window placement, display-layout changes, and managed test desktops are separate child features.", false, null),
             new ModuleDefinition(DesktopScreenshots, "Screenshots", "Allow capturing PNG screenshots of the console user's desktop, one display, one window, or a region (Vestigo:Desktop:AllowScreenshots). Discloses screen contents.", false, "Desktop"),
@@ -345,7 +350,8 @@ namespace Vestigo.Installer.Actions.Logic
                    || string.Equals(name, PerformanceRawEtlCapture, StringComparison.OrdinalIgnoreCase)
                    || string.Equals(name, PerformanceStorageProbes, StringComparison.OrdinalIgnoreCase)
                    || string.Equals(name, PerformancePacketDropCapture, StringComparison.OrdinalIgnoreCase)
-                   || string.Equals(name, ProcessesSessionTargeting, StringComparison.OrdinalIgnoreCase);
+                   || string.Equals(name, ProcessesSessionTargeting, StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(name, RegistrySnapshotRestore, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>

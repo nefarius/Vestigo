@@ -150,14 +150,15 @@ Copies a file or directory tree. Source needs Read access, destination needs Wri
 
 ## `create_config_snapshot`
 
-Copies files inside a root with Read and Write access into a named snapshot, byte for byte, including BOM and line endings. A missing file is stored as absent so a later restore can delete it. The parent path must still resolve inside the root. ttlMinutes overrides the 24-hour default and cannot exceed ConfigSnapshots:MaxTtl. overwrite replaces a snapshot of the same name. Symlinks, junctions, directories, and alternate data streams are refused.
+Copies files inside a root with Read and Write access, and optionally registry values, into a named snapshot. File bytes are copied exactly, including BOM and line endings. A missing file or registry value is stored as absent so a later restore can delete it. Registry capture requires the Registry module, Vestigo:Registry:AllowSnapshotRestore, and a WriteAllowedPrefixes entry; denied prefixes and registry symbolic links are refused. ttlMinutes overrides the 24-hour default and cannot exceed ConfigSnapshots:MaxTtl. overwrite replaces a snapshot of the same name. File symlinks, junctions, directories, and alternate data streams are refused. At least one file or registry value is required.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `name` | `string` | yes |  | Snapshot name: 1-64 characters, starting with a letter or digit, then letters, digits, '.', '_' or '-'. |
-| `files` | `string[]` | yes |  | Files to capture, as root:relative\path or an absolute path inside a root with Read and Write access. |
+| `files` | `string[]` | no | `null` | Files to capture, as root:relative\path or an absolute path inside a root with Read and Write access. Omit when registryValues is set. |
 | `ttlMinutes` | `int?` | no | `null` | Lifetime in minutes. Omit to use ConfigSnapshots:DefaultTtl. |
 | `overwrite` | `bool` | no | `false` | Replace an existing snapshot of the same name. |
+| `registryValues` | `RegistrySnapshotTarget[]` | no | `null` | Registry values to capture. View is 64 or 32. ValueName is empty for the key default. Each path must pass AllowSnapshotRestore and WriteAllowedPrefixes. |
 
 ## `create_desktop_session`
 
@@ -245,7 +246,7 @@ Deletes a kernel driver service through nefcon. Win32 services are refused. Stop
 
 ## `diff_config_snapshot`
 
-Compares every snapshot entry with the live file. Status is unchanged, modified, created, deleted, or metadata_changed. A short text summary is added for a UTF-8 or UTF-16 file of at most 64 KiB whose bytes changed. File contents and security descriptors are not logged.
+Compares every snapshot entry with the live file or registry value. File status is unchanged, modified, created, deleted, or metadata_changed. Registry status is unchanged, modified, created, deleted, or type_changed. A short text summary is added for a UTF-8 or UTF-16 file of at most 64 KiB whose bytes changed. File contents, registry values, and security descriptors are not logged.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1591,7 +1592,7 @@ Stops a service (waiting for Stopped) and starts it again (waiting for Running).
 
 ## `restore_config_snapshot`
 
-Writes snapshot bytes back through the file deployer. An entry that was absent is deleted when the live file exists. expectedCurrentHashes (SHA-256 or absent), keyed by the requested path or the full path, leaves a file untouched when the live hash does not match unless force is true. A selected file omitted from a non-empty map conflicts. An omitted or empty map is a normal rollback. restorePermissions reapplies the captured security descriptor. verify re-reads bytes and permissions.
+Writes snapshot bytes back through the file deployer and registry values back through the registry writer. An entry that was absent is deleted when the live file or value exists. A non-empty expectedCurrentHashes map (SHA-256 or absent), keyed by the requested or full file path or by canonical-or-requested registry path plus backslash plus value name, leaves an entry untouched when the live hash does not match unless force is true. A selected entry omitted from that map conflicts. An omitted or empty map is a normal rollback. Registry writes re-check AllowSnapshotRestore, WriteAllowedPrefixes, and the deny list, and refuse symbolic links. restorePermissions reapplies a captured file security descriptor. verify re-reads file bytes and permissions, or registry existence, type, and SHA-256.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |

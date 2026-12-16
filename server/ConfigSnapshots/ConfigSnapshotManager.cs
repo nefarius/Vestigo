@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 
 using Vestigo.Configuration;
 using Vestigo.Files;
+using Vestigo.RegistryProbe;
 using Vestigo.Security;
 
 namespace Vestigo.ConfigSnapshots;
@@ -42,6 +43,8 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     private readonly string _directory;
     private readonly TimeProvider _time;
     private readonly ILogger<ConfigSnapshotManager>? _logger;
+    private readonly IRegistryStore? _registryStore;
+    private readonly IRegistryWriter? _registryWriter;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly CancellationTokenSource _disposeCts = new();
     private volatile bool _shuttingDown;
@@ -51,7 +54,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         RootPolicy roots,
         FileDeployer deployer,
         IFileAclStore aclStore,
-        ILogger<ConfigSnapshotManager>? logger = null)
+        ILogger<ConfigSnapshotManager>? logger = null,
+        IRegistryStore? registryStore = null,
+        IRegistryWriter? registryWriter = null)
         : this(
             options,
             roots,
@@ -59,7 +64,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             aclStore,
             StateDirectories.EnsureSubdirectory(Path.Combine(VestigoPaths.SpoolDirectory, "snapshots")),
             timeProvider: null,
-            logger)
+            logger,
+            registryStore,
+            registryWriter)
     {
     }
 
@@ -70,7 +77,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         IFileAclStore aclStore,
         string directory,
         TimeProvider? timeProvider = null,
-        ILogger<ConfigSnapshotManager>? logger = null)
+        ILogger<ConfigSnapshotManager>? logger = null,
+        IRegistryStore? registryStore = null,
+        IRegistryWriter? registryWriter = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(roots);
@@ -84,15 +93,18 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         _directory = directory;
         _time = timeProvider ?? TimeProvider.System;
         _logger = logger;
+        _registryStore = registryStore;
+        _registryWriter = registryWriter;
         Directory.CreateDirectory(_directory);
     }
 
     public async Task<OperationResult<ConfigSnapshotSummary>> CreateAsync(
         string name,
-        IReadOnlyList<string> files,
+        IReadOnlyList<string>? files,
         int? ttlMinutes,
         bool overwrite,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<RegistrySnapshotTarget>? registryValues = null)
     {
         if (!TryValidateName(name, out string? nameError))
         {
@@ -100,16 +112,23 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
 
         ConfigSnapshotsOptions limits = _options.ConfigSnapshots;
-        if (files is null || files.Count == 0)
+        IReadOnlyList<string> fileList = files ?? [];
+        IReadOnlyList<RegistrySnapshotTarget> registryList = registryValues ?? [];
+        if (fileList.Count == 0 && registryList.Count == 0)
         {
-            return Fail<ConfigSnapshotSummary>("files_required", "At least one file is required.");
+            return Fail<ConfigSnapshotSummary>("targets_required", "At least one file or registry value is required.");
         }
 
-        if (files.Count > limits.MaxFilesPerSnapshot)
+        if (fileList.Count + registryList.Count > limits.MaxFilesPerSnapshot)
         {
             return Fail<ConfigSnapshotSummary>(
                 "too_many_files",
-                $"A snapshot can hold at most {limits.MaxFilesPerSnapshot} files.");
+                $"A snapshot can hold at most {limits.MaxFilesPerSnapshot} files and registry values.");
+        }
+
+        if (registryList.Count > 0 && _registryStore is null)
+        {
+            return Fail<ConfigSnapshotSummary>("registry_module_disabled", "The Registry module is not enabled.");
         }
 
         if (!TryResolveTtl(limits, ttlMinutes, out TimeSpan ttl, out string? ttlError))
@@ -121,10 +140,21 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         try
         {
             PurgeExpiredCore(cancellationToken);
-            OperationResult<List<SnapshotFileEntry>> planned = Plan(files, cancellationToken);
+            OperationResult<List<SnapshotFileEntry>> planned = Plan(fileList, cancellationToken);
             if (!planned.Success)
             {
                 return planned.FailAs<ConfigSnapshotSummary>();
+            }
+
+            long fileBytes = planned.Value!.Where(entry => entry.Existed).Sum(entry => entry.Length);
+            OperationResult<List<CapturedRegistry>> plannedRegistry = await PlanRegistryAsync(
+                registryList,
+                fileBytes,
+                limits.MaxSnapshotBytes,
+                cancellationToken).ConfigureAwait(false);
+            if (!plannedRegistry.Success)
+            {
+                return plannedRegistry.FailAs<ConfigSnapshotSummary>();
             }
 
             string finalDirectory = SnapshotDirectory(name);
@@ -144,14 +174,19 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             }
 
             DateTimeOffset created = _time.GetUtcNow();
-            long total = planned.Value!.Where(entry => entry.Existed).Sum(entry => entry.Length);
+            long registryBytes = plannedRegistry.Value!.Where(entry => entry.Entry.Existed).Sum(entry => (long)entry.Entry.ByteLength);
+            long total = fileBytes + registryBytes;
+            int version = plannedRegistry.Value!.Count > 0
+                ? ConfigSnapshotManifest.RegistrySchemaVersion
+                : ConfigSnapshotManifest.SupportedVersion;
             ConfigSnapshotManifest manifest = new(
-                ConfigSnapshotManifest.SupportedVersion,
+                version,
                 name,
                 created,
                 created + ttl,
                 total,
-                planned.Value!);
+                planned.Value!,
+                plannedRegistry.Value!.Select(entry => entry.Entry).ToArray());
             string staging = Path.Combine(_directory, ".staging-" + Guid.NewGuid().ToString("N"));
             string? backup = null;
             bool committed = false;
@@ -168,10 +203,22 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                     return copied.FailAs<ConfigSnapshotSummary>();
                 }
 
+                long copiedFileBytes = copied.Value!.Where(entry => entry.Existed).Sum(entry => entry.Length);
+                OperationResult<List<SnapshotRegistryEntry>> copiedRegistry = await CopyRegistryAsync(
+                    staging,
+                    plannedRegistry.Value!,
+                    limits.MaxSnapshotBytes - copiedFileBytes,
+                    cancellationToken).ConfigureAwait(false);
+                if (!copiedRegistry.Success)
+                {
+                    return copiedRegistry.FailAs<ConfigSnapshotSummary>();
+                }
+
                 manifest = manifest with
                 {
                     Files = copied.Value!,
-                    TotalBytes = copied.Value!.Where(entry => entry.Existed).Sum(entry => entry.Length)
+                    RegistryValues = copiedRegistry.Value!,
+                    TotalBytes = copiedFileBytes + copiedRegistry.Value!.Where(entry => entry.Existed).Sum(entry => (long)entry.ByteLength)
                 };
                 WriteManifest(Path.Combine(staging, ManifestName), manifest);
                 if (replacing)
@@ -190,9 +237,10 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 Directory.Move(staging, finalDirectory);
                 committed = true;
                 _logger?.LogInformation(
-                    "Created configuration snapshot {Name} with {Count} files ({Bytes} bytes)",
+                    "Created configuration snapshot {Name} with {FileCount} files and {RegistryCount} registry values ({Bytes} bytes)",
                     name,
                     manifest.Files.Count,
+                    manifest.RegistryEntries.Count,
                     manifest.TotalBytes);
                 return OperationResult<ConfigSnapshotSummary>.Ok(manifest.ToSummary());
             }
@@ -351,12 +399,20 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             files.Add(await DescribeDiffAsync(snapshotDirectory, entry, live.Value!, cancellationToken).ConfigureAwait(false));
         }
 
-        int changed = files.Count(file => file.Status != "unchanged");
+        OperationResult<List<ConfigSnapshotRegistryDiff>> registry = await DiffRegistryAsync(loaded.Value!, cancellationToken)
+            .ConfigureAwait(false);
+        if (!registry.Success)
+        {
+            return registry.FailAs<ConfigSnapshotDiffResult>();
+        }
+
+        int changed = files.Count(file => file.Status != "unchanged")
+            + registry.Value!.Count(item => item.Status != "unchanged");
         _logger?.LogInformation(
-            "Configuration snapshot {Name} drift check finished with {Changed} changed files",
+            "Configuration snapshot {Name} drift check finished with {Changed} changed entries",
             name,
             changed);
-        return OperationResult<ConfigSnapshotDiffResult>.Ok(new ConfigSnapshotDiffResult(name, changed > 0, files));
+        return OperationResult<ConfigSnapshotDiffResult>.Ok(new ConfigSnapshotDiffResult(name, changed > 0, files, registry.Value));
     }
 
     public async Task<OperationResult<ConfigSnapshotRestoreResult>> RestoreAsync(
@@ -401,13 +457,13 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             return loaded.FailAs<ConfigSnapshotRestoreResult>();
         }
 
-        OperationResult<List<SnapshotFileEntry>> selected = Select(loaded.Value!, paths);
+        OperationResult<SnapshotSelection> selected = Select(loaded.Value!, paths);
         if (!selected.Success)
         {
             return selected.FailAs<ConfigSnapshotRestoreResult>();
         }
 
-        foreach (SnapshotFileEntry entry in selected.Value!)
+        foreach (SnapshotFileEntry entry in selected.Value!.Files)
         {
             OperationResult<TargetFile> target = ResolveTarget(entry.RequestedPath);
             if (!target.Success)
@@ -423,10 +479,19 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
             }
         }
 
+        if (selected.Value.Registry.Count > 0)
+        {
+            OperationResult<ConfigSnapshotRestoreResult> registryGate = ValidateRegistryRestore(selected.Value.Registry);
+            if (!registryGate.Success)
+            {
+                return registryGate;
+            }
+        }
+
         string directory = SnapshotDirectory(name);
         bool guard = expectedCurrentHashes is { Count: > 0 };
         List<ConfigSnapshotRestoreItem> items = [];
-        foreach (SnapshotFileEntry entry in selected.Value!)
+        foreach (SnapshotFileEntry entry in selected.Value.Files)
         {
             cancellationToken.ThrowIfCancellationRequested();
             items.Add(await RestoreOneAsync(
@@ -435,6 +500,18 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 guard ? expectedCurrentHashes : null,
                 force,
                 restorePermissions,
+                verify,
+                cancellationToken).ConfigureAwait(false));
+        }
+
+        foreach (SnapshotRegistryEntry entry in selected.Value.Registry)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            items.Add(await RestoreRegistryOneAsync(
+                directory,
+                entry,
+                guard ? expectedCurrentHashes : null,
+                force,
                 verify,
                 cancellationToken).ConfigureAwait(false));
         }
@@ -1068,7 +1145,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 continue;
             }
 
-            if (manifest!.SnapshotVersion != ConfigSnapshotManifest.SupportedVersion)
+            if (!IsSupportedManifestVersion(manifest!.SnapshotVersion))
             {
                 continue;
             }
@@ -1122,7 +1199,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 error ?? $"Snapshot '{name}' does not exist.");
         }
 
-        if (manifest!.SnapshotVersion != ConfigSnapshotManifest.SupportedVersion)
+        if (!IsSupportedManifestVersion(manifest!.SnapshotVersion))
         {
             return Fail<ConfigSnapshotManifest>(
                 "unsupported_version",
@@ -1465,44 +1542,78 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         }
     }
 
-    private static OperationResult<List<SnapshotFileEntry>> Select(ConfigSnapshotManifest manifest, IReadOnlyList<string>? paths)
+    private static OperationResult<SnapshotSelection> Select(ConfigSnapshotManifest manifest, IReadOnlyList<string>? paths)
     {
+        IReadOnlyList<SnapshotRegistryEntry> registry = manifest.RegistryEntries;
         if (paths is null)
         {
-            return OperationResult<List<SnapshotFileEntry>>.Ok([.. manifest.Files]);
+            return OperationResult<SnapshotSelection>.Ok(new SnapshotSelection([.. manifest.Files], [.. registry]));
         }
 
         if (paths.Count == 0)
         {
-            return Fail<List<SnapshotFileEntry>>(
+            return Fail<SnapshotSelection>(
                 "invalid_request",
                 "paths must be omitted for a full rollback, or list at least one path.");
         }
 
-        List<SnapshotFileEntry> selected = [];
+        List<SnapshotFileEntry> files = [];
+        List<SnapshotRegistryEntry> values = [];
         foreach (string path in paths)
         {
             if (string.IsNullOrWhiteSpace(path))
             {
-                return Fail<List<SnapshotFileEntry>>("invalid_path", "Path is required.");
+                return Fail<SnapshotSelection>("invalid_path", "Path is required.");
             }
 
-            SnapshotFileEntry? entry = manifest.Files.FirstOrDefault(candidate =>
-                string.Equals(candidate.RequestedPath, path, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(candidate.FullPath, path, StringComparison.OrdinalIgnoreCase));
-            if (entry is null)
+            bool matched = false;
+            foreach (SnapshotFileEntry candidate in manifest.Files)
             {
-                return Fail<List<SnapshotFileEntry>>("not_in_snapshot", $"Snapshot '{manifest.Name}' has no entry for '{path}'.");
+                if (!string.Equals(candidate.RequestedPath, path, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(candidate.FullPath, path, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                matched = true;
+                if (!files.Contains(candidate))
+                {
+                    files.Add(candidate);
+                }
             }
 
-            if (!selected.Contains(entry))
+            foreach (SnapshotRegistryEntry candidate in registry)
             {
-                selected.Add(entry);
+                if (!RegistryPathMatches(candidate, path))
+                {
+                    continue;
+                }
+
+                matched = true;
+                if (!values.Contains(candidate))
+                {
+                    values.Add(candidate);
+                }
+            }
+
+            if (!matched)
+            {
+                return Fail<SnapshotSelection>("not_in_snapshot", $"Snapshot '{manifest.Name}' has no entry for '{path}'.");
             }
         }
 
-        return OperationResult<List<SnapshotFileEntry>>.Ok(selected);
+        return OperationResult<SnapshotSelection>.Ok(new SnapshotSelection(files, values));
     }
+
+    private static bool RegistryPathMatches(SnapshotRegistryEntry entry, string path) =>
+        string.Equals(entry.RequestedPath, path, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(entry.CanonicalPath, path, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(entry.RequestedPath + "\\" + entry.ValueName, path, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(entry.CanonicalPath + "\\" + entry.ValueName, path, StringComparison.OrdinalIgnoreCase);
+
+    private sealed record SnapshotSelection(
+        List<SnapshotFileEntry> Files,
+        List<SnapshotRegistryEntry> Registry);
 
     private static string? LookupExpected(IReadOnlyDictionary<string, string> expected, SnapshotFileEntry entry)
     {
@@ -1845,10 +1956,13 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
     private void Exit() => _gate.Release();
 
+    private static bool IsSupportedManifestVersion(int version) =>
+        version is ConfigSnapshotManifest.SupportedVersion or ConfigSnapshotManifest.RegistrySchemaVersion;
+
     private bool TryReadActiveManifest(string directory, DateTimeOffset now, out ConfigSnapshotManifest? manifest)
     {
         if (!TryReadManifest(directory, out manifest, out _) ||
-            manifest!.SnapshotVersion != ConfigSnapshotManifest.SupportedVersion ||
+            !IsSupportedManifestVersion(manifest!.SnapshotVersion) ||
             manifest.ExpiresUtc <= now)
         {
             manifest = null;

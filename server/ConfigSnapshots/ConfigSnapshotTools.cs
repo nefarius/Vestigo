@@ -9,14 +9,15 @@ namespace Vestigo.ConfigSnapshots;
 public sealed class ConfigSnapshotTools(ConfigSnapshotManager snapshots)
 {
     [McpServerTool(Name = "create_config_snapshot", UseStructuredContent = true)]
-    [Description("Copies files inside a root with Read and Write access into a named snapshot, byte for byte, including BOM and line endings. A missing file is stored as absent so a later restore can delete it. The parent path must still resolve inside the root. ttlMinutes overrides the 24-hour default and cannot exceed ConfigSnapshots:MaxTtl. overwrite replaces a snapshot of the same name. Symlinks, junctions, directories, and alternate data streams are refused.")]
+    [Description("Copies files inside a root with Read and Write access, and optionally registry values, into a named snapshot. File bytes are copied exactly, including BOM and line endings. A missing file or registry value is stored as absent so a later restore can delete it. Registry capture requires the Registry module, Vestigo:Registry:AllowSnapshotRestore, and a WriteAllowedPrefixes entry; denied prefixes and registry symbolic links are refused. ttlMinutes overrides the 24-hour default and cannot exceed ConfigSnapshots:MaxTtl. overwrite replaces a snapshot of the same name. File symlinks, junctions, directories, and alternate data streams are refused. At least one file or registry value is required.")]
     public Task<OperationResult<ConfigSnapshotSummary>> CreateConfigSnapshot(
         [Description("Snapshot name: 1-64 characters, starting with a letter or digit, then letters, digits, '.', '_' or '-'.")] string name,
-        [Description("Files to capture, as root:relative\\path or an absolute path inside a root with Read and Write access.")] string[] files,
+        [Description("Files to capture, as root:relative\\path or an absolute path inside a root with Read and Write access. Omit when registryValues is set.")] string[]? files = null,
         [Description("Lifetime in minutes. Omit to use ConfigSnapshots:DefaultTtl.")] int? ttlMinutes = null,
         [Description("Replace an existing snapshot of the same name.")] bool overwrite = false,
+        [Description("Registry values to capture. View is 64 or 32. ValueName is empty for the key default. Each path must pass AllowSnapshotRestore and WriteAllowedPrefixes.")] RegistrySnapshotTarget[]? registryValues = null,
         CancellationToken cancellationToken = default) =>
-        snapshots.CreateAsync(name, files, ttlMinutes, overwrite, cancellationToken);
+        snapshots.CreateAsync(name, files, ttlMinutes, overwrite, cancellationToken, registryValues);
 
     [McpServerTool(Name = "list_config_snapshots", ReadOnly = true, Destructive = false, UseStructuredContent = true)]
     [Description("Lists snapshots that have not expired, newest first. Expired snapshots are removed first.")]
@@ -29,14 +30,14 @@ public sealed class ConfigSnapshotTools(ConfigSnapshotManager snapshots)
         snapshots.Delete(name);
 
     [McpServerTool(Name = "diff_config_snapshot", ReadOnly = true, Destructive = false, UseStructuredContent = true)]
-    [Description("Compares every snapshot entry with the live file. Status is unchanged, modified, created, deleted, or metadata_changed. A short text summary is added for a UTF-8 or UTF-16 file of at most 64 KiB whose bytes changed. File contents and security descriptors are not logged.")]
+    [Description("Compares every snapshot entry with the live file or registry value. File status is unchanged, modified, created, deleted, or metadata_changed. Registry status is unchanged, modified, created, deleted, or type_changed. A short text summary is added for a UTF-8 or UTF-16 file of at most 64 KiB whose bytes changed. File contents, registry values, and security descriptors are not logged.")]
     public Task<OperationResult<ConfigSnapshotDiffResult>> DiffConfigSnapshot(
         [Description("Snapshot name.")] string name,
         CancellationToken cancellationToken = default) =>
         snapshots.DiffAsync(name, cancellationToken);
 
     [McpServerTool(Name = "restore_config_snapshot", Destructive = true, UseStructuredContent = true)]
-    [Description("Writes snapshot bytes back through the file deployer. An entry that was absent is deleted when the live file exists. expectedCurrentHashes (SHA-256 or absent), keyed by the requested path or the full path, leaves a file untouched when the live hash does not match unless force is true. A selected file omitted from a non-empty map conflicts. An omitted or empty map is a normal rollback. restorePermissions reapplies the captured security descriptor. verify re-reads bytes and permissions.")]
+    [Description("Writes snapshot bytes back through the file deployer and registry values back through the registry writer. An entry that was absent is deleted when the live file or value exists. A non-empty expectedCurrentHashes map (SHA-256 or absent), keyed by the requested or full file path or by canonical-or-requested registry path plus backslash plus value name, leaves an entry untouched when the live hash does not match unless force is true. A selected entry omitted from that map conflicts. An omitted or empty map is a normal rollback. Registry writes re-check AllowSnapshotRestore, WriteAllowedPrefixes, and the deny list, and refuse symbolic links. restorePermissions reapplies a captured file security descriptor. verify re-reads file bytes and permissions, or registry existence, type, and SHA-256.")]
     public Task<OperationResult<ConfigSnapshotRestoreResult>> RestoreConfigSnapshot(
         [Description("Snapshot name.")] string name,
         [Description("Requested or full paths to roll back. Omit to roll back every entry. An empty list is rejected.")] string[]? paths = null,

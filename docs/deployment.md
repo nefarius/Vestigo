@@ -132,7 +132,7 @@ Three separate features relate to updates:
 
 ### Complete MSI feature reference
 
-All 51 MSI feature IDs, their required parent feature, and default state:
+All 52 MSI feature IDs, their required parent feature, and default state:
 
 | Feature ID | Parent | Default | Effect |
 | --- | --- | --- | --- |
@@ -151,6 +151,7 @@ All 51 MSI feature IDs, their required parent feature, and default state:
 | `Power` | `Server` | On | `Vestigo:Modules:Power:Enabled` |
 | `Logs` | `Server` | On | `Vestigo:Modules:Logs:Enabled` |
 | `Registry` | `Server` | Off | `Vestigo:Modules:Registry:Enabled` |
+| `RegistrySnapshotRestore` | `Registry` | Off | `Vestigo:Registry:AllowSnapshotRestore` (writes also require `Registry:WriteAllowedPrefixes`; the installer does not own that list) |
 | `EventLog` | `Server` | On | `Vestigo:Modules:EventLog:Enabled` |
 | `Desktop` | `Server` | Off | `Vestigo:Modules:Desktop:Enabled` |
 | `DesktopScreenshots` | `Desktop` | Off | `Vestigo:Desktop:AllowScreenshots` |
