@@ -226,6 +226,7 @@ public sealed class HostCapabilitiesService(
             gates["diagnostics.allowDriverVerifier"] = options.Diagnostics.AllowDriverVerifier;
             gates["diagnostics.allowFirewallInventory"] = options.Diagnostics.AllowFirewallInventory;
             gates["diagnostics.allowKernelDumpStaging"] = options.Diagnostics.AllowKernelDumpStaging;
+            gates["diagnostics.allowEvidenceBundles"] = options.Diagnostics.AllowEvidenceBundles;
         }
 
         if (Contains(enabled, "Performance"))
