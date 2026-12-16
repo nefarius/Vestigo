@@ -795,11 +795,12 @@ public sealed partial class ConfigSnapshotManager
 
         private static void Merge(ref string? slot, ref bool conflict, string value)
         {
+            string normalized = value.Trim();
             if (slot is null)
             {
-                slot = value;
+                slot = normalized;
             }
-            else if (!TokenEquals(slot, value))
+            else if (!TokenEquals(slot, normalized))
             {
                 conflict = true;
             }
@@ -845,9 +846,15 @@ public sealed partial class ConfigSnapshotManager
                 ? MatchExplicitRegistrySelector(explicitSelector, entries, out explicitAmbiguous)
                 : [];
 
+            List<SnapshotRegistryEntry> rawLegacyMatches = [];
             List<(SnapshotRegistryEntry Entry, HashRank Rank)> legacyMatches = [];
             foreach (SnapshotRegistryEntry entry in entries)
             {
+                if (RegistryPathMatches(entry, key))
+                {
+                    rawLegacyMatches.Add(entry);
+                }
+
                 HashRank rank = RankLegacyExpectedKey(key, entry, entries);
                 if (rank != HashRank.None)
                 {
@@ -862,13 +869,10 @@ public sealed partial class ConfigSnapshotManager
                     continue;
                 }
 
-                if (legacyMatches.Count > 0)
+                if (rawLegacyMatches.Count > 0
+                    && HasMultipleRegistryIdentities(explicitMatches, rawLegacyMatches))
                 {
-                    List<SnapshotRegistryEntry> legacyEntries = legacyMatches.ConvertAll(match => match.Entry);
-                    if (HasMultipleRegistryIdentities(explicitMatches, legacyEntries))
-                    {
-                        continue;
-                    }
+                    continue;
                 }
 
                 ReadOnlySpan<char> body = explicitSelector.Text.AsSpan(explicitSelector.StartOffset, explicitSelector.Length);

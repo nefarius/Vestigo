@@ -847,9 +847,29 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
             Assert.Equal(secondNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag").Data);
         }
 
-        // Explicit :: vs legacy backslash collision (Part + Tail\Flag vs Part::Tail + Flag) must fail closed.
+        // Equivalent hashes with whitespace padding at the same rank must pass in either dictionary order.
+        foreach (Dictionary<string, string> paddedHashes in new[]
+        {
+            new Dictionary<string, string> { [colonKey] = liveHash, [jsonKey] = liveHash + " " },
+            new Dictionary<string, string> { [jsonKey] = " " + liveHash, [colonKey] = liveHash }
+        })
+        {
+            registry.Seed(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "REG_DWORD", secondNow);
+            ConfigSnapshotRestoreResult agreed = Ok(await manager.RestoreAsync(
+                "double-colon-single",
+                paths: null,
+                expectedCurrentHashes: paddedHashes,
+                force: false,
+                restorePermissions: false,
+                verify: false,
+                cancellationToken)).Value!;
+            Assert.Equal("restored", Assert.Single(agreed.Items).Status);
+        }
+
+        // Explicit :: vs legacy backslash collision (including when legacy matches both 32 and 64 views) must fail closed.
         registry.Seed(@"HKLM\SOFTWARE\Contoso\Part", @"Tail\Flag", "REG_DWORD", firstOriginal);
         registry.Seed(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "REG_DWORD", secondOriginal);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "REG_DWORD", secondOriginal, RegistryViewKind.Registry32);
         Ok(await manager.CreateAsync(
             "explicit-vs-legacy",
             files: null,
@@ -859,10 +879,12 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
             registryValues:
             [
                 new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso\Part", @"Tail\Flag", "64"),
-                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "64")
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "64"),
+                new RegistrySnapshotTarget(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "32")
             ]));
         registry.Seed(@"HKLM\SOFTWARE\Contoso\Part", @"Tail\Flag", "REG_DWORD", firstNow);
         registry.Seed(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "REG_DWORD", secondNow);
+        registry.Seed(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag", "REG_DWORD", secondNow, RegistryViewKind.Registry32);
 
         OperationResult<ConfigSnapshotRestoreResult> crossCollision = await manager.RestoreAsync(
             "explicit-vs-legacy",
@@ -887,7 +909,7 @@ public sealed class RegistryConfigSnapshotsTests : IDisposable
             restorePermissions: false,
             verify: false,
             cancellationToken)).Value!;
-        Assert.Equal(2, crossCollisionHash.Items.Count);
+        Assert.Equal(3, crossCollisionHash.Items.Count);
         Assert.All(crossCollisionHash.Items, entry => Assert.Equal("conflict", entry.Status));
         Assert.Equal(firstNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part", @"Tail\Flag").Data);
         Assert.Equal(secondNow, registry.Read(@"HKLM\SOFTWARE\Contoso\Part::Tail", "Flag").Data);
