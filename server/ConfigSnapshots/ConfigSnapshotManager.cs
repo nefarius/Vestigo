@@ -945,6 +945,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
                 bool protectStage = restorePermissions && !string.IsNullOrEmpty(entry.Sddl);
                 bool targetRestricted = false;
+                DeployCommitDisposition? commitFailure = null;
                 await using FileStream stream = OpenRead(blob.Value!);
                 OperationResult<DeployResult> deployed = await _deployer.DeployAsync(
                     stream,
@@ -1023,14 +1024,14 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                             return Task.FromResult<string?>(null);
                         }
                         : null,
-                    beforeCleanupStagedFile: protectStage ? path => _acl.TryApplyPrivateProtection(path) : null).ConfigureAwait(false);
+                    beforeCleanupStagedFile: protectStage ? path => _acl.TryApplyPrivateProtection(path) : null,
+                    reportCommitFailure: disposition => commitFailure = disposition).ConfigureAwait(false);
                 if (!deployed.Success)
                 {
                     string? error = deployed.Error;
                     if (targetRestricted)
                     {
-                        error = await DescribeRestrictedFailureAsync(entry, live, error, cancellationToken)
-                            .ConfigureAwait(false);
+                        error = DescribeRestrictedFailure(entry, live, error, commitFailure);
                     }
 
                     string status = deployed.ErrorCode == "conflict" ? "conflict" : "failed";
@@ -2175,26 +2176,23 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                (leftFlags & RestoredAttributes) == (rightFlags & RestoredAttributes);
     }
 
-    private async Task<string?> DescribeRestrictedFailureAsync(
+    private string? DescribeRestrictedFailure(
         SnapshotFileEntry entry,
         LiveFile live,
         string? error,
-        CancellationToken cancellationToken)
+        DeployCommitDisposition? disposition)
     {
-        string? current = await TryHashExistingAsync(entry.FullPath, cancellationToken).ConfigureAwait(false);
-        if (current is not null &&
-            live.Sha256 is not null &&
-            string.Equals(current, live.Sha256, StringComparison.OrdinalIgnoreCase))
+        // The deployer records which file remains. Re-hashing would skip a locked original and
+        // would also observe request cancellation before the previous ACL could be put back.
+        if (disposition == DeployCommitDisposition.OriginalRemains)
         {
             return TryRestoreObservedSddl(entry.FullPath, live.Sddl)
                 ? error
                 : AppendNote(error, "The existing file's permissions were narrowed and could not be restored.");
         }
 
-        if (current is not null && string.Equals(current, entry.Sha256, StringComparison.OrdinalIgnoreCase))
+        if (disposition == DeployCommitDisposition.SnapshotPublished)
         {
-            // A partial replace can publish the staged bytes and still report failure. Those bytes
-            // must not receive the widened ACL that belonged to the previous file.
             bool captured = TryRestoreObservedSddl(entry.FullPath, entry.Sddl);
             return AppendNote(
                 error,
@@ -2206,24 +2204,6 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         return AppendNote(
             error,
             "The previous permissions were not restored because the original file is no longer the one at that path.");
-    }
-
-    private async Task<string?> TryHashExistingAsync(string fullPath, CancellationToken cancellationToken)
-    {
-        try
-        {
-            if (!File.Exists(fullPath))
-            {
-                return null;
-            }
-
-            HashedFile hashed = await HashFileAsync(fullPath, cancellationToken).ConfigureAwait(false);
-            return hashed.Sha256;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return null;
-        }
     }
 
     private static string AppendNote(string? error, string note) =>

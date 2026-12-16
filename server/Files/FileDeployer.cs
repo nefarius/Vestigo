@@ -24,6 +24,19 @@ public sealed record DeployRequest(
     long MaxBytes = long.MaxValue,
     string? ExpectedSha256 = null);
 
+/// <summary>Which file is at the target after a failed commit. Callers use this to restore permissions without reopening a locked file.</summary>
+public enum DeployCommitDisposition
+{
+    /// <summary>The pre-replace file is still at the target path.</summary>
+    OriginalRemains,
+
+    /// <summary>The staged bytes were moved onto the target even though the commit returned failure.</summary>
+    SnapshotPublished,
+
+    /// <summary>The target is missing or is no longer the pre-replace file, and the staged bytes were not published there.</summary>
+    OriginalMissing
+}
+
 /// <summary>Outcome of a deployment. AsideFile is the renamed previous file when the target was locked; AsideCleanup is scheduled_on_reboot or failed.</summary>
 public sealed record DeployResult(
     string FullPath,
@@ -54,7 +67,8 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         Func<CancellationToken, Task<string?>>? confirmBeforeCommit = null,
         Func<string, FileStream>? createStagedFile = null,
         Func<string, CancellationToken, Task<string?>>? prepareStagedBeforeCommit = null,
-        Action<string>? beforeCleanupStagedFile = null)
+        Action<string>? beforeCleanupStagedFile = null,
+        Action<DeployCommitDisposition>? reportCommitFailure = null)
     {
         string? expected = null;
         if (request.ExpectedSha256 is not null)
@@ -185,10 +199,11 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
                 }
             }
 
-            return MoveAside(temp, target, size, hash);
+            return MoveAside(temp, target, size, hash, reportCommitFailure);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            reportCommitFailure?.Invoke(ClassifyUnexpectedCommitFailure(target, temp));
             return Fail("io_error", $"{ex.GetType().Name}: {ex.Message}");
         }
         finally
@@ -226,10 +241,12 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
                 try
                 {
                     File.Move(staged, destination);
+                    reportCommitFailure?.Invoke(DeployCommitDisposition.SnapshotPublished);
                 }
                 catch (Exception move) when (move is IOException or UnauthorizedAccessException)
                 {
                     keepTemp = true;
+                    reportCommitFailure?.Invoke(DeployCommitDisposition.OriginalMissing);
                     return Fail(
                         "io_error",
                         $"Replace removed '{destination}' ({failure.GetType().Name}: {failure.Message}). The replacement remains at '{staged}'.");
@@ -239,6 +256,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
             }
 
             keepTemp = true;
+            reportCommitFailure?.Invoke(DeployCommitDisposition.OriginalMissing);
             return Fail(
                 "io_error",
                 $"{failure.GetType().Name}: {failure.Message} The replacement remains at '{staged}'.");
@@ -286,7 +304,39 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         }
     }
 
-    private OperationResult<DeployResult> MoveAside(string temp, string target, long size, string hash)
+    private static DeployCommitDisposition ClassifyUnexpectedCommitFailure(string target, string staged)
+    {
+        bool targetExists = false;
+        bool stagedExists = false;
+        try
+        {
+            targetExists = File.Exists(target);
+            stagedExists = File.Exists(staged);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return DeployCommitDisposition.OriginalMissing;
+        }
+
+        if (!stagedExists && targetExists)
+        {
+            return DeployCommitDisposition.SnapshotPublished;
+        }
+
+        if (targetExists && stagedExists)
+        {
+            return DeployCommitDisposition.OriginalRemains;
+        }
+
+        return DeployCommitDisposition.OriginalMissing;
+    }
+
+    private OperationResult<DeployResult> MoveAside(
+        string temp,
+        string target,
+        long size,
+        string hash,
+        Action<DeployCommitDisposition>? reportCommitFailure)
     {
         string aside = $"{target}.vestigo-old-{Guid.NewGuid():N}";
         try
@@ -295,6 +345,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            reportCommitFailure?.Invoke(DeployCommitDisposition.OriginalRemains);
             return Fail(
                 "file_locked",
                 $"'{target}' is locked and cannot be renamed ({ex.Message}). Retry with deferToReboot=true to replace it at the next reboot.");
@@ -306,15 +357,20 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            bool restored = false;
             try
             {
                 File.Move(aside, target);
+                restored = true;
             }
             catch (Exception restore) when (restore is IOException or UnauthorizedAccessException)
             {
                 logger?.LogError(restore, "Could not restore {Target} from {Aside}", target, aside);
             }
 
+            reportCommitFailure?.Invoke(restored
+                ? DeployCommitDisposition.OriginalRemains
+                : DeployCommitDisposition.OriginalMissing);
             return Fail("io_error", $"Could not move the new file into place: {ex.Message}");
         }
 
