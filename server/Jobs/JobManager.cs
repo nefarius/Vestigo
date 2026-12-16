@@ -163,7 +163,7 @@ public sealed class JobContext
             byte[] bytes = TruncationMarker();
             if (_directSpools)
             {
-                SyncPendingUnlocked();
+                SyncPendingUnlocked(flushIncompleteUtf8: true);
                 Append(OutputPath, bytes);
             }
             else
@@ -209,13 +209,16 @@ public sealed class JobContext
 
     /// <summary>
     ///     Appends direct-child bytes not yet copied into <see cref="OutputPath" />.
-    ///     Pending stdout is copied before pending stderr. The combined file only grows.
+    ///     Pending stdout is copied before pending stderr. Incomplete trailing UTF-8 sequences
+    ///     stay in their respective direct spool until completed or flushed at exit. The combined file only grows.
     /// </summary>
-    internal void SyncDirectSpools()
+    internal void SyncDirectSpools() => SyncDirectSpools(flushIncompleteUtf8: false);
+
+    private void SyncDirectSpools(bool flushIncompleteUtf8)
     {
         lock (_gate)
         {
-            if (SyncPendingUnlocked() > 0)
+            if (SyncPendingUnlocked(flushIncompleteUtf8) > 0)
             {
                 SignalOutput();
             }
@@ -226,11 +229,11 @@ public sealed class JobContext
     ///     Reads the three spool lengths under the same lock <see cref="AppendCapped" /> holds.
     ///     A combined read copies direct-child bytes first so the combined length matches that append-only file.
     /// </summary>
-    internal (long Combined, long Stdout, long Stderr) SnapshotLengths(bool syncDirectSpools)
+    internal (long Combined, long Stdout, long Stderr) SnapshotLengths(bool syncDirectSpools, bool flushIncompleteUtf8 = false)
     {
         lock (_gate)
         {
-            if (syncDirectSpools && SyncPendingUnlocked() > 0)
+            if (syncDirectSpools && SyncPendingUnlocked(flushIncompleteUtf8) > 0)
             {
                 SignalOutput();
             }
@@ -240,10 +243,11 @@ public sealed class JobContext
     }
 
     /// <summary>
-    ///     Copies any direct child stdout and stderr bytes not yet appended to <see cref="OutputPath" />.
-    ///     Interactive launches call this again when the process exits.
+    ///     Copies any direct child stdout and stderr bytes not yet appended to <see cref="OutputPath" />,
+    ///     flushing any incomplete trailing UTF-8 bytes at process completion.
+    ///     Interactive launches and job completion call this when the process exits.
     /// </summary>
-    internal void MaterializeCombined() => SyncDirectSpools();
+    internal void MaterializeCombined() => SyncDirectSpools(flushIncompleteUtf8: true);
 
     internal Task WaitForOutputAsync(CancellationToken cancellationToken)
     {
@@ -277,7 +281,7 @@ public sealed class JobContext
 
             if (_directSpools)
             {
-                SyncPendingUnlocked();
+                SyncPendingUnlocked(flushIncompleteUtf8: true);
             }
 
             if (streamPath is not null)
@@ -301,27 +305,26 @@ public sealed class JobContext
     }
 
     /// <summary>Caller holds <see cref="_gate" />. Returns how many new bytes were appended to the combined log.</summary>
-    private long SyncPendingUnlocked()
+    private long SyncPendingUnlocked(bool flushIncompleteUtf8)
     {
         if (!_directSpools)
         {
             return 0;
         }
 
-        long copied = CopyNew(StdoutPath, ref _syncedStdout);
-        copied += CopyNew(StderrPath, ref _syncedStderr);
+        long copied = CopyNew(StdoutPath, ref _syncedStdout, flushIncompleteUtf8);
+        copied += CopyNew(StderrPath, ref _syncedStderr, flushIncompleteUtf8);
         return copied;
     }
 
-    private long CopyNew(string source, ref long synced)
+    private long CopyNew(string source, ref long synced, bool flushIncompleteUtf8)
     {
-        long length = FileLength(source);
-        if (length <= synced)
+        if (!File.Exists(source))
         {
             return 0;
         }
 
-        long copied = CopyRange(source, synced, length - synced, OutputPath);
+        long copied = CopyRange(source, synced, OutputPath, flushIncompleteUtf8);
         synced += copied;
         return copied;
     }
@@ -342,25 +345,39 @@ public sealed class JobContext
         stream.Write(bytes);
     }
 
-    private static long CopyRange(string source, long offset, long count, string destination)
+    private static long CopyRange(string source, long offset, string destination, bool flushIncompleteUtf8)
     {
         long copied = 0;
         try
         {
             using FileStream input = new(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            if (offset > input.Length)
+            long length = input.Length;
+            if (length <= offset)
             {
                 return 0;
             }
 
-            using FileStream output = new(destination, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-            if (offset > 0)
+            long targetEnd = length;
+            if (!flushIncompleteUtf8)
             {
-                input.Seek(offset, SeekOrigin.Begin);
+                long available = length - offset;
+                int tailLength = (int)Math.Min(available, 4);
+                byte[] tail = new byte[tailLength];
+                input.Seek(length - tailLength, SeekOrigin.Begin);
+                int tailRead = ReadAll(input, tail, tailLength);
+                int safeTail = JobManager.Utf8SafeLength(tail, tailRead, endOfData: false);
+                targetEnd = (length - tailLength) + safeTail;
+                if (targetEnd <= offset)
+                {
+                    return 0;
+                }
             }
 
+            using FileStream output = new(destination, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            input.Seek(offset, SeekOrigin.Begin);
+
             byte[] buffer = new byte[8192];
-            long remaining = Math.Min(count, input.Length - offset);
+            long remaining = targetEnd - offset;
             while (remaining > 0)
             {
                 int read = input.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
@@ -380,6 +397,23 @@ public sealed class JobContext
         }
 
         return copied;
+    }
+
+    private static int ReadAll(FileStream input, byte[] buffer, int count)
+    {
+        int total = 0;
+        while (total < count)
+        {
+            int read = input.Read(buffer, total, count - total);
+            if (read <= 0)
+            {
+                break;
+            }
+
+            total += read;
+        }
+
+        return total;
     }
 
     private static byte[] TruncationMarker() =>
@@ -796,7 +830,7 @@ public sealed class JobManager : BackgroundService
         // this page sees every flushed byte. If it becomes terminal while the lengths are measured,
         // finished stays false so the caller polls once more and cannot miss the tail.
         bool finished = entry.State != JobState.Running;
-        List<SpoolSpan> spans = SpansFor(entry.Context, stream);
+        List<SpoolSpan> spans = SpansFor(entry.Context, stream, flushIncompleteUtf8: finished);
         long total = 0;
         foreach (SpoolSpan span in spans)
         {
@@ -976,12 +1010,14 @@ public sealed class JobManager : BackgroundService
             StateName(entry.State)));
     }
 
-    private static List<SpoolSpan> SpansFor(JobContext context, string stream)
+    private static List<SpoolSpan> SpansFor(JobContext context, string stream, bool flushIncompleteUtf8 = false)
     {
         // One locked snapshot. AppendCapped updates a stream file and the combined file under the same lock,
         // so a service job's combined length cannot be observed mid-write. Interactive jobs copy new
         // split-spool bytes onto the combined file first; that file is append-only, so combined offsets do not shift.
-        (long combined, long stdout, long stderr) = context.SnapshotLengths(syncDirectSpools: stream == "combined");
+        (long combined, long stdout, long stderr) = context.SnapshotLengths(
+            syncDirectSpools: stream == "combined",
+            flushIncompleteUtf8: flushIncompleteUtf8);
         if (stream == "stdout")
         {
             return [new SpoolSpan(context.StdoutPath, stdout)];

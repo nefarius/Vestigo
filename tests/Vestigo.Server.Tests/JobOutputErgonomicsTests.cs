@@ -384,6 +384,73 @@ public class JobOutputErgonomicsTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadOutputAsync_DirectSpoolsKeepUtf8IntactAcrossInterleavedStdoutAndStderr()
+    {
+        JobManager jobs = CreateJobs();
+        TaskCompletionSource firstChunk = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource finishCharacter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource secondChunk = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        string id = await Start(jobs, async (context, token) =>
+        {
+            context.UseDirectSpools();
+            await AppendSpoolBytesAsync(context.StdoutPath, [0xE2, 0x82], token);
+            await AppendSpoolAsync(context.StderrPath, "X\n", token);
+            context.SyncDirectSpools();
+            firstChunk.TrySetResult();
+            await finishCharacter.Task.WaitAsync(token);
+            await AppendSpoolBytesAsync(context.StdoutPath, [0xAC], token);
+            context.SyncDirectSpools();
+            secondChunk.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        });
+
+        try
+        {
+            await firstChunk.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            JobOutputPage first = await Read(jobs, id, stream: "combined");
+            Assert.Equal("X\n", first.Text);
+            Assert.DoesNotContain('\uFFFD', first.Text);
+            Assert.Equal(2L, first.NextOffset);
+
+            finishCharacter.TrySetResult();
+            await secondChunk.Task.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+            JobOutputPage second = await Read(jobs, id, offset: first.NextOffset, stream: "combined");
+            Assert.Equal("\u20AC", second.Text);
+            Assert.DoesNotContain('\uFFFD', second.Text);
+            Assert.Equal(2L, second.StartOffset);
+            Assert.Equal(5L, second.NextOffset);
+        }
+        finally
+        {
+            finishCharacter.TrySetResult();
+            jobs.Cancel(id);
+        }
+    }
+
+    [Fact]
+    public async Task ReadOutputAsync_DirectSpoolsFlushIncompleteUtf8OnCompletion()
+    {
+        JobManager jobs = CreateJobs();
+        string id = await Start(jobs, async (context, token) =>
+        {
+            context.UseDirectSpools();
+            await AppendSpoolBytesAsync(context.StdoutPath, [0xE2, 0x82], token);
+            await AppendSpoolAsync(context.StderrPath, "X\n", token);
+            context.SyncDirectSpools();
+            return 0;
+        });
+        await AwaitJob(jobs, id);
+
+        JobOutputPage page = await Read(jobs, id, stream: "combined");
+        Assert.StartsWith("X\n", page.Text, StringComparison.Ordinal);
+        Assert.Contains('\uFFFD', page.Text);
+        Assert.Equal(4L, page.NextOffset);
+        Assert.Equal(4L, page.TotalBytes);
+        Assert.True(page.Completed);
+    }
+
+    [Fact]
     public async Task ReadOutputAsync_FromEndKeepsUtf8CharactersIntact()
     {
         string tail = "\u00E9\u00DF\u20AC\U0001F642";
