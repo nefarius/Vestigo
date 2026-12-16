@@ -1398,6 +1398,12 @@ public sealed class ConfigSnapshotsTests : IDisposable
     {
         string file = Write("identity.txt", "one"u8.ToArray());
         Assert.True(FileInstanceIdentity.TryRead(file, out FileInstanceIdentity first));
+        using (FileStream held = new(file, FileMode.Open, FileAccess.Write, FileShare.None))
+        {
+            Assert.True(FileInstanceIdentity.TryRead(held.SafeFileHandle, out FileInstanceIdentity fromHandle));
+            Assert.Equal(first, fromHandle);
+        }
+
         File.WriteAllBytes(file, "one-rewritten-longer"u8.ToArray());
         File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddHours(1));
         Assert.True(FileInstanceIdentity.TryRead(file, out FileInstanceIdentity second));
@@ -1507,6 +1513,86 @@ public sealed class ConfigSnapshotsTests : IDisposable
         Assert.Contains("another name", item.Error);
         Assert.Equal("original-secret", File.ReadAllText(file));
         Assert.Equal(widenedSddl, _acl.ReadSddl(file));
+    }
+
+    [Fact]
+    public async Task Restore_WhenCapturedAclCannotBeApplied_LeavesMatchingBytesUnchanged()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        const string capturedSddl = "O:SYG:SYD:P(A;;FA;;;SY)";
+        const string widenedSddl = "O:SYG:SYD:(A;;FA;;;WD)";
+        _acl.Set("secret.txt", capturedSddl);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-meta-fail",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        _acl.Set("secret.txt", widenedSddl);
+        _acl.FailApplyError = "Simulated DACL failure.";
+
+        ConfigSnapshotRestoreResult restored = Ok(await Manager().RestoreAsync(
+            "sec-meta-fail",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("restored", item.Status);
+        Assert.False(item.PermissionsRestored);
+        Assert.Contains("Simulated DACL failure", item.Error);
+        Assert.Equal(widenedSddl, _acl.ReadSddl(file));
+        Assert.DoesNotContain("D:P(A;;FA;;;SY)(A;;FA;;;BA)", _acl.Applied);
+    }
+
+    [Fact]
+    public async Task Restore_WithExpectedAbsent_LeavesAFileCreatedDuringTheProbe()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        _acl.Set("secret.txt", "O:SYG:SYD:P(A;;FA;;;SY)");
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-absent",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        File.Delete(file);
+        _acl.OnTryApplySddl = (path, _) =>
+        {
+            if (Path.GetFileName(path).StartsWith(".vestigo-acl-probe-", StringComparison.OrdinalIgnoreCase))
+            {
+                File.WriteAllBytes(file, "intruder"u8.ToArray());
+            }
+        };
+
+        ConfigSnapshotRestoreResult restored = Ok(await Manager().RestoreAsync(
+            "sec-absent",
+            paths: null,
+            expectedCurrentHashes: new Dictionary<string, string>
+            {
+                [Alias("secret.txt")] = ConfigSnapshotManager.AbsentToken
+            },
+            force: false,
+            verify: false,
+            restorePermissions: true,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("conflict", item.Status);
+        Assert.Equal("intruder", File.ReadAllText(file));
     }
 
     [Fact]

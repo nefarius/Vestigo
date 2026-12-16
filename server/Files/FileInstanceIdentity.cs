@@ -41,13 +41,27 @@ public readonly partial record struct FileInstanceIdentity(ulong Volume, ulong I
     }
 
     /// <summary>Reads the id of an already-open file. The handle needs attribute access only.</summary>
-    [SupportedOSPlatform("windows6.0.6000")]
     public static bool TryRead(SafeFileHandle handle, out FileInstanceIdentity identity)
     {
         identity = default;
         try
         {
-            return handle is { IsInvalid: false, IsClosed: false } && TryReadHandle(handle, out identity);
+            if (handle is not { IsInvalid: false, IsClosed: false })
+            {
+                return false;
+            }
+
+            if (OperatingSystem.IsWindows())
+            {
+                return TryReadHandle(handle, out identity);
+            }
+
+            if (OperatingSystem.IsLinux())
+            {
+                return TryReadLinuxHandle(handle, out identity);
+            }
+
+            return false;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -96,12 +110,40 @@ public readonly partial record struct FileInstanceIdentity(ulong Volume, ulong I
 
     private const int AtSymlinkNoFollow = 0x100;
 
+    private const int AtEmptyPath = 0x1000;
+
     private const uint StatxBasicStats = 0x7ff;
 
     private const uint StatxIno = 0x100;
 
     [LibraryImport("libc", EntryPoint = "statx", SetLastError = true)]
     private static unsafe partial int Statx(int dirFd, byte* path, int flags, uint mask, byte* buffer);
+
+    private static unsafe bool TryReadLinuxHandle(SafeFileHandle handle, out FileInstanceIdentity identity)
+    {
+        identity = default;
+        bool added = false;
+        try
+        {
+            handle.DangerousAddRef(ref added);
+            Span<byte> buffer = stackalloc byte[256];
+            byte* empty = stackalloc byte[1];
+            int result;
+            fixed (byte* bufferPointer = buffer)
+            {
+                result = Statx((int)handle.DangerousGetHandle(), empty, AtEmptyPath, StatxBasicStats, bufferPointer);
+            }
+
+            return result == 0 && TryReadLinuxIdentity(buffer, out identity);
+        }
+        finally
+        {
+            if (added)
+            {
+                handle.DangerousRelease();
+            }
+        }
+    }
 
     private static unsafe bool TryReadLinux(string path, out FileInstanceIdentity identity)
     {

@@ -966,9 +966,18 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 FileInstanceIdentity? restrictedIdentity = null;
                 DeployCommitReport? commitFailure = null;
                 await using FileStream stream = OpenRead(blob.Value!);
+                bool rejectIfPresent = guard
+                    && string.Equals(
+                        LookupExpected(expectedCurrentHashes!, entry),
+                        AbsentToken,
+                        StringComparison.OrdinalIgnoreCase);
                 OperationResult<DeployResult> deployed = await _deployer.DeployAsync(
                     stream,
-                    new DeployRequest(entry.FullPath, Overwrite: true, ExpectedSha256: entry.Sha256),
+                    new DeployRequest(
+                        entry.FullPath,
+                        Overwrite: true,
+                        ExpectedSha256: entry.Sha256,
+                        RejectIfPresent: rejectIfPresent),
                     cancellationToken,
                     guard
                         ? async token =>
@@ -1048,7 +1057,15 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                             return Task.FromResult<string?>(null);
                         }
                         : null,
-                    beforeCleanupStagedFile: protectStage ? path => _acl.TryApplyPrivateProtection(path) : null,
+                    beforeCleanupStagedFile: protectStage
+                        ? (path, id) =>
+                        {
+                            if (id is { } expected)
+                            {
+                                _acl.TryApplyPrivateProtectionToInstance(path, expected);
+                            }
+                        }
+                        : null,
                     reportCommitFailure: report => commitFailure = report).ConfigureAwait(false);
                 if (!deployed.Success)
                 {
@@ -1070,6 +1087,20 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
                 replacedExisting = deployed.Value!.ReplacedExisting;
                 publishedInstance = deployed.Value.PublishedInstance;
+                if (publishedInstance is { } expected
+                    && (!FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity publishedNow)
+                        || publishedNow != expected))
+                {
+                    return Item(
+                        entry,
+                        "failed",
+                        false,
+                        false,
+                        null,
+                        "The published file could not be confirmed, so its permissions were not changed.",
+                        []);
+                }
+
                 committed = true;
             }
             else
@@ -1113,7 +1144,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 }
                 else if (stagedPermissionsApplied)
                 {
-                    permissionNote = ApplyPublishedSddl(entry, publishedInstance, out permissionsRestored);
+                    permissionNote = ApplyPublishedSddl(entry, publishedInstance, privateFallback: true, out permissionsRestored);
                 }
                 else if (!FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity current))
                 {
@@ -1121,7 +1152,7 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 }
                 else
                 {
-                    permissionNote = ApplyPublishedSddl(entry, current, out permissionsRestored);
+                    permissionNote = ApplyPublishedSddl(entry, current, privateFallback: false, out permissionsRestored);
                 }
             }
 
@@ -2223,16 +2254,22 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
         FileInstanceIdentity? reported = report?.Instance;
         if (disposition == DeployCommitDisposition.OriginalRemains)
         {
-            if (!OriginalInstanceRemains(entry.FullPath, restrictedIdentity, reported))
+            string rollbackPath = report?.Location is { Length: > 0 } retained ? retained : entry.FullPath;
+            if (!OriginalInstanceRemains(rollbackPath, restrictedIdentity, reported))
             {
                 return AppendNote(
                     error,
-                    "The previous permissions were not restored because the original file is no longer the one at that path.");
+                    string.Equals(rollbackPath, entry.FullPath, StringComparison.OrdinalIgnoreCase)
+                        ? "The previous permissions were not restored because the original file is no longer the one at that path."
+                        : $"The previous permissions were not restored. The original file was not confirmed at '{rollbackPath}'.");
             }
 
-            return TryRestoreObservedSddl(entry.FullPath, restrictedSddl, restrictedIdentity)
+            string? noted = string.Equals(rollbackPath, entry.FullPath, StringComparison.OrdinalIgnoreCase)
                 ? error
-                : AppendNote(error, "The existing file's permissions were narrowed and could not be restored.");
+                : AppendNote(error, $"The original file remains at '{rollbackPath}'.");
+            return TryRestoreObservedSddl(rollbackPath, restrictedSddl, restrictedIdentity)
+                ? noted
+                : AppendNote(noted, "The existing file's permissions were narrowed and could not be restored.");
         }
 
         if (disposition == DeployCommitDisposition.SnapshotPublished)
@@ -2312,7 +2349,11 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
     private static bool SoleName(string path) =>
         FileInstanceIdentity.TryGetLinkCount(path, out int links) && links == 1;
 
-    private string? ApplyPublishedSddl(SnapshotFileEntry entry, FileInstanceIdentity? published, out bool restored)
+    private string? ApplyPublishedSddl(
+        SnapshotFileEntry entry,
+        FileInstanceIdentity? published,
+        bool privateFallback,
+        out bool restored)
     {
         restored = false;
         if (published is not { } expected)
@@ -2332,6 +2373,13 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                 && aclError.Contains("another name", StringComparison.Ordinal))
             {
                 return aclError;
+            }
+
+            if (!privateFallback)
+            {
+                return string.IsNullOrWhiteSpace(aclError)
+                    ? "Captured permissions could not be restored."
+                    : aclError;
             }
 
             return _acl.TryApplyPrivateProtectionToInstance(entry.FullPath, expected)

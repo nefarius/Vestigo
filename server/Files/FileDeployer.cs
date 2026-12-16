@@ -22,7 +22,8 @@ public sealed record DeployRequest(
     bool Overwrite = false,
     bool DeferToReboot = false,
     long MaxBytes = long.MaxValue,
-    string? ExpectedSha256 = null);
+    string? ExpectedSha256 = null,
+    bool RejectIfPresent = false);
 
 /// <summary>Which file is at the target after a failed commit. Callers use this to restore permissions without reopening a locked file.</summary>
 public enum DeployCommitDisposition
@@ -42,7 +43,10 @@ public enum DeployCommitDisposition
 ///     A null instance with <see cref="DeployCommitDisposition.OriginalRemains" /> means the path could not be opened,
 ///     which is what an exclusive lock looks like.
 /// </summary>
-public readonly record struct DeployCommitReport(DeployCommitDisposition Disposition, FileInstanceIdentity? Instance);
+public readonly record struct DeployCommitReport(
+    DeployCommitDisposition Disposition,
+    FileInstanceIdentity? Instance,
+    string? Location = null);
 
 /// <summary>Outcome of a deployment. AsideFile is the renamed previous file when the target was locked; AsideCleanup is scheduled_on_reboot or failed.</summary>
 public sealed record DeployResult(
@@ -69,6 +73,9 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
     /// <summary>Runs after staging and before the target is replaced. Tests use it to fail a prepared restore.</summary>
     internal Action? BeforeReplaceAttempt { get; init; }
 
+    /// <summary>Runs after the original was renamed aside and before the staged file takes its place.</summary>
+    internal Action? BeforeStagedMove { get; init; }
+
     private const string TempPrefix = ".vestigo-upload-";
 
     public async Task<OperationResult<DeployResult>> DeployAsync(
@@ -78,7 +85,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         Func<CancellationToken, Task<string?>>? confirmBeforeCommit = null,
         Func<string, FileStream>? createStagedFile = null,
         Func<string, CancellationToken, Task<string?>>? prepareStagedBeforeCommit = null,
-        Action<string>? beforeCleanupStagedFile = null,
+        Action<string, FileInstanceIdentity?>? beforeCleanupStagedFile = null,
         Action<DeployCommitReport>? reportCommitFailure = null)
     {
         string? expected = null;
@@ -114,6 +121,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         string temp = Path.Combine(directory, TempPrefix + Guid.NewGuid().ToString("N") + ".tmp");
         bool keepTemp = false;
         FileInstanceIdentity? identityBeforeReplace = null;
+        FileInstanceIdentity? stagedIdentity = null;
         bool replacementAttempted = false;
         try
         {
@@ -143,6 +151,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
 
                 await output.FlushAsync(cancellationToken).ConfigureAwait(false);
                 hash = Convert.ToHexString(hasher.GetHashAndReset());
+                stagedIdentity = ReadIdentity(output);
             }
 
             if (expected is not null && !string.Equals(expected, hash, StringComparison.Ordinal))
@@ -166,21 +175,30 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
             }
 
             existed = File.Exists(target);
+            if (request.RejectIfPresent && existed)
+            {
+                return Fail("conflict", "The target appeared after confirmation and was left unchanged.");
+            }
+
             if (!existed)
             {
                 try
                 {
-                    FileInstanceIdentity? createdIdentity = ReadIdentity(temp);
                     File.Move(temp, target, overwrite: false);
-                    return Ok(new DeployResult(target, size, hash, false, false, PublishedInstance: createdIdentity));
+                    return Ok(new DeployResult(target, size, hash, false, false, PublishedInstance: stagedIdentity));
                 }
                 catch (IOException) when (File.Exists(target))
                 {
-                    existed = true;
-                    if (!request.Overwrite)
+                    if (!request.Overwrite || request.RejectIfPresent)
                     {
-                        return Fail("already_exists", $"File already exists: '{target}'. Pass overwrite=true to replace it.");
+                        return Fail(
+                            request.RejectIfPresent ? "conflict" : "already_exists",
+                            request.RejectIfPresent
+                                ? "The target appeared after confirmation and was left unchanged."
+                                : $"File already exists: '{target}'. Pass overwrite=true to replace it.");
                     }
+
+                    existed = true;
                 }
             }
 
@@ -198,7 +216,6 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
 
             (long Length, DateTime LastWriteUtc)? beforeReplace = TryReadReplaceStamp(target);
             identityBeforeReplace = ReadIdentity(target);
-            FileInstanceIdentity? stagedIdentity = ReadIdentity(temp);
             BeforeReplaceAttempt?.Invoke();
             replacementAttempted = true;
             try
@@ -217,7 +234,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
                 }
             }
 
-            return MoveAside(temp, target, size, hash, reportCommitFailure);
+            return MoveAside(temp, target, size, hash, stagedIdentity, reportCommitFailure);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -234,7 +251,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
             {
                 try
                 {
-                    beforeCleanupStagedFile(temp);
+                    beforeCleanupStagedFile(temp, stagedIdentity);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -264,9 +281,8 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         {
             if (!File.Exists(destination) && File.Exists(staged))
             {
-                // A same-volume move keeps this id. Reading it afterwards would name whatever file
-                // a later writer had put at the destination.
-                FileInstanceIdentity? stagedIdentity = ReadIdentity(staged);
+                // A same-volume move keeps this id. Reading the path now would name whatever file
+                // a later writer had put at the stage name. The id was taken from the open handle.
                 try
                 {
                     File.Move(staged, destination);
@@ -397,11 +413,26 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
     private static FileInstanceIdentity? ReadIdentity(string path) =>
         FileInstanceIdentity.TryRead(path, out FileInstanceIdentity identity) ? identity : null;
 
+    private static FileInstanceIdentity? ReadIdentity(FileStream stream)
+    {
+        try
+        {
+            return FileInstanceIdentity.TryRead(stream.SafeFileHandle, out FileInstanceIdentity identity)
+                ? identity
+                : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     private OperationResult<DeployResult> MoveAside(
         string temp,
         string target,
         long size,
         string hash,
+        FileInstanceIdentity? stagedIdentity,
         Action<DeployCommitReport>? reportCommitFailure)
     {
         string aside = $"{target}.vestigo-old-{Guid.NewGuid():N}";
@@ -418,7 +449,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
                 $"'{target}' is locked and cannot be renamed ({ex.Message}). Retry with deferToReboot=true to replace it at the next reboot.");
         }
 
-        FileInstanceIdentity? stagedIdentity = ReadIdentity(temp);
+        BeforeStagedMove?.Invoke();
         try
         {
             File.Move(temp, target, overwrite: false);
@@ -438,7 +469,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
 
             reportCommitFailure?.Invoke(restored
                 ? new DeployCommitReport(DeployCommitDisposition.OriginalRemains, ReadIdentity(target) ?? beforeMove)
-                : new DeployCommitReport(DeployCommitDisposition.OriginalMissing, null));
+                : new DeployCommitReport(DeployCommitDisposition.OriginalRemains, beforeMove, aside));
             return Fail("io_error", $"Could not move the new file into place: {ex.Message}");
         }
 
