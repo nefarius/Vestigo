@@ -457,6 +457,137 @@ public sealed class DiagnosticBundleTests : IDisposable
     }
 
     [Fact]
+    public void Redactor_RedactsAuthorizationHeaderPropertiesInJson()
+    {
+        const string json = """
+            {
+              "headers": {
+                "Authorization": "Bearer eyJ.secret.1",
+                "Proxy-Authorization": "Basic dXNlcjpwYXNz",
+                "Accept": "application/json"
+              },
+              "multi": {
+                "Authorization": ["Bearer arr-tok-1", "Basic YXJyOnBhc3M="]
+              },
+              "authorization": {
+                "mode": "rbac",
+                "enabled": true
+              },
+              "authorizationMode": "windows",
+              "already": {
+                "Authorization": "Bearer [REDACTED]"
+              }
+            }
+            """;
+
+        EvidenceRedaction redacted = EvidenceRedactor.Redact(json);
+        Assert.Equal(4, redacted.RedactionCount);
+        Assert.DoesNotContain("eyJ.secret.1", redacted.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("dXNlcjpwYXNz", redacted.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("arr-tok-1", redacted.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("YXJyOnBhc3M=", redacted.RedactedText, StringComparison.Ordinal);
+
+        JsonNode parsed = JsonNode.Parse(redacted.RedactedText)!;
+        Assert.Equal("Bearer [REDACTED]", parsed["headers"]!["Authorization"]!.GetValue<string>());
+        Assert.Equal("Basic [REDACTED]", parsed["headers"]!["Proxy-Authorization"]!.GetValue<string>());
+        Assert.Equal("application/json", parsed["headers"]!["Accept"]!.GetValue<string>());
+        Assert.Equal("Bearer [REDACTED]", parsed["multi"]!["Authorization"]![0]!.GetValue<string>());
+        Assert.Equal("Basic [REDACTED]", parsed["multi"]!["Authorization"]![1]!.GetValue<string>());
+        Assert.Equal("rbac", parsed["authorization"]!["mode"]!.GetValue<string>());
+        Assert.True(parsed["authorization"]!["enabled"]!.GetValue<bool>());
+        Assert.Equal("windows", parsed["authorizationMode"]!.GetValue<string>());
+        Assert.Equal("Bearer [REDACTED]", parsed["already"]!["Authorization"]!.GetValue<string>());
+
+        EvidenceRedaction idempotent = EvidenceRedactor.Redact(redacted.RedactedText);
+        Assert.Equal(0, idempotent.RedactionCount);
+
+        EvidenceRedaction noDoubleMask = EvidenceRedactor.Redact("""{"Authorization":"Bearer tok-1"}""", ["REDACTED"]);
+        Assert.Equal(1, noDoubleMask.RedactionCount);
+        Assert.Equal("Bearer [REDACTED]", JsonNode.Parse(noDoubleMask.RedactedText)!["Authorization"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void Redactor_AppliesCallerLiteralsToJsonScalarsAndPropertyNames()
+    {
+        EvidenceRedaction numberObject = EvidenceRedactor.Redact("""{"pin":424242,"ok":true}""", ["424242"]);
+        Assert.Equal(1, numberObject.RedactionCount);
+        Assert.DoesNotContain("424242", numberObject.RedactedText, StringComparison.Ordinal);
+        JsonNode parsedObject = JsonNode.Parse(numberObject.RedactedText)!;
+        Assert.Equal(EvidenceRedactor.Marker, parsedObject["pin"]!.GetValue<string>());
+        Assert.True(parsedObject["ok"]!.GetValue<bool>());
+
+        EvidenceRedaction numberArray = EvidenceRedactor.Redact("""[424242,14242429,true]""", ["424242"]);
+        Assert.Equal(2, numberArray.RedactionCount);
+        Assert.DoesNotContain("424242", numberArray.RedactedText, StringComparison.Ordinal);
+        JsonNode parsedArray = JsonNode.Parse(numberArray.RedactedText)!;
+        Assert.Equal(EvidenceRedactor.Marker, parsedArray[0]!.GetValue<string>());
+        Assert.Equal("1[REDACTED]9", parsedArray[1]!.GetValue<string>());
+        Assert.True(parsedArray[2]!.GetValue<bool>());
+
+        const string keyJson = """
+            {
+              "tenant-424242": "ok",
+              "user-alice": 1,
+              "user-bob": 2,
+              "secret-424242": "hunter2"
+            }
+            """;
+        EvidenceRedaction keyed = EvidenceRedactor.Redact(keyJson, ["424242", "alice", "bob"]);
+        Assert.Equal(5, keyed.RedactionCount);
+        Assert.DoesNotContain("424242", keyed.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("alice", keyed.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("bob", keyed.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("hunter2", keyed.RedactedText, StringComparison.Ordinal);
+
+        JsonObject parsedKeys = JsonNode.Parse(keyed.RedactedText)!.AsObject();
+        Assert.Equal("ok", parsedKeys["tenant-[REDACTED]"]!.GetValue<string>());
+        Assert.Equal(1, parsedKeys["user-[REDACTED]"]!.GetValue<int>());
+        Assert.Equal(2, parsedKeys["user-[REDACTED]#2"]!.GetValue<int>());
+        Assert.Equal(EvidenceRedactor.Marker, parsedKeys["secret-[REDACTED]"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Bundle_ArchivesDuplicateNameJsonWithoutFailingAndStillRedacts()
+    {
+        const string duplicateJson = """
+            {
+              "password": "first-secret",
+              "password": "second-secret",
+              "Authorization": "Bearer dup-bearer-token",
+              "pin": 424242
+            }
+            """;
+
+        EvidenceRedaction direct = EvidenceRedactor.Redact(duplicateJson, ["424242"]);
+        Assert.True(direct.RedactionCount >= 4);
+        Assert.DoesNotContain("first-secret", direct.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("second-secret", direct.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("dup-bearer-token", direct.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain("424242", direct.RedactedText, StringComparison.Ordinal);
+
+        string file = TextFile("duplicate.json", duplicateJson);
+        Harness harness = Create();
+        OperationResult<CollectDiagnosticBundleResult> result = await harness.Tools.CollectDiagnosticBundle(
+            "out:evidence.zip",
+            files: [file],
+            redact: true,
+            redactPatterns: ["424242"],
+            wait: 10);
+
+        Assert.True(result.Success, result.Error);
+        Assert.Equal(JobState.Succeeded, result.Value!.Job.State);
+
+        using ZipArchive zip = ZipFile.OpenRead(ZipPath());
+        ZipArchiveEntry entry = Assert.Single(zip.Entries, item => item.FullName.StartsWith("files/", StringComparison.Ordinal));
+        string archived = ReadEntry(zip, entry.FullName);
+        Assert.DoesNotContain("first-secret", archived, StringComparison.Ordinal);
+        Assert.DoesNotContain("second-secret", archived, StringComparison.Ordinal);
+        Assert.DoesNotContain("dup-bearer-token", archived, StringComparison.Ordinal);
+        Assert.DoesNotContain("424242", archived, StringComparison.Ordinal);
+        Assert.Contains(EvidenceRedactor.Marker, archived, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Bundle_WritesManifestHashesAndRedactsText()
     {
         string note = TextFile("note.txt", "password=hunter2\nAuthorization: Bearer abc.def\n");

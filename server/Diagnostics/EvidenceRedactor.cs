@@ -43,19 +43,33 @@ public static class EvidenceRedactor
     /// <summary>Whole property name whose prefix or suffix contains a secret keyword.</summary>
     private static readonly Regex SensitiveKey = Compile($@"(?i)^{KeyAffix}(?:{KeyName}){KeyAffix}$");
 
-    /// <summary>Quoted JSON header <c>\"Authorization\": \"Bearer …\"</c> or <c>Authorization: \"Bearer …\"</c>.</summary>
+    /// <summary>HTTP authorization header property name in a JSON object.</summary>
+    private static readonly Regex AuthorizationKey = Compile(@"(?i)^(?:proxy[_-]?)?authorization$");
+
+    /// <summary>Scheme prefix for a Bearer or Basic credential carried by an Authorization JSON property.</summary>
+    private static readonly Regex AuthorizationValue = Compile(@"(?i)^(?<prefix>[ \t]*(?:Bearer|Basic)[ \t]+)");
+
+    /// <summary>Escaped JSON header <c>\"Authorization\": \"Bearer …\"</c> or <c>Authorization: \"Bearer …\"</c>.</summary>
     private static readonly Regex BearerEscaped = Compile(
-        $@"(?i)(?<prefix>\\?""?\bAuthorization\\?""?[ \t]{{0,16}}:[ \t]{{0,16}}\\""Bearer[ \t]+)(?<secret>(?:[^""\\]|\\.)+?)(?<suffix>\\"")");
+        $@"(?i)(?<prefix>\\?""?\b(?:Proxy-)?Authorization\\?""?[ \t]{{0,16}}:[ \t]{{0,16}}\\""Bearer[ \t]+)(?<secret>(?:[^""\\]|\\.)+?)(?<suffix>\\"")");
+
+    /// <summary>Quoted JSON header <c>"Authorization": "Bearer …"</c> in plain-text fallback.</summary>
+    private static readonly Regex BearerQuoted = Compile(
+        $@"(?i)(?<prefix>""?\b(?:Proxy-)?Authorization""?[ \t]{{0,16}}:[ \t\r\n]{{0,16}}""Bearer[ \t]+)(?<secret>(?:[^""\\]|\\.)+?)(?<suffix>"")");
 
     private static readonly Regex Bearer = Compile(
-        $@"(?i)(?<prefix>\\?""?\bAuthorization\\?""?[ \t]{{0,16}}:[ \t]{{0,16}}Bearer[ \t]+)(?<secret>\\""(?:[^""\\]|\\.)*\\""|""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|{UnquotedSecret})");
+        $@"(?i)(?<prefix>\\?""?\b(?:Proxy-)?Authorization\\?""?[ \t]{{0,16}}:[ \t]{{0,16}}Bearer[ \t]+)(?<secret>\\""(?:[^""\\]|\\.)*\\""|""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|{UnquotedSecret})");
 
-    /// <summary>Quoted JSON header <c>\"Authorization\": \"Basic …\"</c> or <c>Authorization: \"Basic …\"</c>.</summary>
+    /// <summary>Escaped JSON header <c>\"Authorization\": \"Basic …\"</c> or <c>Authorization: \"Basic …\"</c>.</summary>
     private static readonly Regex BasicEscaped = Compile(
-        $@"(?i)(?<prefix>\\?""?\bAuthorization\\?""?[ \t]{{0,16}}:[ \t]{{0,16}}\\""Basic[ \t]+)(?<secret>(?:[^""\\]|\\.)+?)(?<suffix>\\"")");
+        $@"(?i)(?<prefix>\\?""?\b(?:Proxy-)?Authorization\\?""?[ \t]{{0,16}}:[ \t]{{0,16}}\\""Basic[ \t]+)(?<secret>(?:[^""\\]|\\.)+?)(?<suffix>\\"")");
+
+    /// <summary>Quoted JSON header <c>"Authorization": "Basic …"</c> in plain-text fallback.</summary>
+    private static readonly Regex BasicQuoted = Compile(
+        $@"(?i)(?<prefix>""?\b(?:Proxy-)?Authorization""?[ \t]{{0,16}}:[ \t\r\n]{{0,16}}""Basic[ \t]+)(?<secret>(?:[^""\\]|\\.)+?)(?<suffix>"")");
 
     private static readonly Regex Basic = Compile(
-        $@"(?i)(?<prefix>\\?""?\bAuthorization\\?""?[ \t]{{0,16}}:[ \t]{{0,16}}Basic[ \t]+)(?<secret>\\""(?:[^""\\]|\\.)*\\""|""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|{UnquotedSecret})");
+        $@"(?i)(?<prefix>\\?""?\b(?:Proxy-)?Authorization\\?""?[ \t]{{0,16}}:[ \t]{{0,16}}Basic[ \t]+)(?<secret>\\""(?:[^""\\]|\\.)*\\""|""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|{UnquotedSecret})");
 
     private static readonly Regex ApiKeyHeader = Compile(
         $@"(?i)(?<prefix>\\?""?\b(?:X-API-Key|Api-Key|ApiKey)\\?""?[ \t]{{0,16}}[:=][ \t]{{0,16}})(?<secret>\\""(?:[^""\\]|\\.)*\\""|""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|{UnquotedSecret})");
@@ -160,13 +174,15 @@ public static class EvidenceRedactor
         return replaced;
     }
 
-    /// <summary>Line-oriented redaction for logs, env files, JSONC, and malformed JSON.</summary>
+    /// <summary>Line-oriented redaction for logs, env files, JSONC, duplicate-key JSON, and malformed JSON.</summary>
     private static string RedactPlainText(string text, IReadOnlyList<string>? patterns, out int count)
     {
         count = 0;
         string current = Replace(BearerEscaped, text, ref count);
+        current = Replace(BearerQuoted, current, ref count);
         current = Replace(Bearer, current, ref count);
         current = Replace(BasicEscaped, current, ref count);
+        current = Replace(BasicQuoted, current, ref count);
         current = Replace(Basic, current, ref count);
         current = Replace(ApiKeyHeader, current, ref count);
         current = Replace(JsonSecret, current, ref count);
@@ -178,8 +194,9 @@ public static class EvidenceRedactor
 
     /// <summary>
     ///     Redacts a JSON object or array in place. False for non-JSON, JSONC, malformed JSON,
-    ///     or a tree deeper than <see cref="MaxJsonDepth"/> so the caller can fall back to text.
-    ///     When nothing changes, <paramref name="redacted"/> is <paramref name="text"/>.
+    ///     duplicate-name JSON objects, or a tree deeper than <see cref="MaxJsonDepth"/> so the
+    ///     caller can fall back to text. When nothing changes, <paramref name="redacted"/> is
+    ///     <paramref name="text"/>.
     /// </summary>
     private static bool TryRedactJson(string text, IReadOnlyList<string>? patterns, out string redacted, out int count)
     {
@@ -203,7 +220,7 @@ public static class EvidenceRedactor
                     AllowTrailingCommas = false
                 });
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or ArgumentException)
         {
             return false;
         }
@@ -213,8 +230,17 @@ public static class EvidenceRedactor
             return false;
         }
 
-        if (!TryRedactContainer(node, patterns, depth: 0, ref count))
+        try
         {
+            if (!TryRedactContainer(node, patterns, depth: 0, ref count))
+            {
+                count = 0;
+                return false;
+            }
+        }
+        catch (ArgumentException)
+        {
+            // JsonObject throws ArgumentException lazily when materializing an object with duplicate property names.
             count = 0;
             return false;
         }
@@ -257,10 +283,16 @@ public static class EvidenceRedactor
                     continue;
                 }
 
-                if (!TryRedactProperty(obj, name, patterns, depth, ref count))
+                bool isAuthorization = AuthorizationKey.IsMatch(name);
+                if (!TryRedactProperty(obj, name, patterns, depth, isAuthorization, ref count))
                 {
                     return false;
                 }
+            }
+
+            if (patterns is { Count: > 0 })
+            {
+                RedactObjectKeys(obj, names, nameCount, patterns, ref count);
             }
 
             return true;
@@ -270,7 +302,7 @@ public static class EvidenceRedactor
         {
             for (int index = 0; index < array.Count; index++)
             {
-                if (!TryRedactElement(array, index, patterns, depth, ref count))
+                if (!TryRedactElement(array, index, patterns, depth, isAuthorization: false, ref count))
                 {
                     return false;
                 }
@@ -297,7 +329,13 @@ public static class EvidenceRedactor
         return true;
     }
 
-    private static bool TryRedactProperty(JsonObject obj, string name, IReadOnlyList<string>? patterns, int depth, ref int count)
+    private static bool TryRedactProperty(
+        JsonObject obj,
+        string name,
+        IReadOnlyList<string>? patterns,
+        int depth,
+        bool isAuthorization,
+        ref int count)
     {
         JsonNode? child = obj[name];
         if (child is null)
@@ -307,13 +345,27 @@ public static class EvidenceRedactor
 
         if (child is JsonValue value)
         {
-            if (value.TryGetValue<string>(out string? text) && text is not null)
+            if (TryRedactScalar(value, patterns, isAuthorization, out JsonNode? replacement, out int local))
             {
-                string redacted = RedactPlainText(text, patterns, out int local);
-                if (local > 0)
+                obj[name] = replacement;
+                count += local;
+            }
+
+            return true;
+        }
+
+        if (isAuthorization && child is JsonArray headerValues)
+        {
+            if (depth + 1 > MaxJsonDepth)
+            {
+                return false;
+            }
+
+            for (int index = 0; index < headerValues.Count; index++)
+            {
+                if (!TryRedactElement(headerValues, index, patterns, depth + 1, isAuthorization: true, ref count))
                 {
-                    obj[name] = JsonValue.Create(redacted);
-                    count += local;
+                    return false;
                 }
             }
 
@@ -323,7 +375,13 @@ public static class EvidenceRedactor
         return TryRedactContainer(child, patterns, depth + 1, ref count);
     }
 
-    private static bool TryRedactElement(JsonArray array, int index, IReadOnlyList<string>? patterns, int depth, ref int count)
+    private static bool TryRedactElement(
+        JsonArray array,
+        int index,
+        IReadOnlyList<string>? patterns,
+        int depth,
+        bool isAuthorization,
+        ref int count)
     {
         JsonNode? child = array[index];
         if (child is null)
@@ -333,20 +391,168 @@ public static class EvidenceRedactor
 
         if (child is JsonValue value)
         {
-            if (value.TryGetValue<string>(out string? text) && text is not null)
+            if (TryRedactScalar(value, patterns, isAuthorization, out JsonNode? replacement, out int local))
             {
-                string redacted = RedactPlainText(text, patterns, out int local);
-                if (local > 0)
-                {
-                    array[index] = JsonValue.Create(redacted);
-                    count += local;
-                }
+                array[index] = replacement;
+                count += local;
             }
 
             return true;
         }
 
         return TryRedactContainer(child, patterns, depth + 1, ref count);
+    }
+
+    private static bool TryRedactScalar(
+        JsonValue value,
+        IReadOnlyList<string>? patterns,
+        bool isAuthorization,
+        out JsonNode? replacement,
+        out int local)
+    {
+        if (value.TryGetValue<string>(out string? text) && text is not null)
+        {
+            string redacted = isAuthorization
+                ? RedactAuthorizationText(text, patterns, out local)
+                : RedactPlainText(text, patterns, out local);
+            if (local > 0)
+            {
+                replacement = JsonValue.Create(redacted);
+                return true;
+            }
+
+            replacement = null;
+            return false;
+        }
+
+        if (patterns is null || patterns.Count == 0)
+        {
+            local = 0;
+            replacement = null;
+            return false;
+        }
+
+        string raw = value.ToJsonString(JsonWriteOptions);
+        local = 0;
+        string replaced = ReplaceLiterals(raw, patterns, ref local);
+        if (local > 0)
+        {
+            replacement = JsonValue.Create(replaced);
+            return true;
+        }
+
+        replacement = null;
+        return false;
+    }
+
+    private static string RedactAuthorizationText(string text, IReadOnlyList<string>? patterns, out int count)
+    {
+        Match match = AuthorizationValue.Match(text);
+        if (match.Success)
+        {
+            string prefix = match.Groups["prefix"].Value;
+            string remainder = text[match.Length..];
+            string trimmed = remainder.TrimEnd(' ', '\t');
+            if (trimmed.Length > 0)
+            {
+                string suffix = remainder[trimmed.Length..];
+                int local = 0;
+                string redactedPrefix = ReplaceLiterals(prefix, patterns, ref local);
+                if (!IsAlreadyRedacted(trimmed))
+                {
+                    local++;
+                    count = local;
+                    return redactedPrefix + Mask(trimmed) + suffix;
+                }
+
+                count = local;
+                return local > 0 ? redactedPrefix + trimmed + suffix : text;
+            }
+        }
+
+        return RedactPlainText(text, patterns, out count);
+    }
+
+    private static void RedactObjectKeys(
+        JsonObject obj,
+        string[] names,
+        int nameCount,
+        IReadOnlyList<string> patterns,
+        ref int count)
+    {
+        string[]? renamed = null;
+        int added = 0;
+        for (int index = 0; index < nameCount; index++)
+        {
+            int local = 0;
+            string candidate = ReplaceLiterals(names[index], patterns, ref local);
+            if (local == 0)
+            {
+                continue;
+            }
+
+            if (renamed is null)
+            {
+                renamed = new string[nameCount];
+                Array.Copy(names, renamed, nameCount);
+            }
+
+            renamed[index] = candidate;
+            added += local;
+        }
+
+        if (renamed is null)
+        {
+            return;
+        }
+
+        count += added;
+        HashSet<string> used = new(nameCount, StringComparer.Ordinal);
+        for (int index = 0; index < nameCount; index++)
+        {
+            if (string.Equals(renamed[index], names[index], StringComparison.Ordinal))
+            {
+                used.Add(names[index]);
+            }
+        }
+
+        KeyValuePair<string, JsonNode?>[] entries = new KeyValuePair<string, JsonNode?>[nameCount];
+        for (int index = 0; index < nameCount; index++)
+        {
+            string original = names[index];
+            JsonNode? value = obj[original];
+            obj.Remove(original);
+
+            string finalKey = renamed[index];
+            if (!string.Equals(finalKey, original, StringComparison.Ordinal))
+            {
+                finalKey = ReserveUniqueKey(used, finalKey);
+            }
+
+            entries[index] = new KeyValuePair<string, JsonNode?>(finalKey, value);
+        }
+
+        for (int index = 0; index < nameCount; index++)
+        {
+            obj.Add(entries[index].Key, entries[index].Value);
+        }
+    }
+
+    private static string ReserveUniqueKey(HashSet<string> used, string candidate)
+    {
+        if (used.Add(candidate))
+        {
+            return candidate;
+        }
+
+        for (int suffix = 2; ; suffix++)
+        {
+            string disambiguated = $"{candidate}#{suffix}";
+            if (used.Add(disambiguated))
+            {
+                return disambiguated;
+            }
+        }
     }
 
     /// <summary>
