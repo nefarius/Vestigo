@@ -187,11 +187,13 @@ public class FileDeployerTests : IDisposable
             _ =>
             {
                 checks++;
-                return Task.FromResult<string?>(checks == 1 ? null : "Current content does not match expectedCurrentHashes.");
+                // The live token is compared before preparation and again before replacement.
+                // A third comparison would be the post-replace recheck this test forbids.
+                return Task.FromResult<string?>(checks <= 2 ? null : "Current content does not match expectedCurrentHashes.");
             });
 
         Assert.Equal("io_error", result.ErrorCode);
-        Assert.Equal(1, checks);
+        Assert.Equal(2, checks);
         Assert.Equal("new", File.ReadAllText(Target()));
     }
 
@@ -213,11 +215,13 @@ public class FileDeployerTests : IDisposable
             _ =>
             {
                 checks++;
-                return Task.FromResult<string?>(checks == 1 ? null : "Current content does not match expectedCurrentHashes.");
+                // The live token is compared before preparation and again before replacement.
+                // A third comparison would be the post-replace recheck this test forbids.
+                return Task.FromResult<string?>(checks <= 2 ? null : "Current content does not match expectedCurrentHashes.");
             });
 
         Assert.True(result.Success, result.Error);
-        Assert.Equal(1, checks);
+        Assert.Equal(2, checks);
         Assert.Equal("new image", File.ReadAllText(Target()));
         Assert.NotEqual("conflict", result.ErrorCode);
     }
