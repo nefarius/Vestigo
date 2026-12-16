@@ -132,7 +132,7 @@ Three separate features relate to updates:
 
 ### Complete MSI feature reference
 
-All 50 MSI feature IDs, their required parent feature, and default state:
+All 51 MSI feature IDs, their required parent feature, and default state:
 
 | Feature ID | Parent | Default | Effect |
 | --- | --- | --- | --- |
@@ -181,6 +181,7 @@ All 50 MSI feature IDs, their required parent feature, and default state:
 | `PerformanceStorageProbes` | `Performance` | Off | `Vestigo:Performance:AllowStorageProbes` |
 | `PerformancePacketDropCapture` | `Performance` | Off | `Vestigo:Performance:AllowPacketDropCapture` |
 | `Processes` | `Jobs` | Off | `Vestigo:Modules:Processes:Enabled` |
+| `ProcessesSessionTargeting` | `Processes` | Off | `Vestigo:Processes:AllowSessionTargeting` |
 | `RemoteDebugger` | `Processes` | Off | `Vestigo:Modules:RemoteDebugger:Enabled` |
 | `Software` | `Jobs` | On | `Vestigo:Modules:Software:Enabled` |
 | `SoftwareUninstall` | `Software` | Off | `Vestigo:Software:AllowUninstall` |

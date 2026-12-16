@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Text;
+using System.Text.Json.Serialization;
 
 using Vestigo.Configuration;
+using Vestigo.Processes;
 using Vestigo.Security;
 
 namespace Vestigo.Jobs;
@@ -25,7 +27,8 @@ public sealed record JobInfo(
     DateTimeOffset StartedAt,
     DateTimeOffset? EndedAt,
     long OutputBytes,
-    string? Error);
+    string? Error,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ProcessLaunchReport? Launch = null);
 
 /// <summary>One page of job output. Pass <see cref="NextOffset" /> to the next read.</summary>
 public sealed record JobOutputPage(string Text, long NextOffset, bool Completed);
@@ -193,6 +196,15 @@ public sealed class JobManager : BackgroundService
         _jobs.TryGetValue(id, out JobEntry? entry)
             ? OperationResult<JobInfo>.Ok(entry.Snapshot())
             : OperationResult<JobInfo>.Fail("job_not_found", $"Job '{id}' does not exist.");
+
+    /// <summary>Attaches the launch report published after the process exists. Later snapshots include it.</summary>
+    public void SetLaunch(string id, ProcessLaunchReport launch)
+    {
+        if (_jobs.TryGetValue(id, out JobEntry? entry))
+        {
+            entry.SetLaunch(launch);
+        }
+    }
 
     public OperationResult<JobInfo> Cancel(string id)
     {
@@ -369,6 +381,7 @@ public sealed class JobManager : BackgroundService
         private int? _exitCode;
         private string? _error;
         private long _endedTicks;
+        private ProcessLaunchReport? _launch;
 
         public string Id { get; } = id;
 
@@ -403,7 +416,9 @@ public sealed class JobManager : BackgroundService
             Volatile.Write(ref _state, (int)state);
         }
 
+        public void SetLaunch(ProcessLaunchReport launch) => Volatile.Write(ref _launch, launch);
+
         public JobInfo Snapshot() =>
-            new(Id, Kind, Description, State, _exitCode, StartedAt, EndedAt, Context.OutputBytes, _error);
+            new(Id, Kind, Description, State, _exitCode, StartedAt, EndedAt, Context.OutputBytes, _error, Volatile.Read(ref _launch));
     }
 }

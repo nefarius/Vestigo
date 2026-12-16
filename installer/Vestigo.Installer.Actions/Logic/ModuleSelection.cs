@@ -137,6 +137,9 @@ namespace Vestigo.Installer.Actions.Logic
         /// <summary>Pseudo module: not a server module but <c>Vestigo:Performance:AllowPacketDropCapture</c>.</summary>
         public const string PerformancePacketDropCapture = "PerformancePacketDropCapture";
 
+        /// <summary>Pseudo module: not a server module but <c>Vestigo:Processes:AllowSessionTargeting</c>.</summary>
+        public const string ProcessesSessionTargeting = "ProcessesSessionTargeting";
+
         public static readonly IReadOnlyList<OptionToggle> OptionToggles = new List<OptionToggle>
         {
             new OptionToggle(SoftwareUninstall, "Software", "AllowUninstall"),
@@ -163,7 +166,8 @@ namespace Vestigo.Installer.Actions.Logic
             new OptionToggle(PerformanceKernelTrace, "Performance", "AllowKernelTrace"),
             new OptionToggle(PerformanceRawEtlCapture, "Performance", "AllowRawEtlCapture"),
             new OptionToggle(PerformanceStorageProbes, "Performance", "AllowStorageProbes"),
-            new OptionToggle(PerformancePacketDropCapture, "Performance", "AllowPacketDropCapture")
+            new OptionToggle(PerformancePacketDropCapture, "Performance", "AllowPacketDropCapture"),
+            new OptionToggle(ProcessesSessionTargeting, "Processes", "AllowSessionTargeting")
         };
 
         public static readonly IReadOnlyList<ModuleDefinition> All = new List<ModuleDefinition>
@@ -206,6 +210,7 @@ namespace Vestigo.Installer.Actions.Logic
             new ModuleDefinition(PerformanceStorageProbes, "Storage latency probes", "Allow probe_storage_latency (Vestigo:Performance:AllowStorageProbes). Writes a temporary probe file inside a Write root and compares buffered, unbuffered, flush, and metadata latency.", false, "Performance"),
             new ModuleDefinition(PerformancePacketDropCapture, "Packet-drop capture", "Allow capture_packet_drops (Vestigo:Performance:AllowPacketDropCapture). Runs allow-listed System32 pktmon.exe in drop-only metadata mode. Never returns or persists packet payloads.", false, "Performance"),
             new ModuleDefinition("Processes", "Processes", "Run, list, close, and kill processes as the service or the console user. Administrator-equivalent.", false, "Jobs"),
+            new ModuleDefinition(ProcessesSessionTargeting, "Session targeting", "Allow run_process to target an explicit Windows session id (Vestigo:Processes:AllowSessionTargeting). Can run code as any logged-on user session, including disconnected or RDP sessions. Administrator-equivalent.", false, "Processes"),
             new ModuleDefinition("RemoteDebugger", "Remote debugger", "Install, start, and stop Visual Studio Remote Debugging Tools. Needs Processes.", false, "Processes"),
             new ModuleDefinition("Software", "Software", "List installed software.", true, "Jobs"),
             new ModuleDefinition(SoftwareUninstall, "Silent uninstall", "Allow silent uninstalls of installed software as the service account (Vestigo:Software:AllowUninstall). Administrator-equivalent.", false, "Software"),
@@ -321,6 +326,8 @@ namespace Vestigo.Installer.Actions.Logic
         ///     True when an unselected, previously absent feature must not be serialized as an explicit disable.
         ///     <see cref="DesktopScreenshots" /> is new: an upgrade from a build that lacked the feature reports
         ///     it absent, and an unelevated immediate action cannot read <c>Desktop:AllowScreenshots</c>.
+        ///     <see cref="ProcessesSessionTargeting" /> is the same kind of new toggle for
+        ///     <c>Processes:AllowSessionTargeting</c>: leaving it unselected must not clobber an existing true value.
         ///     Omitting the name from <see cref="Serialize" /> leaves the existing value in <see cref="Apply" />.
         /// </summary>
         public static bool PreservesExistingWhenUnselected(string name)
@@ -336,7 +343,8 @@ namespace Vestigo.Installer.Actions.Logic
                    || string.Equals(name, PerformanceKernelTrace, StringComparison.OrdinalIgnoreCase)
                    || string.Equals(name, PerformanceRawEtlCapture, StringComparison.OrdinalIgnoreCase)
                    || string.Equals(name, PerformanceStorageProbes, StringComparison.OrdinalIgnoreCase)
-                   || string.Equals(name, PerformancePacketDropCapture, StringComparison.OrdinalIgnoreCase);
+                   || string.Equals(name, PerformancePacketDropCapture, StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(name, ProcessesSessionTargeting, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>

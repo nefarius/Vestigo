@@ -121,6 +121,7 @@ Generated from `VestigoOptions` property defaults. Do not edit by hand.
 | `Plugins:Root` | `null` |
 | `Plugins:TrustMode` | `Disabled` |
 | `Processes:AllowPathLookup` | `true` |
+| `Processes:AllowSessionTargeting` | `false` |
 | `Registry:AllowedPrefixes` | `empty` |
 | `Registry:DeniedPrefixes` | `HKLM\SAM, HKLM\SECURITY, HKLM\SYSTEM\CurrentControlSet\Control\Lsa, HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon` |
 | `Registry:MaxBinaryBytes` | `4096` |

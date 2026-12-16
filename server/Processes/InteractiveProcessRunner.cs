@@ -30,11 +30,11 @@ internal static class InteractiveProcessRunner
     private const int TokenElevationTypeLimited = 3;
     private const uint ProcThreadAttributeHandleList = 0x00020002;
 
-    public static OperationResult<bool> CheckAvailability(bool elevated)
+    public static OperationResult<bool> CheckAvailability(bool elevated, int? targetSessionId = null)
     {
         try
         {
-            using PreparedToken token = OpenUserToken(elevated);
+            using PreparedToken token = OpenUserToken(elevated, targetSessionId);
             return OperationResult<bool>.Ok(true);
         }
         catch (ProcessLaunchException ex)
@@ -45,7 +45,7 @@ internal static class InteractiveProcessRunner
 
     public static async Task<int> RunAsync(LaunchRequest request, JobContext output, CancellationToken cancellationToken)
     {
-        using PreparedToken token = OpenUserToken(request.Elevated);
+        using PreparedToken token = OpenUserToken(request.Elevated, request.TargetSessionId);
         using SafeFileHandle spool = OpenSpool(output.OutputPath);
         using SafeFileHandle nul = OpenNul();
         using SafeFileHandle job = CreateKillOnCloseJob();
@@ -53,7 +53,9 @@ internal static class InteractiveProcessRunner
         Dictionary<string, string> environment = ReadUserEnvironment(token.Handle);
         char[] block = EnvironmentBlock.Build(environment, request.Environment);
         string desktop = ResolveDesktop(request);
-        PROCESS_INFORMATION info = StartSuspended(
+        // Own both handles before any other work. The child is created suspended; it must join the job and
+        // resume before a display-name lookup, which can block on a directory call.
+        using StartedProcess started = StartSuspended(
             token.Handle,
             request,
             spool,
@@ -61,40 +63,45 @@ internal static class InteractiveProcessRunner
             request.StandardOutput ?? spool,
             block,
             desktop);
-        Publish(request, info, token);
-        request.ReleaseInheritedInput?.Invoke();
-        request.ReleaseInheritedOutput?.Invoke();
-
-        using SafeFileHandle process = new(info.hProcess, ownsHandle: true);
-        using SafeFileHandle thread = new(info.hThread, ownsHandle: true);
+        bool assigned = false;
         try
         {
-            if (!PInvoke.AssignProcessToJobObject(job, process))
+            request.ReleaseInheritedInput?.Invoke();
+            request.ReleaseInheritedOutput?.Invoke();
+            if (!PInvoke.AssignProcessToJobObject(job, started.Process))
             {
                 int error = Marshal.GetLastWin32Error();
-                PInvoke.TerminateProcess(process, 1);
+                PInvoke.TerminateProcess(started.Process, 1);
                 throw new ProcessLaunchException("start_failed", "Could not assign the process to a job object: " + new Win32Exception(error).Message);
             }
 
-            if (PInvoke.ResumeThread(thread) == uint.MaxValue)
+            assigned = true;
+            using CancellationTokenRegistration registration = cancellationToken.Register(() => PInvoke.TerminateJobObject(job, 1));
+            if (PInvoke.ResumeThread(started.Thread) == uint.MaxValue)
             {
                 int error = Marshal.GetLastWin32Error();
                 PInvoke.TerminateJobObject(job, 1);
                 throw new ProcessLaunchException("start_failed", new Win32Exception(error).Message);
             }
 
-            using CancellationTokenRegistration registration = cancellationToken.Register(() => PInvoke.TerminateJobObject(job, 1));
+            Publish(request, started.Process, started.ProcessId, token);
+
             using CancellationTokenSource monitorStop = new();
             Task monitor = MonitorOutputLimitAsync(output, job, monitorStop.Token);
-            await Task.Run(() => PInvoke.WaitForSingleObject(process, PInvoke.INFINITE), CancellationToken.None).ConfigureAwait(false);
+            await Task.Run(() => PInvoke.WaitForSingleObject(started.Process, PInvoke.INFINITE), CancellationToken.None).ConfigureAwait(false);
             await monitorStop.CancelAsync().ConfigureAwait(false);
             await monitor.ConfigureAwait(false);
 
             cancellationToken.ThrowIfCancellationRequested();
-            return PInvoke.GetExitCodeProcess(process, out uint exitCode) ? unchecked((int)exitCode) : -1;
+            return PInvoke.GetExitCodeProcess(started.Process, out uint exitCode) ? unchecked((int)exitCode) : -1;
         }
         finally
         {
+            if (!assigned)
+            {
+                PInvoke.TerminateProcess(started.Process, 1);
+            }
+
             // KILL_ON_JOB_CLOSE: closing the job (by disposing `job`) ends any descendants still running.
             PInvoke.TerminateJobObject(job, 1);
         }
@@ -142,7 +149,7 @@ internal static class InteractiveProcessRunner
         return request.Desktop;
     }
 
-    private static unsafe void Publish(LaunchRequest request, PROCESS_INFORMATION info, PreparedToken token)
+    private static unsafe void Publish(LaunchRequest request, SafeFileHandle process, uint processId, PreparedToken token)
     {
         if (request.Report is null || !DesktopSessionPolicy.TrySplitPath(request.Desktop ?? DesktopSessionPolicy.DefaultPath, out string station, out string desktop))
         {
@@ -150,19 +157,49 @@ internal static class InteractiveProcessRunner
         }
 
         uint session;
-        int? sessionId = PInvoke.ProcessIdToSessionId(info.dwProcessId, &session) ? (int)session : null;
-        DateTimeOffset? started = ProcessStartTime.TryRead((nint)info.hProcess, out DateTimeOffset start, out _) ? start : null;
+        int? sessionId = PInvoke.ProcessIdToSessionId(processId, &session) ? (int)session : null;
+        DateTimeOffset? started = ProcessStartTime.TryRead(process, out DateTimeOffset start, out _) ? start : null;
+        ProcessTokenIdentity identity = ProcessIdentityReader.ReadFromToken(token.Handle);
         request.Report.Publish(new ProcessLaunchReport(
-            unchecked((int)info.dwProcessId),
+            unchecked((int)processId),
             sessionId,
             station,
             desktop,
             ReadTokenElevated(token.Handle),
             token.ElevationType,
-            started));
+            started,
+            Context: "interactive",
+            UserName: identity.UserName,
+            UserSid: identity.UserSid,
+            IntegrityLevel: identity.IntegrityLevel,
+            SessionState: SessionState(sessionId)));
     }
 
-    private static unsafe PROCESS_INFORMATION StartSuspended(
+    private static string? SessionState(int? sessionId)
+    {
+        if (sessionId is not int sid || sid < 0)
+        {
+            return null;
+        }
+
+        IReadOnlyList<SessionPresence>? table = ConsoleSession.TryList();
+        if (table is null)
+        {
+            return null;
+        }
+
+        foreach (SessionPresence row in table)
+        {
+            if (row.SessionId == (uint)sid)
+            {
+                return SessionMaps.State(row.State);
+            }
+        }
+
+        return null;
+    }
+
+    private static unsafe StartedProcess StartSuspended(
         SafeFileHandle token,
         LaunchRequest request,
         SafeHandle spool,
@@ -185,7 +222,8 @@ internal static class InteractiveProcessRunner
         nuint attributeSize = 0;
         PInvoke.InitializeProcThreadAttributeList(default, 1, 0, &attributeSize);
         byte[] attributeStorage = new byte[attributeSize];
-        PROCESS_INFORMATION info;
+        PROCESS_INFORMATION info = default;
+        StartedProcess? adopted = null;
         fixed (char* environmentPointer = block)
         fixed (char* commandLinePointer = commandLine)
         fixed (char* desktopPointer = desktop)
@@ -242,6 +280,8 @@ internal static class InteractiveProcessRunner
                     {
                         throw new ProcessLaunchException("start_failed", new Win32Exception(Marshal.GetLastWin32Error()).Message);
                     }
+
+                    adopted = Adopt(info);
                 }
             }
             finally
@@ -250,7 +290,30 @@ internal static class InteractiveProcessRunner
             }
         }
 
-        return info;
+        if (adopted is not StartedProcess started)
+        {
+            throw new ProcessLaunchException("start_failed", "CreateProcessAsUser returned no process.");
+        }
+
+        return started;
+    }
+
+    /// <summary>Takes ownership of both process handles before the caller does anything else with the child.</summary>
+    private static StartedProcess Adopt(PROCESS_INFORMATION info)
+    {
+        SafeFileHandle process = new(info.hProcess, ownsHandle: true);
+        SafeFileHandle? thread = null;
+        try
+        {
+            thread = new SafeFileHandle(info.hThread, ownsHandle: true);
+            return new StartedProcess(process, thread, info.dwProcessId);
+        }
+        catch
+        {
+            process.Dispose();
+            thread?.Dispose();
+            throw;
+        }
     }
 
     private static unsafe int AddInheritedHandle(HANDLE* handles, int count, HANDLE handle)
@@ -268,6 +331,21 @@ internal static class InteractiveProcessRunner
         return count + 1;
     }
 
+    private readonly struct StartedProcess(SafeFileHandle process, SafeFileHandle thread, uint processId) : IDisposable
+    {
+        public SafeFileHandle Process { get; } = process;
+
+        public SafeFileHandle Thread { get; } = thread;
+
+        public uint ProcessId { get; } = processId;
+
+        public void Dispose()
+        {
+            Process.Dispose();
+            Thread.Dispose();
+        }
+    }
+
     private readonly struct PreparedToken(SafeFileHandle handle, string elevationType) : IDisposable
     {
         public SafeFileHandle Handle { get; } = handle;
@@ -277,17 +355,62 @@ internal static class InteractiveProcessRunner
         public void Dispose() => Handle.Dispose();
     }
 
-    private static PreparedToken OpenUserToken(bool elevated)
+    private static PreparedToken OpenUserToken(bool elevated, int? targetSessionId = null)
     {
+        if (targetSessionId is int requested)
+        {
+            if (requested < 0)
+            {
+                throw new ProcessLaunchException("invalid_request", "sessionId must not be negative.");
+            }
+
+            if (requested == 0)
+            {
+                throw new ProcessLaunchException(
+                    "session_0_refused",
+                    "Refusing to launch an interactive process in Windows session 0 (services). Use context 'service' instead.");
+            }
+
+            IReadOnlyList<SessionPresence>? table = ConsoleSession.TryList();
+            if (table is not null && !table.Any(row => row.SessionId == (uint)requested))
+            {
+                throw new ProcessLaunchException(
+                    "session_not_found",
+                    $"Windows logon session {requested} was not found. Call list_logon_sessions to inspect available sessions.");
+            }
+
+            SafeFileHandle? requestedToken = ConsoleSession.TryOpenToken((uint)requested, out int requestedError);
+            if (requestedToken is null && requestedError == ConsoleSession.ErrorNoToken)
+            {
+                throw new ProcessLaunchException(
+                    "session_has_no_token",
+                    $"Windows session {requested} has no logged-on user token. Call list_logon_sessions to find a session with hasUserToken: true.",
+                    "session_has_no_token");
+            }
+
+            if (requestedToken is null)
+            {
+                throw new ProcessLaunchException(
+                    "token_unavailable",
+                    $"Could not get the user token for session {requested} (the service needs SYSTEM): " + new Win32Exception(requestedError).Message);
+            }
+
+            return Prepare(requestedToken, elevated);
+        }
+
         uint session = ConsoleSession.ActiveConsoleSessionId();
         if (session is ConsoleSession.NoSession or 0)
         {
+            IReadOnlyList<SessionPresence>? table = ConsoleSession.TryList();
             string? reason = ConsoleSession.Explain(
                 session,
                 tokenError: null,
-                session == ConsoleSession.NoSession ? ConsoleSession.TryList() : null,
+                session == ConsoleSession.NoSession ? table : null,
                 sessionZeroIsUnusable: true);
-            throw new ProcessLaunchException("no_interactive_session", ConsoleSessionReasons.Message, reason);
+            throw new ProcessLaunchException(
+                "no_interactive_session",
+                ConsoleSession.FormatNoConsoleMessage(reason, table),
+                reason);
         }
 
         SafeFileHandle? token = ConsoleSession.TryOpenToken(session, out int error);
@@ -296,13 +419,18 @@ internal static class InteractiveProcessRunner
             throw error == ConsoleSession.ErrorNoToken
                 ? new ProcessLaunchException(
                     "no_interactive_session",
-                    ConsoleSessionReasons.Message,
+                    ConsoleSession.FormatNoConsoleMessage(ConsoleSessionReasons.ConsoleSessionHasNoToken, ConsoleSession.TryList()),
                     ConsoleSessionReasons.ConsoleSessionHasNoToken)
                 : new ProcessLaunchException(
                     "token_unavailable",
                     "Could not get the console user token (the service needs SYSTEM): " + new Win32Exception(error).Message);
         }
 
+        return Prepare(token, elevated);
+    }
+
+    private static PreparedToken Prepare(SafeFileHandle token, bool elevated)
+    {
         if (!elevated)
         {
             return Finish(token);

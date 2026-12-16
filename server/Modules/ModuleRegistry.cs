@@ -116,6 +116,11 @@ public static class ModuleRegistry
             }
         }
 
+        if (options.Processes.AllowSessionTargeting && enabled.Any(module => module.Name == "Processes"))
+        {
+            capabilities.Add("Processes session targeting (run processes in explicit user sessions)");
+        }
+
         if (options.Software.AllowUninstall && enabled.Any(module => module.Name == "Software"))
         {
             capabilities.Add("Software uninstall");

@@ -42,13 +42,24 @@ internal static class ServiceProcessRunner
             // CliWrap kills the whole process tree when the forceful token is cancelled and throws
             // OperationCanceledException once the process is gone.
             CommandTask<CommandResult> running = command.ExecuteAsync(cancellationToken);
+            ProcessTokenIdentity identity = ProcessIdentityReader.ReadCurrentProcess();
+            // ServiceProcessRunnerTests does not require the historical "service" label.
+            // Keep it only when the token elevation type could not be read.
+            string elevationType = identity.ElevationType is "default" or "full" or "limited"
+                ? identity.ElevationType
+                : "service";
             request.Report?.Publish(new ProcessLaunchReport(
                 running.ProcessId,
                 SessionId(running.ProcessId),
                 WindowsDesktopStation.CurrentWindowStation(),
                 null,
-                false,
-                "service"));
+                identity.Elevated,
+                elevationType,
+                Context: "service",
+                UserName: identity.UserName,
+                UserSid: identity.UserSid,
+                IntegrityLevel: identity.IntegrityLevel,
+                SessionState: "service"));
             CommandResult result = await running.ConfigureAwait(false);
             return result.ExitCode;
         }

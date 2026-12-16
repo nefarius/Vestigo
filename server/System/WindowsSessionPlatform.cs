@@ -22,7 +22,7 @@ public sealed class WindowsSessionPlatform : ISessionPlatform
         uint console = PInvoke.WTSGetActiveConsoleSessionId();
         uint? consoleId = console == NoSession ? null : console;
         bool consoleHasToken = consoleId is uint id && HasUserToken(id);
-        if (!TryEnumerate(out List<RawLogonSession>? sessions, out string? code, out string? error))
+        if (!TryEnumerate(consoleId, consoleHasToken, out List<RawLogonSession>? sessions, out string? code, out string? error))
         {
             return SessionSnapshot.Fail(code!, error!);
         }
@@ -87,7 +87,12 @@ public sealed class WindowsSessionPlatform : ISessionPlatform
         }
     }
 
-    private static unsafe bool TryEnumerate(out List<RawLogonSession>? sessions, out string? code, out string? error)
+    private static unsafe bool TryEnumerate(
+        uint? consoleId,
+        bool consoleHasToken,
+        out List<RawLogonSession>? sessions,
+        out string? code,
+        out string? error)
     {
         sessions = null;
         code = null;
@@ -112,7 +117,7 @@ public sealed class WindowsSessionPlatform : ISessionPlatform
                     station = string.Empty;
                 }
 
-                sessions.Add(ReadSession(row.SessionId, station, (int)row.State));
+                sessions.Add(ReadSession(row.SessionId, station, (int)row.State, consoleId, consoleHasToken));
             }
 
             return true;
@@ -126,9 +131,35 @@ public sealed class WindowsSessionPlatform : ISessionPlatform
         }
     }
 
-    private static RawLogonSession ReadSession(uint sessionId, string station, int state)
+    private static RawLogonSession ReadSession(uint sessionId, string station, int state, uint? consoleId, bool consoleHasToken)
     {
         string? winStation = QueryString(sessionId, WTS_INFO_CLASS.WTSWinStationName) ?? station;
+        bool hasToken;
+        string lockState;
+        if (sessionId == 0 || state == (int)WTS_CONNECTSTATE_CLASS.WTSListen)
+        {
+            hasToken = false;
+            lockState = "not_applicable";
+        }
+        else
+        {
+            hasToken = consoleId == sessionId ? consoleHasToken : HasUserToken(sessionId);
+            if (!hasToken)
+            {
+                lockState = consoleId == sessionId ? "logonScreen" : "no_token";
+            }
+            else if (state == (int)WTS_CONNECTSTATE_CLASS.WTSDisconnected)
+            {
+                string flags = ReadSessionFlags(sessionId);
+                // Keep locked/unlocked. An unreadable flag stays unknown rather than repeating the connect state.
+                lockState = flags is "locked" or "unlocked" ? flags : "unknown";
+            }
+            else
+            {
+                lockState = ReadSessionFlags(sessionId);
+            }
+        }
+
         return new RawLogonSession(
             sessionId,
             station,
@@ -138,7 +169,9 @@ public sealed class WindowsSessionPlatform : ISessionPlatform
             QueryString(sessionId, WTS_INFO_CLASS.WTSClientName),
             QueryAddress(sessionId),
             QueryProtocol(sessionId),
-            winStation);
+            winStation,
+            lockState,
+            hasToken);
     }
 
     private static unsafe string? QueryString(uint sessionId, WTS_INFO_CLASS kind)
