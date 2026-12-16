@@ -32,6 +32,9 @@ public sealed class WaitConditionService
     /// <summary>Limits synchronous probes so a stuck stat or service call cannot queue unbounded workers.</summary>
     private const int MaxInFlightProbes = 4;
 
+    /// <summary>How long a probe already in flight may publish a match after the deadline fires.</summary>
+    private static readonly TimeSpan GracePeriod = TimeSpan.FromMilliseconds(100);
+
     private readonly TimeProvider _time;
     private readonly JobManager _jobs;
     private readonly RootPolicy _roots;
@@ -105,6 +108,7 @@ public sealed class WaitConditionService
         CancellationToken cancellationToken)
     {
         long started = _time.GetTimestamp();
+        long deadlineAt = DeadlineAfter(started, TimeSpan.FromMilliseconds(prepared.TimeoutMs));
         long? stableSince = null;
         int checks = 0;
         object? observed = null;
@@ -121,8 +125,7 @@ public sealed class WaitConditionService
             }
 
             checks++;
-            TimeSpan remaining = TimeSpan.FromMilliseconds(prepared.TimeoutMs - elapsed);
-            ProbeResult probe = await ProbeAsync(kind, request, prepared, remaining, cancellationToken).ConfigureAwait(false);
+            ProbeResult probe = await ProbeAsync(kind, request, prepared, deadlineAt, cancellationToken).ConfigureAwait(false);
             if (probe.CallerCanceled)
             {
                 throw new OperationCanceledException(cancellationToken);
@@ -181,12 +184,11 @@ public sealed class WaitConditionService
         string kind,
         WaitConditionRequest request,
         Prepared prepared,
-        TimeSpan remaining,
+        long deadlineAt,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        DateTimeOffset deadlineAt = _time.GetUtcNow() + remaining;
-        if (remaining <= TimeSpan.Zero || _time.GetUtcNow() > deadlineAt)
+        if (PastDeadline(deadlineAt))
         {
             return new ProbeResult(true, false, default);
         }
@@ -195,9 +197,9 @@ public sealed class WaitConditionService
         using ITimer timer = _time.CreateTimer(
             static state => CancelQuietly(state as CancellationTokenSource),
             deadline,
-            remaining,
+            RemainingUntil(deadlineAt),
             Timeout.InfiniteTimeSpan);
-        if (_time.GetUtcNow() > deadlineAt)
+        if (PastDeadline(deadlineAt))
         {
             return new ProbeResult(true, false, default);
         }
@@ -205,8 +207,8 @@ public sealed class WaitConditionService
         bool slotHeld = false;
         if (UsesBlockingProbe(kind))
         {
-            slotHeld = await _probeSlots.WaitAsync(remaining, cancellationToken).ConfigureAwait(false);
-            if (!slotHeld || _time.GetUtcNow() > deadlineAt)
+            slotHeld = await _probeSlots.WaitAsync(RemainingUntil(deadlineAt), cancellationToken).ConfigureAwait(false);
+            if (!slotHeld || PastDeadline(deadlineAt))
             {
                 if (slotHeld)
                 {
@@ -220,7 +222,7 @@ public sealed class WaitConditionService
         Task<CheckOutcome> pending;
         try
         {
-            pending = CheckAsync(kind, request, prepared, remaining, deadline.Token);
+            pending = CheckAsync(kind, request, prepared, RemainingUntil(deadlineAt), deadline.Token);
         }
         catch
         {
@@ -256,9 +258,13 @@ public sealed class WaitConditionService
         }
     }
 
-    private static ProbeResult AcceptedMatch(CheckOutcome? match, DateTimeOffset deadlineAt, bool callerCanceled)
+    private static ProbeResult AcceptedMatch(CheckOutcome? match, long deadlineAt, bool callerCanceled)
     {
-        if (match is CheckOutcome observed && !IsLateMatch(observed, deadlineAt))
+        // Caller cancellation is overridden only by a match already observed at or before the deadline.
+        // A failure or an unsatisfied check published during the grace period stays a cancellation.
+        if (match is CheckOutcome observed &&
+            !IsLateMatch(observed, deadlineAt) &&
+            (!callerCanceled || observed.Satisfied))
         {
             return new ProbeResult(false, false, observed);
         }
@@ -266,9 +272,9 @@ public sealed class WaitConditionService
         return new ProbeResult(!callerCanceled, callerCanceled, default);
     }
 
-    /// <summary>A satisfied check is kept only when the probe observed it at or before the deadline.</summary>
-    private static bool IsLateMatch(CheckOutcome check, DateTimeOffset deadlineAt) =>
-        check.Satisfied && (check.ObservedAt is not DateTimeOffset observed || observed > deadlineAt);
+    /// <summary>A satisfied check is kept only when the probe observed it at or before the monotonic deadline.</summary>
+    private static bool IsLateMatch(CheckOutcome check, long deadlineAt) =>
+        check.Satisfied && (check.ObservedAt is not long observed || observed > deadlineAt);
 
     private static bool UsesBlockingProbe(string kind) => kind is
         WaitConditionKind.ProcessStarted or
@@ -292,17 +298,23 @@ public sealed class WaitConditionService
             TaskScheduler.Default);
     }
 
-    private static async Task<CheckOutcome?> CompletedMatch(Task<CheckOutcome> pending)
+    private async Task<CheckOutcome?> CompletedMatch(Task<CheckOutcome> pending)
     {
         if (!pending.IsCompleted)
         {
+            using CancellationTokenSource grace = new();
             try
             {
                 // The deadline can win the race with a probe that is already publishing its match.
-                await pending.WaitAsync(TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
+                Task graceElapsed = Task.Delay(GracePeriod, _time, grace.Token);
+                await Task.WhenAny(pending, graceElapsed).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
             {
+            }
+            finally
+            {
+                grace.Cancel();
             }
         }
 
@@ -503,17 +515,6 @@ public sealed class WaitConditionService
                 }
 
                 state.EntryType = entryType;
-
-                PathCheck resolved = _roots.Resolve(request.Path, RootAccess.Read);
-                if (!resolved.Success)
-                {
-                    failure = Refuse(resolved.ErrorCode!, resolved.Error!);
-                    return false;
-                }
-
-                state.FullPath = resolved.FullPath;
-                (string? alias, _) = _roots.DescribeRead(resolved.FullPath!);
-                state.DisplayPath = alias ?? request.Path;
                 if (kind == WaitConditionKind.FileContentMatch)
                 {
                     if (string.IsNullOrEmpty(request.Pattern))
@@ -692,16 +693,18 @@ public sealed class WaitConditionService
         CancellationToken cancellationToken)
     {
         // Synchronous probes run on the pool so a stuck call cannot hold the wait past the deadline.
-        // Soft() records GetUtcNow() on that probe, before the returned task completes.
+        // The token keeps a queued probe from starting after the deadline; the slot continuation
+        // still runs if the task is cancelled before the delegate. Soft() records GetTimestamp()
+        // on that probe, before the returned task completes.
         return kind switch
         {
             WaitConditionKind.ProcessStarted or WaitConditionKind.ProcessExited =>
-                Task.Run(() => CheckProcess(kind, request, prepared)),
-            WaitConditionKind.ServiceState => Task.Run(() => CheckService(request, prepared)),
+                Task.Run(() => CheckProcess(kind, request, prepared), cancellationToken),
+            WaitConditionKind.ServiceState => Task.Run(() => CheckService(request, prepared), cancellationToken),
             WaitConditionKind.PathExists or WaitConditionKind.PathAbsent =>
-                Task.Run(() => CheckPath(kind, request, prepared)),
+                Task.Run(() => CheckPath(kind, request, prepared), cancellationToken),
             WaitConditionKind.FileContentMatch =>
-                Task.Run(() => CheckFileAsync(request, prepared, cancellationToken)),
+                Task.Run(() => CheckFileAsync(request, prepared, cancellationToken), cancellationToken),
             WaitConditionKind.TcpEndpointReady => CheckTcpAsync(prepared, remaining, cancellationToken),
             WaitConditionKind.WindowPresent or WaitConditionKind.WindowAbsent =>
                 CheckWindowAsync(kind, request, prepared, remaining, cancellationToken),
@@ -709,9 +712,9 @@ public sealed class WaitConditionService
         };
     }
 
-    /// <summary>Stamps a satisfied check with the time the probe produced it.</summary>
+    /// <summary>Stamps a satisfied check with the monotonic time the probe produced it.</summary>
     private CheckOutcome Soft(bool satisfied, object? observed, string? hint) =>
-        new(false, null, null, satisfied, observed, hint, satisfied ? _time.GetUtcNow() : null);
+        new(false, null, null, satisfied, observed, hint, satisfied ? _time.GetTimestamp() : null);
 
     private CheckOutcome CheckProcess(string kind, WaitConditionRequest request, Prepared prepared)
     {
@@ -1072,6 +1075,47 @@ public sealed class WaitConditionService
     private long ElapsedMs(long started) =>
         Math.Max(0, (long)_time.GetElapsedTime(started).TotalMilliseconds);
 
+    /// <summary>One absolute monotonic deadline for admission, probe budgets, and match acceptance.</summary>
+    private long DeadlineAfter(long startedAt, TimeSpan timeout)
+    {
+        if (timeout <= TimeSpan.Zero)
+        {
+            return startedAt;
+        }
+
+        long frequency = _time.TimestampFrequency;
+        long add = frequency == TimeSpan.TicksPerSecond
+            ? timeout.Ticks
+            : (long)(timeout.TotalSeconds * frequency);
+        if (add < 0)
+        {
+            add = 0;
+        }
+
+        return startedAt > long.MaxValue - add ? long.MaxValue : startedAt + add;
+    }
+
+    private bool PastDeadline(long deadlineAt) => _time.GetTimestamp() > deadlineAt;
+
+    private TimeSpan RemainingUntil(long deadlineAt)
+    {
+        long now = _time.GetTimestamp();
+        if (now >= deadlineAt)
+        {
+            return TimeSpan.Zero;
+        }
+
+        TimeSpan remaining = _time.GetElapsedTime(now, deadlineAt);
+        return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+    }
+
+    /// <summary>
+    ///     Compares an already-normalized process name. <c>Process.ProcessName</c> and window
+    ///     process names omit <c>.exe</c>, and <see cref="TryNormalizeProcessName" /> strips one suffix.
+    /// </summary>
+    private static bool ProcessNamesEqual(string requested, string actual) =>
+        string.Equals(requested, actual, StringComparison.OrdinalIgnoreCase);
+
     private static string TimeoutHint(string kind, long elapsedMs, string? hint)
     {
         string detail = string.IsNullOrWhiteSpace(hint) ? "The condition was not satisfied." : hint;
@@ -1102,7 +1146,7 @@ public sealed class WaitConditionService
             return true;
         }
 
-        return CloseSelector.NamesEqual(processName, item.Name);
+        return ProcessNamesEqual(processName, item.Name);
     }
 
     private static bool StartMatches(ProcessSnapshot item, DateTimeOffset? expected) =>
@@ -1264,7 +1308,7 @@ public sealed class WaitConditionService
         }
 
         if (prepared.ProcessName is not null &&
-            !CloseSelector.NamesEqual(prepared.ProcessName, window.ProcessName ?? ""))
+            !ProcessNamesEqual(prepared.ProcessName, window.ProcessName ?? ""))
         {
             return false;
         }
@@ -1418,7 +1462,7 @@ public sealed class WaitConditionService
         bool Satisfied,
         object? Observed,
         string? Hint,
-        DateTimeOffset? ObservedAt)
+        long? ObservedAt)
     {
         public static CheckOutcome Fail(string code, string error) => new(true, code, error, false, null, null, null);
     }

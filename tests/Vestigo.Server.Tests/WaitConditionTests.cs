@@ -1225,6 +1225,94 @@ public sealed class WaitConditionTests : IDisposable
     }
 
     [Fact]
+    public async Task ProcessName_ReportExeExeDoesNotMatchReport()
+    {
+        DateTimeOffset start = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        FakeProcesses processes = new();
+        processes.Items.Add(new ProcessSnapshot(42, "report", 1, start));
+        WaitConditionService service = Create(processes: processes);
+
+        OperationResult<WaitConditionResult> doubled = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "process_started",
+            ProcessName = "report.exe.exe",
+            TimeoutSeconds = 1,
+            PollIntervalMs = 500
+        }, Cancel);
+
+        Assert.Equal("report.exe", processes.QueriedName);
+        Assert.True(doubled.Success, doubled.Error);
+        Assert.True(doubled.Value!.TimedOut);
+        Assert.False(doubled.Value.Satisfied);
+
+        processes.Items[0] = new ProcessSnapshot(43, "report.exe", 1, start);
+        OperationResult<WaitConditionResult> image = await service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "process_started",
+            ProcessName = "report.exe.exe"
+        }, Cancel);
+
+        Assert.True(image.Value!.Satisfied);
+        Assert.Equal(43, Assert.IsType<ProcessWaitObservation>(image.Value.Observed).Pid);
+
+        FakeWindows windows = new();
+        windows.Items.Add(new WindowSnapshot(42, "report", "Hello", "Report", 1));
+        WaitConditionService windowService = Create(windows: windows);
+        OperationResult<WaitConditionResult> windowMiss = await windowService.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "window_present",
+            Pid = 42,
+            ProcessName = "report.exe.exe",
+            TimeoutSeconds = 1,
+            PollIntervalMs = 500
+        }, Cancel);
+        windows.Items[0] = new WindowSnapshot(43, "report.exe", "Hello", "Report", 1);
+        OperationResult<WaitConditionResult> windowHit = await windowService.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "window_present",
+            Pid = 43,
+            ProcessName = "report.exe.exe",
+            PollIntervalMs = 500
+        }, Cancel);
+
+        Assert.True(windowMiss.Value!.TimedOut);
+        Assert.False(windowMiss.Value.Satisfied);
+        Assert.True(windowHit.Value!.Satisfied);
+        Assert.Equal(43, Assert.IsType<WindowWaitObservation>(windowHit.Value.Observed).Pid);
+
+        WindowInfo report = new(
+            "0x1",
+            "Hello",
+            "Report",
+            42,
+            7,
+            "report",
+            null,
+            null,
+            null,
+            null,
+            true,
+            false,
+            false,
+            false,
+            new DesktopRect(0, 0, 10, 10),
+            null,
+            new DesktopSize(10, 10),
+            96,
+            null,
+            []);
+        WindowWaitList missed = DesktopWindowWaitProbe.SelectWindows(
+            new WindowWaitQuery("interactive", 42, "report.exe", null, null, null),
+            new WindowListResult([report], [], false, 1));
+        WindowWaitList matched = DesktopWindowWaitProbe.SelectWindows(
+            new WindowWaitQuery("interactive", 43, "report.exe", null, null, null),
+            new WindowListResult([report with { Handle = "0x2", ProcessId = 43, ProcessName = "report.exe" }], [], false, 1));
+
+        Assert.Empty(missed.Windows);
+        Assert.Equal("report.exe", matched.Windows.Single().ProcessName);
+    }
+
+    [Fact]
     public async Task ProcessExited_UnreadableStartTimeStaysPending()
     {
         DateTimeOffset expected = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
@@ -1378,8 +1466,8 @@ public sealed class WaitConditionTests : IDisposable
     [Fact]
     public async Task MatchObservedAfterDeadline_IsRejectedOnTheGracePath()
     {
-        ManualImmediateTime clock = new();
-        DeferredWindows windows = new(() => clock.Advance(TimeSpan.FromSeconds(2)));
+        ScriptedTime clock = new() { FireFirstTimer = true };
+        DeferredWindows windows = new(clock, late: true);
         WaitConditionService service = Create(windows: windows, time: clock);
 
         OperationResult<WaitConditionResult> result = await service.WaitAsync(new WaitConditionRequest
@@ -1399,8 +1487,8 @@ public sealed class WaitConditionTests : IDisposable
     [Fact]
     public async Task GracePath_KeepsMatchObservedBeforeDeadline()
     {
-        ManualImmediateTime clock = new();
-        DeferredWindows windows = new(afterPause: null);
+        ScriptedTime clock = new() { FireFirstTimer = true };
+        DeferredWindows windows = new(clock, late: false);
         WaitConditionService service = Create(windows: windows, time: clock);
 
         OperationResult<WaitConditionResult> result = await service.WaitAsync(new WaitConditionRequest
@@ -1412,6 +1500,59 @@ public sealed class WaitConditionTests : IDisposable
         }, Cancel);
 
         Assert.True(windows.ProducedMatch);
+        Assert.True(result.Success, result.Error);
+        Assert.True(result.Value!.Satisfied);
+        Assert.False(result.Value.TimedOut);
+        Assert.Equal(42, Assert.IsType<WindowWaitObservation>(result.Value.Observed).Pid);
+    }
+
+    [Fact]
+    public async Task CallerCancel_DuringGrace_DoesNotReturnProbeFailure()
+    {
+        ScriptedTime clock = new();
+        GateWindows windows = new(
+            clock.GraceArmed.Task,
+            OperationResult<WindowWaitList>.Fail("window_query_failed", "The window list could not be read."));
+        WaitConditionService service = Create(windows: windows, time: clock);
+        using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(Cancel);
+        Task<OperationResult<WaitConditionResult>> waiting = service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "window_present",
+            ProcessName = "notepad",
+            TimeoutSeconds = 30,
+            PollIntervalMs = 500
+        }, cts.Token);
+
+        await windows.Entered.WaitAsync(Cancel);
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+        Assert.True(windows.Completed);
+    }
+
+    [Fact]
+    public async Task CallerCancel_DuringGrace_KeepsSatisfiedMatch()
+    {
+        ScriptedTime clock = new();
+        GateWindows windows = new(
+            clock.GraceArmed.Task,
+            OperationResult<WindowWaitList>.Ok(
+                new WindowWaitList([new WindowSnapshot(42, "notepad", "Hello", "Notepad", 1)], false)));
+        WaitConditionService service = Create(windows: windows, time: clock);
+        using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(Cancel);
+        Task<OperationResult<WaitConditionResult>> waiting = service.WaitAsync(new WaitConditionRequest
+        {
+            Kind = "window_present",
+            ProcessName = "notepad",
+            TimeoutSeconds = 30,
+            PollIntervalMs = 500
+        }, cts.Token);
+
+        await windows.Entered.WaitAsync(Cancel);
+        cts.Cancel();
+        OperationResult<WaitConditionResult> result = await waiting;
+
+        Assert.True(windows.Completed);
         Assert.True(result.Success, result.Error);
         Assert.True(result.Value!.Satisfied);
         Assert.False(result.Value.TimedOut);
@@ -1690,36 +1831,99 @@ public sealed class WaitConditionTests : IDisposable
                 new WindowWaitList([new WindowSnapshot(42, "notepad", "Hello", "Notepad", 1)], false)));
     }
 
-    private sealed class DeferredWindows(Action? afterPause) : IWindowWaitProbe
+    private sealed class DeferredWindows(ScriptedTime clock, bool late) : IWindowWaitProbe
     {
         public bool ProducedMatch { get; private set; }
 
         public async Task<OperationResult<WindowWaitList>> ListAsync(WindowWaitQuery query, TimeSpan timeout, CancellationToken cancellationToken)
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(20), CancellationToken.None).ConfigureAwait(false);
-            afterPause?.Invoke();
+            await clock.GraceArmed.Task.ConfigureAwait(false);
+            if (late)
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(1));
+            }
+
             ProducedMatch = true;
             return OperationResult<WindowWaitList>.Ok(
                 new WindowWaitList([new WindowSnapshot(42, "notepad", "Hello", "Notepad", 1)], false));
         }
     }
 
-    private sealed class ManualImmediateTime : TimeProvider
+    private sealed class GateWindows(Task release, OperationResult<WindowWaitList> result) : IWindowWaitProbe
     {
-        private DateTimeOffset _utc = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public override DateTimeOffset GetUtcNow() => _utc;
+        public Task Entered => _entered.Task;
+
+        public bool Completed { get; private set; }
+
+        public async Task<OperationResult<WindowWaitList>> ListAsync(WindowWaitQuery query, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            _entered.TrySetResult();
+            await release.ConfigureAwait(false);
+            Completed = true;
+            return result;
+        }
+    }
+
+    /// <summary>
+    ///     Timers stay queued until <see cref="Advance" />.
+    ///     The first timer can fire immediately and move the clock to its due time, which is the deadline.
+    ///     The second timer is the grace delay and releases <see cref="GraceArmed" /> without waiting on the wall clock.
+    /// </summary>
+    private sealed class ScriptedTime : TimeProvider
+    {
+        private long _now;
+        private int _timers;
+        private TimerCallback? _graceCallback;
+        private object? _graceState;
+        private long _graceDue = long.MaxValue;
+
+        public bool FireFirstTimer { get; init; }
+
+        public TaskCompletionSource GraceArmed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
 
-        public override long GetTimestamp() => _utc.UtcTicks;
+        public override long GetTimestamp() => _now;
 
-        public void Advance(TimeSpan by) => _utc = _utc.Add(by);
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddTicks(_now);
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
-            callback(state);
+            _timers++;
+            if (_timers == 1 && FireFirstTimer)
+            {
+                if (dueTime > TimeSpan.Zero)
+                {
+                    _now += dueTime.Ticks;
+                }
+
+                callback(state);
+                return new IdleTimer();
+            }
+
+            if (_timers == 2)
+            {
+                _graceCallback = callback;
+                _graceState = state;
+                _graceDue = dueTime > TimeSpan.Zero ? _now + dueTime.Ticks : _now;
+                GraceArmed.TrySetResult();
+            }
+
             return new IdleTimer();
+        }
+
+        public void Advance(TimeSpan by)
+        {
+            _now += by.Ticks;
+            if (_graceCallback is not null && _now >= _graceDue)
+            {
+                TimerCallback callback = _graceCallback;
+                object? state = _graceState;
+                _graceCallback = null;
+                callback(state);
+            }
         }
     }
 

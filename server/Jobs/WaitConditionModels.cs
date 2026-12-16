@@ -191,9 +191,13 @@ public interface IWindowWaitProbe
     Task<OperationResult<WindowWaitList>> ListAsync(WindowWaitQuery query, TimeSpan timeout, CancellationToken cancellationToken);
 }
 
-/// <summary>Process listing backed by <see cref="ProcessControl" />. Name matching is exact aside from <c>.exe</c>.</summary>
+/// <summary>Process listing backed by <see cref="ProcessControl" />.</summary>
 public sealed class ProcessControlWaitProbe : IProcessWaitProbe
 {
+    /// <summary>
+    ///     <paramref name="processName" /> is matched as given.
+    ///     <see cref="Process.ProcessName" /> already omits <c>.exe</c>, and the wait removes one trailing suffix before this call.
+    /// </summary>
     public IReadOnlyList<ProcessSnapshot> Query(string? processName, int? pid, int? sessionId)
     {
         if (pid is int id)
@@ -201,8 +205,8 @@ public sealed class ProcessControlWaitProbe : IProcessWaitProbe
             return QueryPid(id, sessionId);
         }
 
-        string? normalized = string.IsNullOrWhiteSpace(processName) ? null : CloseSelector.Normalize(processName.Trim());
-        Process[] processes = string.IsNullOrEmpty(normalized) ? Process.GetProcesses() : Process.GetProcessesByName(normalized);
+        string? name = string.IsNullOrWhiteSpace(processName) ? null : processName.Trim();
+        Process[] processes = string.IsNullOrEmpty(name) ? Process.GetProcesses() : Process.GetProcessesByName(name);
         List<ProcessSnapshot> result = [];
         foreach (Process process in processes)
         {
@@ -376,7 +380,8 @@ public sealed class DesktopWindowWaitProbe(DesktopInventory inventory) : IWindow
         if (query.Pid is int && !string.IsNullOrWhiteSpace(query.ProcessName))
         {
             string processName = query.ProcessName.Trim();
-            windows = windows.Where(window => CloseSelector.NamesEqual(processName, window.ProcessName));
+            windows = windows.Where(window =>
+                string.Equals(processName, window.ProcessName, StringComparison.OrdinalIgnoreCase));
         }
 
         return new WindowWaitList(windows.ToArray(), listed.Truncated);
