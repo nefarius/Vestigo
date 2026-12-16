@@ -113,6 +113,7 @@ public static class PowerShellLaunchPlanner
         builder.AppendLine("$ErrorActionPreference = 'Continue'");
         builder.AppendLine("[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)");
         builder.AppendLine("$ProgressPreference = 'SilentlyContinue'");
+        // -Command - submits a top-level multiline block only after a blank line. Without that line it holds the block and discards the rest at EOF.
         builder.AppendLine("function Limit-VestigoText {");
         builder.AppendLine("    param($Text)");
         builder.AppendLine("    if ($null -eq $Text) { return $null }");
@@ -120,6 +121,7 @@ public static class PowerShellLaunchPlanner
         builder.AppendLine("    if ($vestigoText.Length -le 4096) { return $vestigoText }");
         builder.AppendLine("    return $vestigoText.Substring(0, 4096)");
         builder.AppendLine("}");
+        builder.AppendLine();
         builder.AppendLine("function ConvertTo-VestigoValue {");
         builder.AppendLine("    param($Value, [int]$Depth = 0)");
         builder.AppendLine("    if ($null -eq $Value) { return $null }");
@@ -150,6 +152,7 @@ public static class PowerShellLaunchPlanner
         builder.AppendLine("    }");
         builder.AppendLine("    return $Value");
         builder.AppendLine("}");
+        builder.AppendLine();
         builder.Append("$VestigoParamJson = '").Append(parameterBase64).AppendLine("'");
         builder.Append("$VestigoScriptBody = '").Append(bodyBase64).AppendLine("'");
         builder.Append("$VestigoScriptFile = '").Append(pathBase64).AppendLine("'");
@@ -160,6 +163,7 @@ public static class PowerShellLaunchPlanner
         builder.AppendLine("    $vestigoConverted = ConvertTo-VestigoValue -Value $vestigoParsed");
         builder.AppendLine("    if ($vestigoConverted -is [System.Collections.IDictionary]) { $VestigoParams = $vestigoConverted }");
         builder.AppendLine("}");
+        builder.AppendLine();
         builder.Append("$ErrorActionPreference = '").Append(preference).AppendLine("'");
         builder.AppendLine("$vestigoBefore = $Error.Count");
         builder.AppendLine("$vestigoTerm = $false");
@@ -192,6 +196,7 @@ public static class PowerShellLaunchPlanner
         builder.AppendLine("} catch {");
         builder.AppendLine("    $vestigoTerm = $true");
         builder.AppendLine("}");
+        builder.AppendLine();
         builder.AppendLine("$vestigoAdded = [Math]::Max(0, $Error.Count - $vestigoBefore)");
         builder.AppendLine("$vestigoNonTerm = $false");
         builder.AppendLine("if ($vestigoTerm) { $vestigoNonTerm = $vestigoAdded -gt 1 } else { $vestigoNonTerm = $vestigoAdded -gt 0 }");
@@ -219,7 +224,7 @@ public static class PowerShellLaunchPlanner
         builder.AppendLine("        hadTerminatingError = [bool]$vestigoTerm");
         builder.AppendLine("        hadNonTerminatingErrors = [bool]$vestigoNonTerm");
         builder.AppendLine("        nativeExitCode = $vestigoNative");
-        builder.AppendLine("        errors = @($vestigoErrors)");
+        builder.AppendLine("        errors = $vestigoErrors.ToArray()");
         builder.AppendLine("        data = $null");
         builder.AppendLine("    }");
         if (mode == OutputJson)
@@ -240,6 +245,7 @@ public static class PowerShellLaunchPlanner
         builder.AppendLine("    [Console]::Error.WriteLine($VestigoEnd)");
         builder.AppendLine("    exit 1");
         builder.AppendLine("}");
+        builder.AppendLine();
         builder.AppendLine("if ($vestigoTerm) { exit 1 }");
         builder.AppendLine("exit 0");
         return builder.ToString();

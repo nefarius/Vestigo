@@ -631,8 +631,8 @@ public sealed class ProcessTools(
 
     private RunPowerShellResult ParseFinished(JobInfo job, string executable, string sentinel)
     {
-        string stdout = ReadStream(job.Id, "stdout");
-        string stderr = ReadStream(job.Id, "stderr");
+        (string stdout, bool stdoutIncomplete) = ReadStream(job.Id, "stdout");
+        (string stderr, bool stderrIncomplete) = ReadStream(job.Id, "stderr");
         PowerShellMetadata metadata = PowerShellResultParser.Parse(stdout, stderr, sentinel);
         bool executionTimedOut = job.FailureKind == "timed_out" || job.ErrorCode == "execution_timed_out";
         return new RunPowerShellResult(
@@ -645,34 +645,46 @@ public sealed class ProcessTools(
             metadata.Stdout,
             metadata.Stderr,
             metadata.Errors,
-            job.OutputTruncated || metadata.TrailerIncomplete,
+            job.OutputTruncated || metadata.TrailerIncomplete || stdoutIncomplete || stderrIncomplete,
             executionTimedOut,
             false,
             job.CommandSucceeded);
     }
 
-    private string ReadStream(string jobId, string stream)
+    /// <summary>
+    ///     Reads a finished spool to the end. A safety ceiling past <c>MaxJobOutputBytes</c> sets the incomplete flag
+    ///     so <see cref="RunPowerShellResult.Truncated" /> stays true instead of reporting a partial stream as complete.
+    /// </summary>
+    private (string Text, bool Incomplete) ReadStream(string jobId, string stream)
     {
         System.Text.StringBuilder builder = new();
         long offset = 0;
-        for (int page = 0; page < 4096; page++)
+        long ceiling = (options?.MaxJobOutputBytes > 0 ? options.MaxJobOutputBytes : 64L * 1024 * 1024) + 4096;
+        while (true)
         {
             OperationResult<JobOutputPage> read = jobs.ReadOutput(jobId, offset, null, stream);
-            if (!read.Success || read.Value is not { } chunk || chunk.Text.Length == 0)
+            if (!read.Success || read.Value is not { } chunk)
             {
-                break;
+                return (builder.ToString(), true);
             }
 
-            builder.Append(chunk.Text);
-            if (!chunk.HasMore || chunk.NextOffset <= offset)
+            if (chunk.Text.Length > 0)
             {
-                break;
+                builder.Append(chunk.Text);
+            }
+
+            if (!chunk.HasMore)
+            {
+                return (builder.ToString(), false);
+            }
+
+            if (chunk.NextOffset <= offset || builder.Length > ceiling)
+            {
+                return (builder.ToString(), true);
             }
 
             offset = chunk.NextOffset;
         }
-
-        return builder.ToString();
     }
 
     private (string Code, string Message)? LaunchSelectorError(LaunchContext launchContext, string? desktopSessionId, int? sessionId)
@@ -767,6 +779,14 @@ public sealed class ProcessTools(
             }
         }
 
+        foreach (JsonElement value in parameters.Values)
+        {
+            if (HasEmptyOrNulPropertyName(value))
+            {
+                return ("invalid_request", "parameter names cannot be empty or contain NUL characters.");
+            }
+        }
+
         string json = JsonSerializer.Serialize(parameters);
         if (ProcessText.Utf8NoBom.GetByteCount(json) > PowerShellLaunchPlanner.MaxParameterBytes)
         {
@@ -774,6 +794,35 @@ public sealed class ProcessTools(
         }
 
         return null;
+    }
+
+    private static bool HasEmptyOrNulPropertyName(JsonElement element)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (JsonProperty property in element.EnumerateObject())
+                {
+                    if (property.Name.Length == 0 || property.Name.Contains('\0') || HasEmptyOrNulPropertyName(property.Value))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case JsonValueKind.Array:
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    if (HasEmptyOrNulPropertyName(item))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            default:
+                return false;
+        }
     }
 
     private static bool TryNormalizeOutputMode(string? value, out string mode)

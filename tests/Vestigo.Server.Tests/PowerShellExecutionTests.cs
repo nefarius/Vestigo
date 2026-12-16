@@ -117,6 +117,27 @@ public class PowerShellExecutionTests : IDisposable
     }
 
     [Fact]
+    public async Task RunPowerShell_RejectsNestedEmptyParameterNamesBeforeLaunch()
+    {
+        (ProcessTools tools, JobManager jobs, RecordingLauncher launcher) = Create(Fixed());
+        JsonElement options;
+        using (JsonDocument document = JsonDocument.Parse("{\"\":\"default\"}"))
+        {
+            options = document.RootElement.Clone();
+        }
+
+        OperationResult<RunPowerShellResult> result = await tools.RunPowerShell(
+            script: "Write-Output 1",
+            parameters: new Dictionary<string, JsonElement> { ["Options"] = options },
+            cancellationToken: Cancel);
+
+        Assert.Equal("invalid_request", result.ErrorCode);
+        Assert.Contains("parameter names", result.Error, StringComparison.Ordinal);
+        Assert.Empty(launcher.Requests);
+        Assert.Empty(jobs.List());
+    }
+
+    [Fact]
     public async Task RunPowerShell_SelectorConflict_IsReportedBeforeSessionTargetingGate()
     {
         (ProcessTools tools, JobManager jobs, RecordingLauncher launcher) = Create(Fixed(), allowSessionTargeting: false);
@@ -205,6 +226,24 @@ public class PowerShellExecutionTests : IDisposable
         Assert.True(string.Join(" ", request.Arguments).Length < 200);
         Assert.Equal(script, Decode(request.StandardInputText, "VestigoScriptBody"));
         Assert.DoesNotContain(script[..64], string.Join(" ", request.Arguments), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Bootstrap_BlankLineFollowsEveryTopLevelMultilineBlock()
+    {
+        foreach (string mode in new[] { PowerShellLaunchPlanner.OutputText, PowerShellLaunchPlanner.OutputJson })
+        {
+            PowerShellBootstrap bootstrap = PowerShellLaunchPlanner.Create("Write-Output 1", null, """{"Name":"a"}""", mode, 4, "continue");
+            Assert.Equal(5, CountSubmittedTopLevelBlocks(bootstrap.StandardInput));
+        }
+    }
+
+    [Fact]
+    public void Bootstrap_EmitsErrorListToArray()
+    {
+        PowerShellBootstrap bootstrap = PowerShellLaunchPlanner.Create("1", null, null, "text", 4, "continue");
+        Assert.Contains("errors = $vestigoErrors.ToArray()", bootstrap.StandardInput, StringComparison.Ordinal);
+        Assert.DoesNotContain("@($vestigoErrors)", bootstrap.StandardInput, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -453,6 +492,28 @@ public class PowerShellExecutionTests : IDisposable
     }
 
     [Fact]
+    public async Task RunPowerShell_SmallReadPage_ReadsFullStdoutOrMarksTruncated()
+    {
+        const int pageBytes = 64;
+        string payload = new string('A', 4096 * pageBytes) + "TAIL";
+        (ProcessTools tools, _, RecordingLauncher launcher) = Create(Fixed("/opt/pwsh/pwsh"), maxJobReadBytes: pageBytes);
+        launcher.OnRun = (request, output) =>
+        {
+            output.WriteStdout(payload);
+            string sentinel = Sentinel(request.StandardInputText!);
+            output.WriteStderr(Trailer(sentinel, """{"version":"7.4.6","edition":"Core","hadTerminatingError":false,"hadNonTerminatingErrors":false,"nativeExitCode":null,"errors":[],"data":null}"""));
+        };
+
+        OperationResult<RunPowerShellResult> result = await tools.RunPowerShell(script: "Write-Output 1", wait: 5, cancellationToken: Cancel);
+
+        Assert.True(result.Success, result.Error);
+        RunPowerShellResult value = result.Value!;
+        Assert.True(
+            value.Stdout == payload || value.Truncated,
+            $"Read {value.Stdout.Length} of {payload.Length} characters with Truncated={value.Truncated}.");
+    }
+
+    [Fact]
     public void RunPowerShell_UseStructuredContent()
     {
         MethodInfo method = typeof(ProcessTools).GetMethod(nameof(ProcessTools.RunPowerShell))!;
@@ -467,7 +528,7 @@ public class PowerShellExecutionTests : IDisposable
         (string? executable, string[] arguments) = StdinEcho();
         if (executable is null)
         {
-            return;
+            Assert.Skip("Neither /bin/cat nor Windows PowerShell (powershell.exe) is available to echo stdin.");
         }
 
         string payload = string.Concat(Enumerable.Repeat("café\n", 8 * 1024));
@@ -498,13 +559,18 @@ public class PowerShellExecutionTests : IDisposable
     private (ProcessTools Tools, JobManager Jobs, RecordingLauncher Launcher) Create(
         IPowerShellRuntimeResolver runtimes,
         bool allowSessionTargeting = false,
-        ILogger<ProcessTools>? logger = null)
+        ILogger<ProcessTools>? logger = null,
+        int? maxJobReadBytes = null)
     {
         VestigoOptions options = new()
         {
             Roots = [new RootDefinition { Name = "tools", Path = _root, Access = RootAccess.Read | RootAccess.Execute }],
             Processes = new ProcessesOptions { AllowPathLookup = true, AllowSessionTargeting = allowSessionTargeting }
         };
+        if (maxJobReadBytes is int readBytes)
+        {
+            options.MaxJobReadBytes = readBytes;
+        }
         RootPolicy roots = new(options);
         JobManager jobs = new(options, Path.Combine(_root, "jobs", Guid.NewGuid().ToString("N")));
         RecordingLauncher launcher = new();
@@ -549,6 +615,110 @@ public class PowerShellExecutionTests : IDisposable
         Assert.True(match.Success, variable);
         string encoded = match.Groups[1].Value;
         return encoded.Length == 0 ? string.Empty : Encoding.UTF8.GetString(Convert.FromBase64String(encoded));
+    }
+
+    private static int CountSubmittedTopLevelBlocks(string stdin)
+    {
+        string[] lines = stdin.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        int depth = 0;
+        int statementStart = -1;
+        int blocks = 0;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            if (depth == 0 && line.Length == 0)
+            {
+                statementStart = -1;
+                continue;
+            }
+
+            if (depth == 0)
+            {
+                statementStart = i;
+            }
+
+            depth = BraceDepth(line, depth);
+            Assert.True(depth >= 0, $"Brace depth went negative on: {line}");
+            if (depth == 0 && statementStart >= 0 && i > statementStart)
+            {
+                Assert.True(
+                    i + 1 < lines.Length && lines[i + 1].Length == 0,
+                    $"Expected a blank line after the top-level block ending with '{line}'.");
+                blocks++;
+                statementStart = -1;
+            }
+            else if (depth == 0)
+            {
+                statementStart = -1;
+            }
+        }
+
+        Assert.Equal(0, depth);
+        return blocks;
+    }
+
+    private static int BraceDepth(string line, int depth)
+    {
+        bool single = false;
+        bool quoted = false;
+        for (int i = 0; i < line.Length; i++)
+        {
+            char c = line[i];
+            if (single)
+            {
+                if (c == '\'')
+                {
+                    if (i + 1 < line.Length && line[i + 1] == '\'')
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    single = false;
+                }
+
+                continue;
+            }
+
+            if (quoted)
+            {
+                if (c == '`')
+                {
+                    i++;
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    quoted = false;
+                }
+
+                continue;
+            }
+
+            if (c == '\'')
+            {
+                single = true;
+                continue;
+            }
+
+            if (c == '"')
+            {
+                quoted = true;
+                continue;
+            }
+
+            if (c == '{')
+            {
+                depth++;
+            }
+            else if (c == '}')
+            {
+                depth--;
+            }
+        }
+
+        return depth;
     }
 
     private static string Sentinel(string stdin)
