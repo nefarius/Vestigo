@@ -144,6 +144,7 @@ foreach (PluginDiagnostic diagnostic in plugins.Diagnostics)
 }
 ModuleRegistry.ValidateConfiguration(vestigo, allModules);
 IReadOnlyList<VestigoModule> modules = ModuleRegistry.Enabled(vestigo, allModules);
+builder.Services.AddSingleton(new EnabledModules(modules.Select(module => module.Name)));
 IReadOnlySet<string> staticToolNames = PluginToolValidation.CollectNames(modules);
 List<string> providerOwners = [];
 foreach (VestigoModule module in modules)

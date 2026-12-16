@@ -64,6 +64,18 @@ public static class ModuleRegistry
         }
     }
 
+    /// <summary>Names of modules <see cref="Enabled" /> would activate for these options.</summary>
+    public static IReadOnlySet<string> ResolveEnabled(VestigoOptions options, IReadOnlyList<VestigoModule>? modules = null)
+    {
+        HashSet<string> names = new(StringComparer.OrdinalIgnoreCase);
+        foreach (VestigoModule module in Enabled(options, modules))
+        {
+            names.Add(module.Name);
+        }
+
+        return names;
+    }
+
     /// <summary>Rejects configuration entries that name no known module.</summary>
     public static void ValidateConfiguration(VestigoOptions options, IReadOnlyList<VestigoModule>? modules = null)
     {

@@ -170,7 +170,7 @@ See [Developers](developers.md) and [QA](qa.md) for the workflows that combine t
   <article class="card">
     <p class="pills"><span class="pill on">On by default</span></p>
     <h2 id="jobs">Jobs</h2>
-    <p>Long work (process launch, silent uninstall, file fetch, remote-debugger install, process dumps, Windows update inventory and servicing-package inventory) returns a job id. <code>wait_job</code>, <code>read_job_output</code>, and <code>cancel_job</code> wait for, page the output of, or cancel a job. Process jobs can stop their process tree; native servicing calls are not forcibly terminated.</p>
+    <p>Long work (process launch, silent uninstall, file fetch, remote-debugger install, process dumps, Windows update inventory and servicing-package inventory) returns a job id. <code>wait_job</code>, <code>read_job_output</code>, and <code>cancel_job</code> wait for, page the output of, or cancel a job. Process jobs can stop their process tree; native servicing calls are not forcibly terminated. <code>wait_for_condition</code> polls until a process, service, root-confined path, window, loopback port, or job reaches the state you name. A non-loopback port uses the Diagnostics network-probe gate.</p>
     <p>Finished jobs are kept for a bounded retention period, then discarded.</p>
   </article>
   <article class="card">

@@ -1,0 +1,1119 @@
+using System.ComponentModel;
+using System.Net;
+using System.Text;
+using System.Text.RegularExpressions;
+
+using Microsoft.Extensions.Logging;
+
+using Vestigo.Configuration;
+using Vestigo.Desktop;
+using Vestigo.Diagnostics;
+using Vestigo.Modules;
+using Vestigo.Processes;
+using Vestigo.Security;
+using Vestigo.Services;
+
+namespace Vestigo.Jobs;
+
+/// <summary>
+///     Polls a condition until it stays true for the stability window, the timeout elapses, or the call is cancelled.
+///     A timeout is <see cref="OperationResult{T}.Ok" /> with <see cref="WaitConditionResult.TimedOut" /> set.
+/// </summary>
+public sealed class WaitConditionService
+{
+    public const int MaxSnippetChars = 512;
+
+    public const int MaxFileWindowBytes = 1024 * 1024;
+
+    public const int MinWindowPollMilliseconds = 500;
+
+    public const int MaxTcpAttemptMilliseconds = 2000;
+
+    private readonly TimeProvider _time;
+    private readonly JobManager _jobs;
+    private readonly RootPolicy _roots;
+    private readonly VestigoOptions _options;
+    private readonly IReadOnlySet<string> _enabled;
+    private readonly IProcessWaitProbe _processes;
+    private readonly IServiceControl? _services;
+    private readonly IWindowWaitProbe? _windows;
+    private readonly ITcpConnectProbe _tcp;
+    private readonly Func<TimeSpan, CancellationToken, Task>? _delay;
+    private readonly ILogger<WaitConditionService>? _logger;
+
+    public WaitConditionService(
+        TimeProvider time,
+        JobManager jobs,
+        RootPolicy roots,
+        VestigoOptions options,
+        EnabledModules? enabled = null,
+        IProcessWaitProbe? processes = null,
+        IServiceControl? services = null,
+        IWindowWaitProbe? windows = null,
+        ITcpConnectProbe? tcp = null,
+        Func<TimeSpan, CancellationToken, Task>? delay = null,
+        ILogger<WaitConditionService>? logger = null,
+        DesktopInventory? desktop = null)
+    {
+        ArgumentNullException.ThrowIfNull(time);
+        ArgumentNullException.ThrowIfNull(jobs);
+        ArgumentNullException.ThrowIfNull(roots);
+        ArgumentNullException.ThrowIfNull(options);
+        _time = time;
+        _jobs = jobs;
+        _roots = roots;
+        _options = options;
+        _enabled = enabled?.Names ?? ModuleRegistry.ResolveEnabled(options);
+        _processes = processes ?? new ProcessControlWaitProbe();
+        _services = services;
+        _windows = windows ?? (desktop is null ? null : new DesktopWindowWaitProbe(desktop));
+        _tcp = tcp ?? new SocketTcpConnectProbe();
+        _delay = delay;
+        _logger = logger;
+    }
+
+    public async Task<OperationResult<WaitConditionResult>> WaitAsync(WaitConditionRequest request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        string? kind = WaitConditionKind.Normalize(request.Kind);
+        if (kind is null)
+        {
+            return Refuse("invalid_request", "kind must be one of " + string.Join(", ", WaitConditionKind.All) + ".");
+        }
+
+        if (!TryPrepare(kind, request, out Prepared? prepared, out OperationResult<WaitConditionResult>? failure))
+        {
+            return failure!;
+        }
+
+        if (kind == WaitConditionKind.JobTerminal)
+        {
+            return await WaitForJobAsync(request, prepared!, cancellationToken).ConfigureAwait(false);
+        }
+
+        return await PollAsync(kind, request, prepared!, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<OperationResult<WaitConditionResult>> PollAsync(
+        string kind,
+        WaitConditionRequest request,
+        Prepared prepared,
+        CancellationToken cancellationToken)
+    {
+        long started = _time.GetTimestamp();
+        long? stableSince = null;
+        int checks = 0;
+        object? observed = null;
+        string? hint = null;
+        int maxChecks = Math.Max(2, (prepared.TimeoutMs / Math.Max(prepared.PollMs, 1)) + 3);
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            checks++;
+            CheckOutcome check = await CheckAsync(kind, request, prepared, started, cancellationToken).ConfigureAwait(false);
+            if (check.Failed)
+            {
+                return Refuse(check.Code!, check.Error!);
+            }
+
+            observed = check.Observed;
+            hint = check.Hint;
+            if (check.Satisfied)
+            {
+                stableSince ??= _time.GetTimestamp();
+                long stableFor = ElapsedMs(stableSince.Value);
+                if (stableFor >= prepared.StabilityMs)
+                {
+                    return Finish(kind, true, false, ElapsedMs(started), checks, stableFor, observed, null);
+                }
+
+                hint = $"The condition has been true for {stableFor} ms.";
+            }
+            else
+            {
+                stableSince = null;
+            }
+
+            long elapsed = ElapsedMs(started);
+            if (elapsed >= prepared.TimeoutMs || checks >= maxChecks)
+            {
+                long partial = stableSince is long since ? ElapsedMs(since) : 0;
+                return Finish(kind, false, true, elapsed, checks, partial, observed, TimeoutHint(kind, elapsed, hint));
+            }
+
+            int waitMs = (int)Math.Min(prepared.PollMs, prepared.TimeoutMs - elapsed);
+            if (waitMs <= 0)
+            {
+                long partial = stableSince is long since ? ElapsedMs(since) : 0;
+                return Finish(kind, false, true, elapsed, checks, partial, observed, TimeoutHint(kind, elapsed, hint));
+            }
+
+            await DelayAsync(TimeSpan.FromMilliseconds(waitMs), cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<OperationResult<WaitConditionResult>> WaitForJobAsync(
+        WaitConditionRequest request,
+        Prepared prepared,
+        CancellationToken cancellationToken)
+    {
+        long started = _time.GetTimestamp();
+        OperationResult<JobInfo> waited = await _jobs.WaitAsync(
+            request.JobId!,
+            TimeSpan.FromMilliseconds(prepared.TimeoutMs),
+            cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!waited.Success || waited.Value is not { } info)
+        {
+            _logger?.LogInformation("wait_for_condition refused {Code}", waited.ErrorCode);
+            return waited.FailAs<WaitConditionResult>();
+        }
+
+        bool terminal = info.State != JobState.Running;
+        bool expected = prepared.JobStates is null || prepared.JobStates.Contains(info.StateName, StringComparer.Ordinal);
+        bool satisfied = terminal && expected;
+        string? diagnostics = satisfied
+            ? null
+            : terminal
+                ? $"Job '{info.Id}' ended as {info.StateName}."
+                : $"Timed out waiting for job '{info.Id}' to finish. It is still running.";
+        JobWaitObservation observed = new(info.Id, info.StateName, info.FailureKind, info.ExitCode, terminal);
+        return Finish(WaitConditionKind.JobTerminal, satisfied, !terminal, ElapsedMs(started), 1, 0, observed, diagnostics);
+    }
+
+    private async Task DelayAsync(TimeSpan delay, CancellationToken cancellationToken)
+    {
+        if (_delay is not null)
+        {
+            await _delay(delay, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return;
+        }
+
+        await Task.Delay(delay, _time, cancellationToken).ConfigureAwait(false);
+    }
+
+    private bool TryPrepare(
+        string kind,
+        WaitConditionRequest request,
+        out Prepared? prepared,
+        out OperationResult<WaitConditionResult>? failure)
+    {
+        prepared = null;
+        failure = null;
+        int timeoutMs = Math.Clamp(request.TimeoutSeconds, 1, 300) * 1000;
+        int pollMs = Math.Clamp(request.PollIntervalMs, 100, 5000);
+        if (WaitConditionKind.IsWindow(kind))
+        {
+            pollMs = Math.Max(pollMs, MinWindowPollMilliseconds);
+        }
+
+        int stabilityMs = Math.Clamp(request.StabilityMs, 0, 30_000);
+        Prepared state = new()
+        {
+            TimeoutMs = timeoutMs,
+            PollMs = pollMs,
+            StabilityMs = stabilityMs
+        };
+
+        switch (kind)
+        {
+            case WaitConditionKind.ProcessStarted:
+            case WaitConditionKind.ProcessExited:
+                if (!Enabled("Processes"))
+                {
+                    failure = ModuleDisabled("Processes");
+                    return false;
+                }
+
+                if (request.Pid is < 0)
+                {
+                    failure = Refuse("invalid_request", "pid must be zero or positive.");
+                    return false;
+                }
+
+                if (request.SessionId is < 0)
+                {
+                    failure = Refuse("invalid_request", "sessionId must be zero or positive.");
+                    return false;
+                }
+
+                if (request.Pid is null && string.IsNullOrWhiteSpace(request.ProcessName))
+                {
+                    failure = Refuse("invalid_request", "Provide pid or processName.");
+                    return false;
+                }
+
+                if (!string.IsNullOrWhiteSpace(request.ProcessName) &&
+                    CloseSelector.Normalize(request.ProcessName.Trim()).Length == 0)
+                {
+                    failure = Refuse("invalid_request", "processName is not a process name.");
+                    return false;
+                }
+
+                break;
+
+            case WaitConditionKind.ServiceState:
+                if (!Enabled("Services") || _services is null)
+                {
+                    failure = ModuleDisabled("Services");
+                    return false;
+                }
+
+                if (string.IsNullOrWhiteSpace(request.ServiceName))
+                {
+                    failure = Refuse("invalid_request", "serviceName is required.");
+                    return false;
+                }
+
+                state.ServiceState = NormalizeServiceState(request.ExpectedState);
+                if (state.ServiceState is null)
+                {
+                    failure = Refuse("invalid_request", "expectedState must be one of " + string.Join(", ", ServiceStates.All) + ".");
+                    return false;
+                }
+
+                break;
+
+            case WaitConditionKind.PathExists:
+            case WaitConditionKind.PathAbsent:
+            case WaitConditionKind.FileContentMatch:
+                if (!Enabled("Files"))
+                {
+                    failure = ModuleDisabled("Files");
+                    return false;
+                }
+
+                if (string.IsNullOrWhiteSpace(request.Path))
+                {
+                    failure = Refuse("invalid_request", "path is required.");
+                    return false;
+                }
+
+                string? entryType = NormalizeEntryType(request.EntryType);
+                if (entryType is null)
+                {
+                    failure = Refuse("invalid_request", "entryType must be any, file, or directory.");
+                    return false;
+                }
+
+                state.EntryType = entryType;
+
+                PathCheck resolved = _roots.Resolve(request.Path, RootAccess.Read);
+                if (!resolved.Success)
+                {
+                    failure = Refuse(resolved.ErrorCode!, resolved.Error!);
+                    return false;
+                }
+
+                state.FullPath = resolved.FullPath;
+                (string? alias, _) = _roots.DescribeRead(resolved.FullPath!);
+                state.DisplayPath = alias ?? request.Path;
+                if (kind == WaitConditionKind.FileContentMatch)
+                {
+                    if (string.IsNullOrEmpty(request.Pattern))
+                    {
+                        failure = Refuse("invalid_request", "pattern is required.");
+                        return false;
+                    }
+
+                    if (request.Pattern.Length > 4096)
+                    {
+                        failure = Refuse("invalid_request", "pattern must be at most 4096 characters.");
+                        return false;
+                    }
+
+                    if (request.FromOffset is < 0)
+                    {
+                        failure = Refuse("invalid_request", "fromOffset must be zero or positive.");
+                        return false;
+                    }
+
+                    if (request.TailBytes is < 1)
+                    {
+                        failure = Refuse("invalid_request", "tailBytes must be at least 1.");
+                        return false;
+                    }
+
+                    if (request.FromOffset is not null && request.TailBytes is not null)
+                    {
+                        failure = Refuse("invalid_request", "Provide fromOffset or tailBytes, not both.");
+                        return false;
+                    }
+
+                    if (request.IsRegex)
+                    {
+                        try
+                        {
+                            state.FilePattern = new Regex(request.Pattern, RegexOptions.None, TimeSpan.FromSeconds(1));
+                        }
+                        catch (ArgumentException ex)
+                        {
+                            failure = Refuse("invalid_request", "pattern is not a valid regular expression: " + ex.Message);
+                            return false;
+                        }
+                    }
+                }
+
+                break;
+
+            case WaitConditionKind.TcpEndpointReady:
+                if (string.IsNullOrWhiteSpace(request.Host) || !ProbeDestinationPolicy.IsValidHost(request.Host))
+                {
+                    failure = Refuse("invalid_request", "host must be a single host name or IP address.");
+                    return false;
+                }
+
+                if (request.Port is not (>= 1 and <= 65535))
+                {
+                    failure = Refuse("invalid_request", "port must be between 1 and 65535.");
+                    return false;
+                }
+
+                state.Host = ProbeDestinationPolicy.NormalizeHost(request.Host);
+                state.Port = request.Port.Value;
+                state.Loopback = IsLoopback(state.Host);
+                if (!state.Loopback)
+                {
+                    if (!Enabled("Diagnostics"))
+                    {
+                        failure = ModuleDisabled("Diagnostics");
+                        return false;
+                    }
+
+                    if (!_options.Diagnostics.AllowNetworkProbes)
+                    {
+                        failure = Refuse(
+                            "network_probes_disabled",
+                            "Network probes are disabled. Set Vestigo:Diagnostics:AllowNetworkProbes to true.");
+                        return false;
+                    }
+
+                    if (!ProbeDestinationPolicy.Allows(state.Host, state.Port, _options.Diagnostics.AllowedProbeDestinations))
+                    {
+                        failure = Refuse(
+                            "destination_not_allowed",
+                            "The destination is not listed in Vestigo:Diagnostics:AllowedProbeDestinations.");
+                        return false;
+                    }
+                }
+
+                break;
+
+            case WaitConditionKind.WindowPresent:
+            case WaitConditionKind.WindowAbsent:
+                if (!Enabled("Desktop") || _windows is null)
+                {
+                    failure = ModuleDisabled("Desktop");
+                    return false;
+                }
+
+                if (request.Pid is null &&
+                    string.IsNullOrWhiteSpace(request.ProcessName) &&
+                    string.IsNullOrWhiteSpace(request.TitleRegex) &&
+                    string.IsNullOrWhiteSpace(request.ClassName))
+                {
+                    failure = Refuse("invalid_request", "Provide pid, processName, titleRegex, or className.");
+                    return false;
+                }
+
+                if (request.Pid is < 0 || request.SessionId is < 0)
+                {
+                    failure = Refuse("invalid_request", "pid and sessionId must be zero or positive.");
+                    return false;
+                }
+
+                state.Context = string.IsNullOrWhiteSpace(request.Context) ? "interactive" : request.Context.Trim().ToLowerInvariant();
+                if (state.Context is not ("interactive" or "service"))
+                {
+                    failure = Refuse("invalid_request", "context must be 'service' or 'interactive'.");
+                    return false;
+                }
+
+                if (!string.IsNullOrWhiteSpace(request.TitleRegex))
+                {
+                    if (request.TitleRegex.Length > 1024)
+                    {
+                        failure = Refuse("invalid_request", "titleRegex must be at most 1024 characters.");
+                        return false;
+                    }
+
+                    try
+                    {
+                        state.TitlePattern = CloseSelector.CompileTitle(request.TitleRegex);
+                    }
+                    catch (ArgumentException ex)
+                    {
+                        failure = Refuse("invalid_request", "titleRegex is not a valid regular expression: " + ex.Message);
+                        return false;
+                    }
+                }
+
+                break;
+
+            case WaitConditionKind.JobTerminal:
+                if (string.IsNullOrWhiteSpace(request.JobId))
+                {
+                    failure = Refuse("invalid_request", "jobId is required.");
+                    return false;
+                }
+
+                if (!TryJobStates(request.ExpectedStates, out string[]? states, out string? error))
+                {
+                    failure = Refuse("invalid_request", error!);
+                    return false;
+                }
+
+                state.JobStates = states;
+                break;
+        }
+
+        prepared = state;
+        return true;
+    }
+
+    private async Task<CheckOutcome> CheckAsync(
+        string kind,
+        WaitConditionRequest request,
+        Prepared prepared,
+        long started,
+        CancellationToken cancellationToken)
+    {
+        switch (kind)
+        {
+            case WaitConditionKind.ProcessStarted:
+            case WaitConditionKind.ProcessExited:
+                return CheckProcess(kind, request, prepared);
+            case WaitConditionKind.ServiceState:
+                return CheckService(request, prepared);
+            case WaitConditionKind.PathExists:
+            case WaitConditionKind.PathAbsent:
+                return CheckPath(kind, prepared);
+            case WaitConditionKind.FileContentMatch:
+                return await CheckFileAsync(request, prepared, cancellationToken).ConfigureAwait(false);
+            case WaitConditionKind.TcpEndpointReady:
+                return await CheckTcpAsync(prepared, started, cancellationToken).ConfigureAwait(false);
+            case WaitConditionKind.WindowPresent:
+            case WaitConditionKind.WindowAbsent:
+                return await CheckWindowAsync(kind, request, prepared, cancellationToken).ConfigureAwait(false);
+            default:
+                return CheckOutcome.Fail("invalid_request", "kind is not supported.");
+        }
+    }
+
+    private CheckOutcome CheckProcess(string kind, WaitConditionRequest request, Prepared prepared)
+    {
+        IReadOnlyList<ProcessSnapshot> matches;
+        try
+        {
+            matches = _processes.Query(request.ProcessName, request.Pid, request.SessionId)
+                .Where(item => ProcessMatches(item, request))
+                .ToArray();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException or PlatformNotSupportedException)
+        {
+            return CheckOutcome.Fail("process_query_failed", "The process list could not be read.");
+        }
+
+        if (kind == WaitConditionKind.ProcessStarted)
+        {
+            ProcessSnapshot? match = matches.FirstOrDefault(item => StartMatches(item, request.ExpectedStartTimeUtc));
+            return CheckOutcome.Soft(
+                match is not null,
+                ObserveProcess(match, match is not null),
+                match is null ? "No matching process is running." : null);
+        }
+
+        if (request.Pid is int pid)
+        {
+            ProcessSnapshot? current = matches.FirstOrDefault(item => item.Pid == pid);
+            CaptureIdentity(prepared.ProcessIdentity, request, current);
+            bool same = IsSameProcess(current, prepared.ProcessIdentity);
+            return CheckOutcome.Soft(
+                !same,
+                ObserveProcess(current, same),
+                same ? "The process is still running." : null);
+        }
+
+        bool gone = matches.Count == 0;
+        ProcessSnapshot? sample = matches.FirstOrDefault();
+        return CheckOutcome.Soft(
+            gone,
+            ObserveProcess(sample, !gone),
+            gone ? null : "A matching process is still running.");
+    }
+
+    private CheckOutcome CheckService(WaitConditionRequest request, Prepared prepared)
+    {
+        string name = request.ServiceName!.Trim();
+        try
+        {
+            ServiceInfo? info = _services!.Get(name);
+            bool found = info is not null;
+            bool satisfied = found && string.Equals(info!.State, prepared.ServiceState, StringComparison.Ordinal);
+            string? hint = satisfied
+                ? null
+                : found
+                    ? $"Service '{name}' is {info!.State}."
+                    : $"Service '{name}' was not found.";
+            return CheckOutcome.Soft(satisfied, new ServiceWaitObservation(name, found, info?.State), hint);
+        }
+        catch (ServiceControlException ex)
+        {
+            return CheckOutcome.Fail(ex.Code, ex.Message);
+        }
+    }
+
+    private static CheckOutcome CheckPath(string kind, Prepared prepared)
+    {
+        string? actual = DescribeEntry(prepared.FullPath!);
+        bool exists = prepared.EntryType switch
+        {
+            "file" => actual == "file",
+            "directory" => actual == "directory",
+            _ => actual is not null
+        };
+        bool satisfied = kind == WaitConditionKind.PathExists ? exists : !exists;
+        string hint = satisfied
+            ? null!
+            : kind == WaitConditionKind.PathExists
+                ? "The path does not exist as the requested entry type."
+                : "The path still exists.";
+        return CheckOutcome.Soft(
+            satisfied,
+            new PathWaitObservation(prepared.DisplayPath!, prepared.EntryType, exists, actual),
+            satisfied ? null : hint);
+    }
+
+    private async Task<CheckOutcome> CheckFileAsync(
+        WaitConditionRequest request,
+        Prepared prepared,
+        CancellationToken cancellationToken)
+    {
+        string fullPath = prepared.FullPath!;
+        if (Directory.Exists(fullPath) && !File.Exists(fullPath))
+        {
+            return CheckOutcome.Soft(false, new FileMatchObservation(prepared.DisplayPath!, false, null, 0, 0), "The path is a directory.");
+        }
+
+        if (!File.Exists(fullPath))
+        {
+            return CheckOutcome.Soft(false, new FileMatchObservation(prepared.DisplayPath!, false, null, 0, 0), "The file does not exist.");
+        }
+
+        try
+        {
+            await using FileStream stream = new(
+                fullPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+            long length = stream.Length;
+            long start;
+            int count;
+            if (request.TailBytes is int tail)
+            {
+                int window = Math.Min(tail, MaxFileWindowBytes);
+                start = Math.Max(0, length - window);
+                count = (int)Math.Min(window, Math.Max(0, length - start));
+            }
+            else
+            {
+                long offset = Math.Max(0, request.FromOffset ?? 0);
+                if (offset >= length)
+                {
+                    return CheckOutcome.Soft(
+                        false,
+                        new FileMatchObservation(prepared.DisplayPath!, false, null, offset, 0),
+                        "The file is shorter than fromOffset.");
+                }
+
+                start = offset;
+                count = (int)Math.Min(MaxFileWindowBytes, length - start);
+            }
+
+            if (count == 0)
+            {
+                return CheckOutcome.Soft(false, new FileMatchObservation(prepared.DisplayPath!, false, null, start, 0), "The file is empty.");
+            }
+
+            stream.Seek(start, SeekOrigin.Begin);
+            byte[] buffer = new byte[count];
+            int read = 0;
+            while (read < count)
+            {
+                int got = await stream.ReadAsync(buffer.AsMemory(read, count - read), cancellationToken).ConfigureAwait(false);
+                if (got == 0)
+                {
+                    break;
+                }
+
+                read += got;
+            }
+
+            int textStart = 0;
+            if (start == 0 && read >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF)
+            {
+                textStart = 3;
+            }
+
+            string text = Encoding.UTF8.GetString(buffer, textStart, Math.Max(0, read - textStart));
+            int matchIndex;
+            int matchLength;
+            try
+            {
+                if (request.IsRegex)
+                {
+                    Match match = prepared.FilePattern!.Match(text);
+                    if (!match.Success)
+                    {
+                        return CheckOutcome.Soft(
+                            false,
+                            new FileMatchObservation(prepared.DisplayPath!, false, null, start, read),
+                            "No match in the bounded read window.");
+                    }
+
+                    matchIndex = match.Index;
+                    matchLength = match.Length;
+                }
+                else
+                {
+                    matchIndex = text.IndexOf(request.Pattern!, StringComparison.Ordinal);
+                    if (matchIndex < 0)
+                    {
+                        return CheckOutcome.Soft(
+                            false,
+                            new FileMatchObservation(prepared.DisplayPath!, false, null, start, read),
+                            "No match in the bounded read window.");
+                    }
+
+                    matchLength = request.Pattern!.Length;
+                }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return CheckOutcome.Fail("regex_timeout", "The regular expression timed out.");
+            }
+
+            string snippet = Snippet(text, matchIndex, matchLength);
+            return CheckOutcome.Soft(true, new FileMatchObservation(prepared.DisplayPath!, true, snippet, start, read), null);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return CheckOutcome.Soft(false, new FileMatchObservation(prepared.DisplayPath!, false, null, 0, 0), "The file could not be read.");
+        }
+    }
+
+    private async Task<CheckOutcome> CheckTcpAsync(Prepared prepared, long started, CancellationToken cancellationToken)
+    {
+        long remaining = Math.Max(1, prepared.TimeoutMs - ElapsedMs(started));
+        int attempt = (int)Math.Min(MaxTcpAttemptMilliseconds, remaining);
+        bool connected = await _tcp.TryConnectAsync(
+            prepared.Host!,
+            prepared.Port,
+            TimeSpan.FromMilliseconds(attempt),
+            cancellationToken).ConfigureAwait(false);
+        return CheckOutcome.Soft(
+            connected,
+            new TcpWaitObservation(prepared.Host!, prepared.Port, connected, prepared.Loopback),
+            connected ? null : "The endpoint did not accept a TCP connection.");
+    }
+
+    private async Task<CheckOutcome> CheckWindowAsync(
+        string kind,
+        WaitConditionRequest request,
+        Prepared prepared,
+        CancellationToken cancellationToken)
+    {
+        WindowWaitQuery query = new(
+            prepared.Context!,
+            request.Pid,
+            request.ProcessName,
+            request.TitleRegex,
+            request.ClassName,
+            request.SessionId);
+        OperationResult<WindowWaitList> listed;
+        try
+        {
+            listed = await _windows!.ListAsync(query, cancellationToken).ConfigureAwait(false);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return CheckOutcome.Fail("regex_timeout", "titleRegex timed out.");
+        }
+
+        if (!listed.Success)
+        {
+            return CheckOutcome.Fail(listed.ErrorCode ?? "window_query_failed", listed.Error ?? "The window list could not be read.");
+        }
+
+        WindowWaitList value = listed.Value!;
+        List<WindowSnapshot> matches = [];
+        try
+        {
+            foreach (WindowSnapshot window in value.Windows)
+            {
+                if (WindowMatches(window, request, prepared.TitlePattern))
+                {
+                    matches.Add(window);
+                }
+            }
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return CheckOutcome.Fail("regex_timeout", "titleRegex timed out.");
+        }
+
+        bool present = matches.Count > 0;
+        bool satisfied = kind == WaitConditionKind.WindowPresent
+            ? present
+            : matches.Count == 0 && !value.Truncated;
+        WindowSnapshot? sample = matches.FirstOrDefault();
+        string? hint = satisfied
+            ? null
+            : value.Truncated && matches.Count == 0
+                ? "The window list was truncated."
+                : present
+                    ? "A matching window is still present."
+                    : "No matching window was found.";
+        WindowWaitObservation observed = new(
+            matches.Count,
+            value.Truncated,
+            sample?.Pid,
+            sample?.ProcessName,
+            sample?.ClassName,
+            SampleTitle(sample?.Title));
+        return CheckOutcome.Soft(satisfied, observed, hint);
+    }
+
+    private OperationResult<WaitConditionResult> Finish(
+        string kind,
+        bool satisfied,
+        bool timedOut,
+        long elapsedMs,
+        int checks,
+        long stableForMs,
+        object? observed,
+        string? diagnostics)
+    {
+        _logger?.LogInformation(
+            "wait_for_condition {Kind} satisfied {Satisfied} timedOut {TimedOut} checks {Checks}",
+            kind,
+            satisfied,
+            timedOut,
+            checks);
+        return OperationResult<WaitConditionResult>.Ok(new WaitConditionResult(
+            kind,
+            satisfied,
+            timedOut,
+            elapsedMs,
+            checks,
+            stableForMs,
+            observed,
+            satisfied ? null : diagnostics));
+    }
+
+    private OperationResult<WaitConditionResult> Refuse(string code, string error)
+    {
+        _logger?.LogInformation("wait_for_condition refused {Code}", code);
+        return OperationResult<WaitConditionResult>.Fail(code, error);
+    }
+
+    private OperationResult<WaitConditionResult> ModuleDisabled(string module) =>
+        Refuse("module_disabled", $"The {module} module is disabled.");
+
+    private bool Enabled(string module) => _enabled.Contains(module);
+
+    private long ElapsedMs(long started) =>
+        Math.Max(0, (long)_time.GetElapsedTime(started).TotalMilliseconds);
+
+    private static string TimeoutHint(string kind, long elapsedMs, string? hint)
+    {
+        string detail = string.IsNullOrWhiteSpace(hint) ? "The condition was not satisfied." : hint;
+        return $"Timed out after {elapsedMs} ms waiting for {kind}. {detail}";
+    }
+
+    private static bool ProcessMatches(ProcessSnapshot item, WaitConditionRequest request)
+    {
+        if (request.Pid is int pid && item.Pid != pid)
+        {
+            return false;
+        }
+
+        if (request.SessionId is int session && item.SessionId != session)
+        {
+            return false;
+        }
+
+        return string.IsNullOrWhiteSpace(request.ProcessName) ||
+               CloseSelector.NamesEqual(request.ProcessName, item.Name ?? "");
+    }
+
+    private static bool StartMatches(ProcessSnapshot item, DateTimeOffset? expected) =>
+        expected is not DateTimeOffset start || SameInstant(item.StartTimeUtc, start);
+
+    private static void CaptureIdentity(ProcessIdentityTracker tracker, WaitConditionRequest request, ProcessSnapshot? current)
+    {
+        if (tracker.Captured)
+        {
+            return;
+        }
+
+        tracker.Captured = true;
+        if (request.ExpectedStartTimeUtc is DateTimeOffset expected)
+        {
+            tracker.Known = true;
+            tracker.Start = expected;
+            return;
+        }
+
+        if (current?.StartTimeUtc is DateTimeOffset start)
+        {
+            tracker.Known = true;
+            tracker.Start = start;
+        }
+    }
+
+    private static bool IsSameProcess(ProcessSnapshot? current, ProcessIdentityTracker tracker)
+    {
+        if (current is null)
+        {
+            return false;
+        }
+
+        return !tracker.Known || SameInstant(current.StartTimeUtc, tracker.Start);
+    }
+
+    private static bool SameInstant(DateTimeOffset? left, DateTimeOffset? right)
+    {
+        if (left is null || right is null)
+        {
+            return false;
+        }
+
+        return left.Value.UtcTicks / TimeSpan.TicksPerMillisecond == right.Value.UtcTicks / TimeSpan.TicksPerMillisecond;
+    }
+
+    private static ProcessWaitObservation ObserveProcess(ProcessSnapshot? item, bool present) =>
+        new(present, item?.Pid, item?.Name, item?.SessionId, item?.StartTimeUtc);
+
+    private static string? NormalizeServiceState(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        List<string> words = [];
+        foreach (string token in value.Trim().Replace('-', ' ').Replace('_', ' ').Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int start = 0;
+            for (int index = 1; index < token.Length; index++)
+            {
+                if (char.IsUpper(token[index]) && char.IsLower(token[index - 1]))
+                {
+                    words.Add(token[start..index]);
+                    start = index;
+                }
+            }
+
+            words.Add(token[start..]);
+        }
+
+        string snake = string.Join('_', words).ToLowerInvariant();
+        return ServiceStates.All.Contains(snake) ? snake : null;
+    }
+
+    private static string? NormalizeEntryType(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return "any";
+        }
+
+        string text = value.Trim().ToLowerInvariant();
+        return text is "any" or "file" or "directory" ? text : null;
+    }
+
+    private static string? DescribeEntry(string path)
+    {
+        if (File.Exists(path))
+        {
+            return "file";
+        }
+
+        return Directory.Exists(path) ? "directory" : null;
+    }
+
+    private static bool WindowMatches(WindowSnapshot window, WaitConditionRequest request, Regex? title)
+    {
+        if (request.Pid is int pid && window.Pid != pid)
+        {
+            return false;
+        }
+
+        if (request.SessionId is int session && window.SessionId != session)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.ProcessName) &&
+            !CloseSelector.NamesEqual(request.ProcessName, window.ProcessName ?? ""))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.ClassName) &&
+            !string.Equals(request.ClassName.Trim(), window.ClassName, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return title is null || title.IsMatch(window.Title ?? "");
+    }
+
+    private static string? SampleTitle(string? title)
+    {
+        if (string.IsNullOrEmpty(title) || title.Length <= 128)
+        {
+            return title;
+        }
+
+        return title[..128];
+    }
+
+    private static string Snippet(string text, int matchIndex, int matchLength)
+    {
+        int lineStart = matchIndex == 0 ? -1 : text.LastIndexOf('\n', matchIndex - 1);
+        lineStart = lineStart < 0 ? 0 : lineStart + 1;
+        int lineEnd = text.IndexOf('\n', matchIndex);
+        if (lineEnd < 0)
+        {
+            lineEnd = text.Length;
+        }
+
+        string line = text[lineStart..lineEnd].TrimEnd('\r');
+        if (line.Length <= MaxSnippetChars)
+        {
+            return line;
+        }
+
+        int local = Math.Clamp(matchIndex - lineStart, 0, Math.Max(0, line.Length - 1));
+        int start = local;
+        if (start + Math.Min(Math.Max(matchLength, 1), MaxSnippetChars) > line.Length)
+        {
+            start = Math.Max(0, line.Length - MaxSnippetChars);
+        }
+
+        if (start > local)
+        {
+            start = local;
+        }
+
+        if (start + MaxSnippetChars > line.Length)
+        {
+            start = Math.Max(0, line.Length - MaxSnippetChars);
+        }
+
+        return line.Substring(start, Math.Min(MaxSnippetChars, line.Length - start));
+    }
+
+    private static bool TryJobStates(IReadOnlyList<string>? states, out string[]? normalized, out string? error)
+    {
+        normalized = null;
+        error = null;
+        if (states is null || states.Count == 0)
+        {
+            return true;
+        }
+
+        if (states.Count > 4)
+        {
+            error = "expectedStates accepts at most 4 entries.";
+            return false;
+        }
+
+        string[] values = new string[states.Count];
+        for (int index = 0; index < states.Count; index++)
+        {
+            string text = states[index]?.Trim().ToLowerInvariant() ?? "";
+            text = text == "canceled" ? "cancelled" : text;
+            if (text is not ("succeeded" or "failed" or "cancelled"))
+            {
+                error = "expectedStates must be succeeded, failed, or cancelled.";
+                return false;
+            }
+
+            values[index] = text;
+        }
+
+        normalized = values;
+        return true;
+    }
+
+    private static bool IsLoopback(string host)
+    {
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return IPAddress.TryParse(host, out IPAddress? address) && IPAddress.IsLoopback(address);
+    }
+
+    private sealed class Prepared
+    {
+        public int TimeoutMs { get; init; }
+
+        public int PollMs { get; init; }
+
+        public int StabilityMs { get; init; }
+
+        public Regex? FilePattern { get; set; }
+
+        public Regex? TitlePattern { get; set; }
+
+        public string? FullPath { get; set; }
+
+        public string? DisplayPath { get; set; }
+
+        public string EntryType { get; set; } = "any";
+
+        public string? ServiceState { get; set; }
+
+        public string? Host { get; set; }
+
+        public int Port { get; set; }
+
+        public bool Loopback { get; set; }
+
+        public string? Context { get; set; }
+
+        public string[]? JobStates { get; set; }
+
+        public ProcessIdentityTracker ProcessIdentity { get; } = new();
+    }
+
+    private sealed class ProcessIdentityTracker
+    {
+        public bool Captured { get; set; }
+
+        public bool Known { get; set; }
+
+        public DateTimeOffset? Start { get; set; }
+    }
+
+    private readonly record struct CheckOutcome(bool Failed, string? Code, string? Error, bool Satisfied, object? Observed, string? Hint)
+    {
+        public static CheckOutcome Fail(string code, string error) => new(true, code, error, false, null, null);
+
+        public static CheckOutcome Soft(bool satisfied, object? observed, string? hint) =>
+            new(false, null, null, satisfied, observed, hint);
+    }
+}
