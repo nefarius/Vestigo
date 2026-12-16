@@ -1138,6 +1138,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
 
                 replacedExisting = deployed.Value!.ReplacedExisting;
                 publishedInstance = deployed.Value.PublishedInstance;
+                // The deployer already finished. Leave read-only cleanup off this path until the
+                // published instance is confirmed, including when permissions are not being restored.
+                committed = true;
                 if (publishedInstance is { } expected
                     && (!FileInstanceIdentity.TryRead(entry.FullPath, out FileInstanceIdentity publishedNow)
                         || publishedNow != expected))
@@ -1148,11 +1151,9 @@ public sealed partial class ConfigSnapshotManager : BackgroundService
                         false,
                         false,
                         null,
-                        "The published file could not be confirmed, so its permissions were not changed.",
+                        "The deployment finished, but the file at the path is not the staged file. Its permissions were not changed, and the path was not rolled back.",
                         []);
                 }
-
-                committed = true;
             }
             else
             {

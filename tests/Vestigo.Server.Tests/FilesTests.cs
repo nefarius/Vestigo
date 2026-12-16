@@ -227,6 +227,37 @@ public class FileDeployerTests : IDisposable
     }
 
     [Fact]
+    public async Task Deploy_RenameAsideLeavesADifferentFileWithTheSameStamp()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Target())!);
+        File.WriteAllText(Target(), "old");
+        string successor = Path.Combine(Path.GetDirectoryName(Target())!, "successor.txt");
+        File.WriteAllText(successor, "old");
+        DateTime stamp = new(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(Target(), stamp);
+        File.SetLastWriteTimeUtc(successor, stamp);
+        FileDeployer deployer = new(_scheduler)
+        {
+            ReplaceFile = (_, destination) =>
+            {
+                File.Delete(destination);
+                File.Move(successor, destination);
+                File.SetLastWriteTimeUtc(destination, stamp);
+                throw new IOException("The process cannot access the file.");
+            }
+        };
+
+        OperationResult<DeployResult> result = await deployer.DeployAsync(
+            Bytes("new"),
+            new DeployRequest(Target(), Overwrite: true),
+            default);
+
+        Assert.Equal("conflict", result.ErrorCode);
+        Assert.Equal("old", File.ReadAllText(Target()));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(Target())!, "*.vestigo-old-*"));
+    }
+
+    [Fact]
     public async Task Deploy_ReportsLockedWhenFileCannotBeRenamed()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(Target())!);

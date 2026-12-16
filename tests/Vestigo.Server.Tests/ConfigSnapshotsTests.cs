@@ -1707,9 +1707,9 @@ public sealed class ConfigSnapshotsTests : IDisposable
         File.WriteAllBytes(file, modified);
         _acl.Set("secret.txt", widenedSddl);
         using CancellationTokenSource canceled = new();
-        _acl.OnTryApplySddl = (path, _) =>
+        _acl.OnPrivateProtection = path =>
         {
-            if (Path.GetFileName(path).StartsWith(".vestigo-acl-probe-", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(Path.GetFileName(path), "secret.txt", StringComparison.OrdinalIgnoreCase))
             {
                 canceled.Cancel();
             }
@@ -1726,6 +1726,56 @@ public sealed class ConfigSnapshotsTests : IDisposable
 
         Assert.Equal("modified-secret", File.ReadAllText(file));
         Assert.Equal(widenedSddl, _acl.ReadSddl(file));
+        Assert.Contains(file, _acl.PrivateProtectedPaths);
+    }
+
+    [Fact]
+    public async Task Restore_UnconfirmedPublication_DoesNotRestoreReadOnlyOnTheSuccessor()
+    {
+        string file = Write("secret.txt", "original-secret"u8.ToArray());
+        File.SetAttributes(file, File.GetAttributes(file) | FileAttributes.ReadOnly);
+
+        using (ConfigSnapshotManager created = Manager())
+        {
+            Ok(await created.CreateAsync(
+                "sec-unconfirmed",
+                [Alias("secret.txt")],
+                ttlMinutes: null,
+                overwrite: false,
+                cancellationToken: TestContext.Current.CancellationToken));
+        }
+
+        File.SetAttributes(file, File.GetAttributes(file) & ~FileAttributes.ReadOnly);
+        File.WriteAllBytes(file, "modified-secret"u8.ToArray());
+        File.SetAttributes(file, File.GetAttributes(file) | FileAttributes.ReadOnly);
+        string successor = Write("successor.txt", "successor-bytes"u8.ToArray());
+
+        VestigoOptions options = Options(RootAccess.Read | RootAccess.Write);
+        FileDeployer deployer = new(new FakeRebootScheduler())
+        {
+            ReplaceFile = (source, destination) =>
+            {
+                File.Replace(source, destination, null, ignoreMetadataErrors: true);
+                File.Delete(destination);
+                File.Move(successor, destination);
+            }
+        };
+        using ConfigSnapshotManager manager = new(options, new RootPolicy(options), deployer, _acl, _store, _clock);
+
+        ConfigSnapshotRestoreResult restored = Ok(await manager.RestoreAsync(
+            "sec-unconfirmed",
+            paths: null,
+            expectedCurrentHashes: null,
+            force: false,
+            verify: false,
+            restorePermissions: false,
+            cancellationToken: TestContext.Current.CancellationToken));
+
+        ConfigSnapshotRestoreItem item = Item(restored, "secret.txt");
+        Assert.Equal("failed", item.Status);
+        Assert.Contains("not the staged file", item.Error);
+        Assert.Equal("successor-bytes", File.ReadAllText(file));
+        Assert.False(File.GetAttributes(file).HasFlag(FileAttributes.ReadOnly));
     }
 
     [Fact]
@@ -1934,7 +1984,10 @@ public sealed class ConfigSnapshotsTests : IDisposable
         string file = Write("acl-protection.txt", "data"u8.ToArray());
         WindowsFileAclStore store = new();
         Assert.True(FileInstanceIdentity.TryRead(file, out FileInstanceIdentity id));
-        Assert.True(store.TryApplySddlToInstance(file, "D:P(A;;FA;;;BA)", id, out string? protectedError), protectedError);
+        string sid = WindowsIdentity.GetCurrent().User!.Value;
+        Assert.True(
+            store.TryApplySddlToInstance(file, $"D:P(A;;FA;;;BA)(A;;FR;;;{sid})", id, out string? protectedError),
+            protectedError);
         Assert.True(new FileInfo(file).GetAccessControl().AreAccessRulesProtected);
         Assert.True(store.TryApplySddlToInstance(file, "D:(A;;FA;;;BA)", id, out string? openError), openError);
         Assert.False(new FileInfo(file).GetAccessControl().AreAccessRulesProtected);

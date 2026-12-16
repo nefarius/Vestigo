@@ -256,7 +256,7 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
                 }
             }
 
-            return MoveAside(temp, target, size, hash, stagedIdentity, reportCommitFailure);
+            return MoveAside(temp, target, size, hash, stagedIdentity, identityBeforeReplace, reportCommitFailure);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -455,10 +455,23 @@ public sealed partial class FileDeployer(IRebootScheduler scheduler, ILogger<Fil
         long size,
         string hash,
         FileInstanceIdentity? stagedIdentity,
+        FileInstanceIdentity? identityBeforeReplace,
         Action<DeployCommitReport>? reportCommitFailure)
     {
         string aside = $"{target}.vestigo-old-{Guid.NewGuid():N}";
         FileInstanceIdentity? beforeMove = ReadIdentity(target);
+        if (identityBeforeReplace is not { } prepared
+            || beforeMove is not { } current
+            || current != prepared)
+        {
+            // Length and last-write time can match a different file. Rename only the instance
+            // that was confirmed before replacement.
+            reportCommitFailure?.Invoke(ClassifyExistingTarget(identityBeforeReplace, beforeMove));
+            return Fail(
+                "conflict",
+                "The existing file changed after it was confirmed, so it was left unchanged.");
+        }
+
         try
         {
             File.Move(target, aside);
