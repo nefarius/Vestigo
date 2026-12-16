@@ -236,6 +236,11 @@ public sealed class HostCapabilitiesService(
             gates["performance.allowPacketDropCapture"] = options.Performance.AllowPacketDropCapture;
         }
 
+        if (Contains(enabled, "Registry"))
+        {
+            gates["registry.allowSnapshotRestore"] = options.Registry.AllowSnapshotRestore;
+        }
+
         return gates;
     }
 
