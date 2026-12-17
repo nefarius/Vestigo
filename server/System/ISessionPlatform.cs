@@ -10,6 +10,8 @@ namespace Vestigo.SystemInfo;
 /// <param name="ClientAddress">Client address, when Windows reported one.</param>
 /// <param name="Protocol">Raw <c>WTSClientProtocolType</c>, or null when it was not reported.</param>
 /// <param name="WinStationName">Window station name from <c>WTSWinStationName</c>, or the table name.</param>
+/// <param name="LockState"><c>locked</c>, <c>unlocked</c>, <c>logonScreen</c>, <c>no_token</c>, <c>not_applicable</c>, or null when the platform did not read it.</param>
+/// <param name="HasUserToken">True when this session has a user token. Null when the platform did not check.</param>
 public sealed record RawLogonSession(
     uint SessionId,
     string StationName,
@@ -19,7 +21,9 @@ public sealed record RawLogonSession(
     string? ClientName,
     string? ClientAddress,
     int? Protocol,
-    string? WinStationName);
+    string? WinStationName,
+    string? LockState = null,
+    bool? HasUserToken = null);
 
 /// <summary>Privileged token facts for one session. Null fields were not available.</summary>
 /// <param name="Opened">False when the session token could not be opened.</param>

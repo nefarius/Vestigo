@@ -132,6 +132,15 @@ The service context does not see user-session audio. Per-app overrides in Settin
 2. `read_registry_value` with a path such as `HKLM\SYSTEM\CurrentControlSet\Services` and `view` `registry64`. `HKCU` means the console user.
 3. A path outside the allow list is `path_not_allowed`. Winlogon, Lsa, SAM, and SECURITY are `path_denied` even if you allow a parent. Add `HKLM\SOFTWARE\<Vendor>\<Product>` to `Registry:AllowedPrefixes` when the built-in locations are not enough. That replaces the built-in list.
 
+## Snapshot configuration files
+
+1. Enable ConfigSnapshots. It is off by default and needs Files. The files must sit in a root with both Read and Write.
+2. `create_config_snapshot` copies them byte for byte, including encoding and line endings, and records attributes and the NTFS SDDL. A missing file is stored as absent. Omit `ttlMinutes` for the 24-hour default. `list_config_snapshots` shows snapshots that have not expired.
+3. After the case changes those files, `diff_config_snapshot` reports drift: unchanged, modified, created, deleted, or metadata changed.
+4. `restore_config_snapshot` rolls the selected paths back. Pass `expectedCurrentHashes` (SHA-256, or `absent`) so an unexpected live file stays untouched unless `force` is true. `verify` re-reads bytes and permissions. `delete_config_snapshot` removes a snapshot you no longer need.
+
+Registry values are included only when Registry snapshot restore and `Registry:WriteAllowedPrefixes` allow the key. A registry symbolic link is refused. Symlinks, junctions, directories, and alternate data streams are refused. Snapshot copies are kept in the protected spool until their TTL.
+
 ## Investigate Windows Update and servicing
 
 1. Enable WindowsServicing and Jobs in the installer feature tree or configuration:

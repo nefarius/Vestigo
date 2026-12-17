@@ -116,6 +116,9 @@ namespace Vestigo.Installer.Actions.Logic
 
         public const string DiagnosticsKernelDumpStaging = "DiagnosticsKernelDumpStaging";
 
+        /// <summary>Pseudo module: not a server module but <c>Vestigo:Diagnostics:AllowEvidenceBundles</c>.</summary>
+        public const string DiagnosticsEvidenceBundles = "DiagnosticsEvidenceBundles";
+
         /// <summary>Pseudo module: not a server module but <c>Vestigo:Diagnostics:AllowFirewallInventory</c>.</summary>
         public const string DiagnosticsFirewallInventory = "DiagnosticsFirewallInventory";
 
@@ -137,6 +140,12 @@ namespace Vestigo.Installer.Actions.Logic
         /// <summary>Pseudo module: not a server module but <c>Vestigo:Performance:AllowPacketDropCapture</c>.</summary>
         public const string PerformancePacketDropCapture = "PerformancePacketDropCapture";
 
+        /// <summary>Pseudo module: not a server module but <c>Vestigo:Processes:AllowSessionTargeting</c>.</summary>
+        public const string ProcessesSessionTargeting = "ProcessesSessionTargeting";
+
+        /// <summary>Pseudo module: not a server module but <c>Vestigo:Registry:AllowSnapshotRestore</c>.</summary>
+        public const string RegistrySnapshotRestore = "RegistrySnapshotRestore";
+
         public static readonly IReadOnlyList<OptionToggle> OptionToggles = new List<OptionToggle>
         {
             new OptionToggle(SoftwareUninstall, "Software", "AllowUninstall"),
@@ -157,24 +166,29 @@ namespace Vestigo.Installer.Actions.Logic
             new OptionToggle(DiagnosticsAudioPlayback, "Diagnostics", "AllowAudioPlayback"),
             new OptionToggle(DiagnosticsProcessDumps, "Diagnostics", "AllowProcessDumps"),
             new OptionToggle(DiagnosticsKernelDumpStaging, "Diagnostics", "AllowKernelDumpStaging"),
+            new OptionToggle(DiagnosticsEvidenceBundles, "Diagnostics", "AllowEvidenceBundles"),
             new OptionToggle(DiagnosticsFirewallInventory, "Diagnostics", "AllowFirewallInventory"),
             new OptionToggle(DiagnosticsDriverVerifier, "Diagnostics", "AllowDriverVerifier"),
             new OptionToggle(SelfUpdate, "Updates", "AllowSelfUpdate"),
             new OptionToggle(PerformanceKernelTrace, "Performance", "AllowKernelTrace"),
             new OptionToggle(PerformanceRawEtlCapture, "Performance", "AllowRawEtlCapture"),
             new OptionToggle(PerformanceStorageProbes, "Performance", "AllowStorageProbes"),
-            new OptionToggle(PerformancePacketDropCapture, "Performance", "AllowPacketDropCapture")
+            new OptionToggle(PerformancePacketDropCapture, "Performance", "AllowPacketDropCapture"),
+            new OptionToggle(ProcessesSessionTargeting, "Processes", "AllowSessionTargeting"),
+            new OptionToggle(RegistrySnapshotRestore, "Registry", "AllowSnapshotRestore")
         };
 
         public static readonly IReadOnlyList<ModuleDefinition> All = new List<ModuleDefinition>
         {
             new ModuleDefinition("Trace", "Trace", "Offline ETL/WPP conversion and managed realtime capture.", true, null),
             new ModuleDefinition("Files", "Files", "Root-confined file tools plus authenticated PUT/GET transfer endpoints.", true, null),
+            new ModuleDefinition("ConfigSnapshots", "Configuration snapshots", "Create named file configuration snapshots, inspect drift, and roll back inside configured Write roots. Needs Files. Opt-in.", false, "Files"),
             new ModuleDefinition("Environment", "Environment", "Read and change machine, user, and process environment variables.", true, null),
             new ModuleDefinition("System", "System", "Host Windows version, UEFI, Secure Boot, test signing, UAC, code-integrity settings, boot state, logon sessions, opt-in machine reboot, AutoLogon, and interactive logon.", true, null),
             new ModuleDefinition("Power", "Power", "Read AC and battery state, the active power scheme, platform capabilities, AC/DC sleep policy, and the newest Power-Troubleshooter wake event. There is no write tool and no power-request list.", true, null),
             new ModuleDefinition("Logs", "Logs", "Tail, incremental reads and regex search of text log files.", true, null),
-            new ModuleDefinition("Registry", "Registry", "Read allow-listed registry values and key metadata. Opt-in. There is no write tool.", false, null),
+            new ModuleDefinition("Registry", "Registry", "Read allow-listed registry values and key metadata. Opt-in. Snapshot restore is a separate child feature.", false, null),
+            new ModuleDefinition(RegistrySnapshotRestore, "Registry snapshot restore", "Allow configuration snapshots to capture and restore allow-listed registry values (Vestigo:Registry:AllowSnapshotRestore). Writes stay inside WriteAllowedPrefixes. Denied prefixes always win. Does not add a general registry write tool.", false, "Registry"),
             new ModuleDefinition("EventLog", "Event log", "List and query Windows event log channels and .evtx files.", true, null),
             new ModuleDefinition("Desktop", "Desktop", "List and inspect windows, capture window events, and list displays on the console user's or service desktop. Screenshots, window placement, display-layout changes, and managed test desktops are separate child features.", false, null),
             new ModuleDefinition(DesktopScreenshots, "Screenshots", "Allow capturing PNG screenshots of the console user's desktop, one display, one window, or a region (Vestigo:Desktop:AllowScreenshots). Discloses screen contents.", false, "Desktop"),
@@ -190,14 +204,15 @@ namespace Vestigo.Installer.Actions.Logic
             new ModuleDefinition("ScheduledTasks", "Scheduled tasks", "List and inspect scheduled tasks and their run history.", true, null),
             new ModuleDefinition(ScheduledTaskChanges, "Run and delete tasks", "Allow running, stopping, enabling, disabling, and deleting scheduled tasks (Vestigo:ScheduledTasks:AllowChanges). Tasks run as their own principal, often SYSTEM. Administrator-equivalent.", false, "ScheduledTasks"),
             new ModuleDefinition("Devices", "Devices", "Driver install, device nodes, class filters, device state, and read-only HID capabilities via nefcon. Runs code with kernel privilege.", false, null),
-            new ModuleDefinition("Jobs", "Jobs", "Background jobs with paged output, wait, and cancel. Needed by Processes, Software, and Diagnostics.", true, null),
+            new ModuleDefinition("Jobs", "Jobs", "Background jobs with paged output, wait, cancel, and wait-for-condition. Needed by Processes, Software, and Diagnostics.", true, null),
             new ModuleDefinition("WindowsServicing", "Windows servicing", "Read-only Windows Update, reboot queues, CBS packages, servicing logs, storage and file lockers. Needs Jobs. May disclose sensitive paths and logs.", false, "Jobs"),
             new ModuleDefinition("Diagnostics", "Diagnostics", "Inspect PE files and signatures, list loaded modules, list graphics adapters, list process and machine-wide connections, inspect TCP EStats, list media capabilities, list Windows Error Reporting report metadata, read Windows Firewall profiles and rules, read routing, DNS, and proxy configuration, read Driver Verifier state, explain a driver load failure from cited evidence, and list kernel dump metadata. Needs Jobs. A valid Authenticode signature is not permission to load a kernel driver.", false, "Jobs"),
             new ModuleDefinition(DiagnosticsCaptureProbes, "Capture probes", "Allow probe_capture_support to observe whether frames arrive (Vestigo:Diagnostics:AllowCaptureProbes). No pixel data is returned.", false, "Diagnostics"),
-            new ModuleDefinition(DiagnosticsNetworkProbes, "Network probes", "Allow test_endpoint, probe_network_latency, and probe_network_path to contact destinations listed in Vestigo:Diagnostics:AllowedProbeDestinations (Vestigo:Diagnostics:AllowNetworkProbes). The probe runs as the service and does not capture packets.", false, "Diagnostics"),
+            new ModuleDefinition(DiagnosticsNetworkProbes, "Network probes", "Allow test_endpoint, probe_network_latency, probe_network_path, and non-loopback wait_for_condition tcp_endpoint_ready to contact destinations listed in Vestigo:Diagnostics:AllowedProbeDestinations (Vestigo:Diagnostics:AllowNetworkProbes). The probe runs as the service and does not capture packets. Loopback waits do not use this gate.", false, "Diagnostics"),
             new ModuleDefinition(DiagnosticsAudioPlayback, "Audio playback probes", "Allow probe_audio_format to play a synthetic tone on a render endpoint (Vestigo:Diagnostics:AllowAudioPlayback). Format checks do not emit sound.", false, "Diagnostics"),
             new ModuleDefinition(DiagnosticsProcessDumps, "Process dumps", "Allow capture_process_dump to write a minidump into a Write root (Vestigo:Diagnostics:AllowProcessDumps). Dumps are not uploaded and no download ticket is created.", false, "Diagnostics"),
             new ModuleDefinition(DiagnosticsKernelDumpStaging, "Kernel dump staging", "Allow stage_kernel_dump to copy a dump selected by list_kernel_dumps into a Write root and issue a one-time download ticket (Vestigo:Diagnostics:AllowKernelDumpStaging). The tool result does not contain dump bytes.", false, "Diagnostics"),
+            new ModuleDefinition(DiagnosticsEvidenceBundles, "Evidence bundles", "Allow collect_diagnostic_bundle to write a zip of selected diagnostics into a Write root and issue a one-time download ticket (Vestigo:Diagnostics:AllowEvidenceBundles). Nothing is collected unless that collector is requested. Text is redacted by default.", false, "Diagnostics"),
             new ModuleDefinition(DiagnosticsFirewallInventory, "Firewall inventory", "Allow get_firewall_profiles and filtered list_firewall_rules (Vestigo:Diagnostics:AllowFirewallInventory). Reads stored policy and rule expressions, including application paths. Does not change rules and does not decide whether traffic was blocked.", false, "Diagnostics"),
             new ModuleDefinition(DiagnosticsDriverVerifier, "Driver Verifier changes", "Allow set_driver_verifier (Vestigo:Diagnostics:AllowDriverVerifier). reset_driver_verifier stays available. Those tools do not reboot.", false, "Diagnostics"),
             new ModuleDefinition("Performance", "Performance", "Sample counters, storage topology, minifilters, network adapters and NDIS/WFP filters, VM environment, scheduler jitter, process metrics, wait chains, and memory pressure. Needs Jobs. Kernel ETW, raw WPR ETL, storage probes, and packet-drop capture are separate child features.", false, "Jobs"),
@@ -206,6 +221,7 @@ namespace Vestigo.Installer.Actions.Logic
             new ModuleDefinition(PerformanceStorageProbes, "Storage latency probes", "Allow probe_storage_latency (Vestigo:Performance:AllowStorageProbes). Writes a temporary probe file inside a Write root and compares buffered, unbuffered, flush, and metadata latency.", false, "Performance"),
             new ModuleDefinition(PerformancePacketDropCapture, "Packet-drop capture", "Allow capture_packet_drops (Vestigo:Performance:AllowPacketDropCapture). Runs allow-listed System32 pktmon.exe in drop-only metadata mode. Never returns or persists packet payloads.", false, "Performance"),
             new ModuleDefinition("Processes", "Processes", "Run, list, close, and kill processes as the service or the console user. Administrator-equivalent.", false, "Jobs"),
+            new ModuleDefinition(ProcessesSessionTargeting, "Session targeting", "Allow run_process to target an explicit Windows session id (Vestigo:Processes:AllowSessionTargeting). Can run code as any logged-on user session, including disconnected or RDP sessions. Administrator-equivalent.", false, "Processes"),
             new ModuleDefinition("RemoteDebugger", "Remote debugger", "Install, start, and stop Visual Studio Remote Debugging Tools. Needs Processes.", false, "Processes"),
             new ModuleDefinition("Software", "Software", "List installed software.", true, "Jobs"),
             new ModuleDefinition(SoftwareUninstall, "Silent uninstall", "Allow silent uninstalls of installed software as the service account (Vestigo:Software:AllowUninstall). Administrator-equivalent.", false, "Software"),
@@ -321,6 +337,10 @@ namespace Vestigo.Installer.Actions.Logic
         ///     True when an unselected, previously absent feature must not be serialized as an explicit disable.
         ///     <see cref="DesktopScreenshots" /> is new: an upgrade from a build that lacked the feature reports
         ///     it absent, and an unelevated immediate action cannot read <c>Desktop:AllowScreenshots</c>.
+        ///     <see cref="ProcessesSessionTargeting" /> is the same kind of new toggle for
+        ///     <c>Processes:AllowSessionTargeting</c>: leaving it unselected must not clobber an existing true value.
+        ///     <see cref="DiagnosticsEvidenceBundles" /> is the same kind of new toggle for
+        ///     <c>Diagnostics:AllowEvidenceBundles</c>.
         ///     Omitting the name from <see cref="Serialize" /> leaves the existing value in <see cref="Apply" />.
         /// </summary>
         public static bool PreservesExistingWhenUnselected(string name)
@@ -336,7 +356,10 @@ namespace Vestigo.Installer.Actions.Logic
                    || string.Equals(name, PerformanceKernelTrace, StringComparison.OrdinalIgnoreCase)
                    || string.Equals(name, PerformanceRawEtlCapture, StringComparison.OrdinalIgnoreCase)
                    || string.Equals(name, PerformanceStorageProbes, StringComparison.OrdinalIgnoreCase)
-                   || string.Equals(name, PerformancePacketDropCapture, StringComparison.OrdinalIgnoreCase);
+                   || string.Equals(name, PerformancePacketDropCapture, StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(name, ProcessesSessionTargeting, StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(name, RegistrySnapshotRestore, StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(name, DiagnosticsEvidenceBundles, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -352,8 +375,24 @@ namespace Vestigo.Installer.Actions.Logic
         ///     An unselected feature that was never installed reports <c>Absent</c>. That is not an explicit
         ///     removal, so preserved option toggles keep their existing JSON value.
         /// </summary>
-        public static bool IsExplicitFeatureRequest(bool currentlyInstalled, bool requestIsAbsent)
+        public static bool IsExplicitFeatureRequest(bool currentlyInstalled, bool requestIsAbsent) =>
+            IsExplicitFeatureRequest(currentlyInstalled, requestIsAbsent, propertyValue: null);
+
+        /// <summary>
+        ///     A supplied <c>VESTIGO_MOD_*</c> property is an explicit request, including the value <c>0</c>.
+        ///     Feature level 1000 leaves that request <c>Absent</c>, which would otherwise look like the feature
+        ///     was never selected. An omitted property keeps that non-explicit result. A supplied <c>1</c> does
+        ///     not override an absent, never-installed feature: existing JSON is copied into the same property
+        ///     before costing, and writing false from <c>Absent</c> would clear a hand-set true value.
+        /// </summary>
+        public static bool IsExplicitFeatureRequest(bool currentlyInstalled, bool requestIsAbsent, string? propertyValue)
         {
+            if (!string.IsNullOrWhiteSpace(propertyValue)
+                && string.Equals(propertyValue.Trim(), "0", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
             return !requestIsAbsent || currentlyInstalled;
         }
 

@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 
 using Vestigo.Jobs;
 
@@ -25,7 +26,12 @@ public sealed record ProcessLaunchReport(
     string? Desktop,
     bool Elevated,
     string ElevationType,
-    DateTimeOffset? StartedAt = null);
+    DateTimeOffset? StartedAt = null,
+    string? Context = null,
+    string? UserName = null,
+    string? UserSid = null,
+    string? IntegrityLevel = null,
+    string? SessionState = null);
 
 /// <summary>Filled by the launcher as soon as the process exists, before it is waited on.</summary>
 public sealed class ProcessLaunchReportBox
@@ -56,7 +62,17 @@ public sealed record LaunchRequest(
     SafeHandle? StandardInput = null,
     Action? ReleaseInheritedInput = null,
     SafeHandle? StandardOutput = null,
-    Action? ReleaseInheritedOutput = null);
+    Action? ReleaseInheritedOutput = null,
+    int? TargetSessionId = null,
+    string? StandardInputText = null);
+
+/// <summary>UTF-8 without a BOM. Process stdin and PowerShell output use this encoding.</summary>
+internal static class ProcessText
+{
+    public static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+    public static byte[] Utf8Bytes(string text) => Utf8NoBom.GetBytes(text);
+}
 
 /// <summary>Raised when a process cannot be started. <see cref="Code" /> is a stable error code.</summary>
 /// <param name="reason">Optional stable token, such as why no console user is available.</param>
@@ -74,6 +90,13 @@ public interface IProcessLauncher
     ///     Cheap pre-flight check so tools can return <c>no_interactive_session</c> before a job is created.
     /// </summary>
     OperationResult<bool> CheckAvailability(LaunchContext context, bool elevated);
+
+    /// <summary>
+    ///     Same check, optionally for an explicit WTS session. The default ignores <paramref name="targetSessionId" />
+    ///     so existing launchers keep their previous behavior.
+    /// </summary>
+    OperationResult<bool> CheckAvailability(LaunchContext context, bool elevated, int? targetSessionId) =>
+        CheckAvailability(context, elevated);
 
     /// <summary>
     ///     Runs the process to completion and returns its exit code. Cancelling <paramref name="cancellationToken" />

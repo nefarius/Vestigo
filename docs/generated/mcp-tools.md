@@ -125,6 +125,30 @@ Restores the recorded input desktop when this session switched it, applies the c
 | `id` | `string` | yes |  | Managed desktop session id. |
 | `cleanupPolicy` | `string` | no | `null` | Omit to use the policy from create_desktop_session. terminate-owned or fail-if-running. |
 
+## `collect_diagnostic_bundle`
+
+Writes a zip of selected diagnostic evidence into a root with Write access. Requires Vestigo:Diagnostics:AllowEvidenceBundles. Nothing is collected unless that collector is requested, and at least one collector is required. outputPath must be a .zip file. An existing file is kept unless overwrite is true. The output volume must have Vestigo:Diagnostics:MinBundleFreeBytes free. Uncompressed bytes, including the manifest, stop at Vestigo:Diagnostics:MaxBundleBytes. Text is redacted by default. PNG screenshots and other binary entries are stored unchanged. Files, Software, Services, Processes, EventLog, Desktop, and System collectors are skipped when that module or gate is off. download is returned only when the bundle finishes within wait. It is omitted when wait is 0 or the wait times out, and a later finish does not add a link to that result. When the output root also has Read access, that download URL is included. When no API tokens are configured, the URL has no ticket query parameter. wait is seconds from 0 to 300.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `outputPath` | `string` | yes |  | New or replaced .zip path in a root with Write access. |
+| `includeSystemInfo` | `bool` | no | `false` | Include host identity and capabilities when the System module is enabled. Tokens and secrets are not copied. Default false. |
+| `includeSoftware` | `bool` | no | `false` | Include installed software when the Software module is enabled. Default false. |
+| `includeServices` | `bool` | no | `false` | Include services when the Services module is enabled. Default false. |
+| `includeProcesses` | `bool` | no | `false` | Include processes when the Processes module is enabled. Default false. |
+| `jobIds` | `string[]` | no | `null` | Job ids to export, at most 20. Each contributes jobs/<id>/info.json and output.txt. |
+| `files` | `string[]` | no | `null` | Files inside a root with Read access, at most 50, when the Files module is enabled. Each file is capped by maxFileBytes. |
+| `eventLogs` | `DiagnosticEventLogSpec[]` | no | `null` | Event channels, at most 10. Each needs the EventLog module. |
+| `includeScreenshot` | `bool` | no | `false` | Include a PNG screenshot. Requires the Desktop module and Vestigo:Desktop:AllowScreenshots. Default false. |
+| `display` | `string` | no | `null` | GDI display name or primary, used only when includeScreenshot is true. |
+| `windowHandle` | `string` | no | `null` | Window handle from list_windows, used only when includeScreenshot is true. |
+| `redact` | `bool` | no | `true` | Redact text entries. Default true. Binary entries are never redacted. |
+| `redactPatterns` | `string[]` | no | `null` | Extra case-sensitive literals to redact, at most 32, each at most 256 characters. |
+| `includeHashes` | `bool` | no | `true` | Record SHA-256 for each archived entry. Default true. The zip hash is always returned. |
+| `maxFileBytes` | `int` | no | `4194304` | Maximum bytes read from one requested file. Default 4194304. |
+| `overwrite` | `bool` | no | `false` | Replace an existing zip. Default false. |
+| `wait` | `int` | no | `60` | Seconds to wait (0 to 300) before returning. 0 returns the job immediately. Default 60. |
+
 ## `convert_etl`
 
 Decodes ETL files to a JSON or NDJSON file inside an allowed output root and returns a summary, plus a download link when the output also lies in a Files root with Read access. See get_trace_settings for allowed roots.
@@ -147,6 +171,18 @@ Copies a file or directory tree. Source needs Read access, destination needs Wri
 | `source` | `string` | yes |  | Source path. |
 | `destination` | `string` | yes |  | Destination path (the new name, not the parent directory). |
 | `overwrite` | `bool` | no | `false` | Replace existing destination files. |
+
+## `create_config_snapshot`
+
+Copies files inside a root with Read and Write access, and optionally registry values, into a named snapshot. File bytes are copied exactly, including BOM and line endings. A missing file or registry value is stored as absent so a later restore can delete it. Registry capture requires the Registry module, Vestigo:Registry:AllowSnapshotRestore, and a WriteAllowedPrefixes entry; denied prefixes and registry symbolic links are refused. ttlMinutes overrides the 24-hour default and cannot exceed ConfigSnapshots:MaxTtl. overwrite replaces a snapshot of the same name. File symlinks, junctions, directories, and alternate data streams are refused. At least one file or registry value is required.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `name` | `string` | yes |  | Snapshot name: 1-64 characters, starting with a letter or digit, then letters, digits, '.', '_' or '-'. |
+| `files` | `string[]` | no | `null` | Files to capture, as root:relative\path or an absolute path inside a root with Read and Write access. Omit for a registry-only snapshot; supply both files and registryValues for a mixed snapshot. |
+| `ttlMinutes` | `int?` | no | `null` | Lifetime in minutes. Omit to use ConfigSnapshots:DefaultTtl. |
+| `overwrite` | `bool` | no | `false` | Replace an existing snapshot of the same name. |
+| `registryValues` | `RegistrySnapshotTarget[]` | no | `null` | Registry values to capture. View is 64 or 32. ValueName is empty for the key default. Each path must pass AllowSnapshotRestore and WriteAllowedPrefixes. |
 
 ## `create_desktop_session`
 
@@ -191,6 +227,14 @@ Would create a temporary virtual display, arrange it, and restore the original t
 | `y` | `int` | no | `0` | Desktop position Y. |
 | `primary` | `bool` | no | `false` | Rejected with invalid_request. The display-layout request cannot select a primary yet. |
 
+## `delete_config_snapshot`
+
+Deletes one named snapshot and the file bytes it stored.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `name` | `string` | yes |  | Snapshot name returned by create_config_snapshot or list_config_snapshots. |
+
 ## `delete_file_on_reboot`
 
 Schedules a file for deletion at the next reboot (MoveFileEx delay-until-reboot). Needs Write access and administrator rights.
@@ -223,6 +267,14 @@ Deletes a kernel driver service through nefcon. Win32 services are refused. Stop
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `name` | `string` | yes |  | Driver service name (not a path). |
+
+## `diff_config_snapshot`
+
+Compares every snapshot entry with the live file or registry value. File status is unchanged, modified, created, deleted, or metadata_changed. Registry status is unchanged, modified, created, deleted, or type_changed. A short text summary is added for a UTF-8 or UTF-16 file of at most 64 KiB whose bytes changed. File contents, registry values, and security descriptors are not logged.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `name` | `string` | yes |  | Snapshot name. |
 
 ## `disable_autologon`
 
@@ -478,6 +530,12 @@ Reads Windows Firewall profile policy. Requires Vestigo:Diagnostics:AllowFirewal
 
 No parameters.
 
+## `get_host_capabilities`
+
+Returns a compact host briefing: NetBIOS and DNS identity, OS build and architecture, Vestigo version, whether this process is a Windows service, process and session ids, whether API-token authentication is enabled, and TLS mode. Also returns the service account user, SID, elevation, and integrity; console lock state and session counts; which execution contexts are available; enabled and disabled modules; loaded plugin ids, versions, and module names; opt-in action gates for enabled modules; volume-root mode; and named roots as name plus access. Does not return API tokens, token counts, certificate passwords, symbol-server secrets, filesystem paths, plugin paths, or session client names and addresses.
+
+No parameters.
+
 ## `get_installed_software`
 
 Returns one entry by id (from list_installed_software) with the silent uninstall command Vestigo would run, or the reason none is available.
@@ -494,7 +552,7 @@ No parameters.
 
 ## `get_job`
 
-Returns state, exit code, and output size for one job.
+Returns state, exit code, failure kind, and output size for one job.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -526,7 +584,7 @@ Returns the status of a request_autologon_enable, request_interactive_logon, or 
 
 ## `get_logon_session`
 
-Returns one Windows logon session, including token elevation, local Administrators membership, and the logon id when the session token can be opened. Those token fields are null when the token cannot be read. includeClientAddresses adds the client name and address; otherwise those fields are null and are not written to the log.
+Returns one Windows logon session, including token elevation, local Administrators membership, and the logon id when the session token can be opened. Those token fields are null when the token cannot be read. Also returns lockState, hasUserToken, desktopAvailability, and capabilities. canElevate is false when the opened token is a default non-administrator token. includeClientAddresses adds the client name and address; otherwise those fields are null and are not written to the log.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -646,7 +704,7 @@ No parameters.
 
 ## `get_system_info`
 
-Returns the host Windows name, edition, display version (for example 24H2), version string, major/minor/build/UBR, whether it is Windows 11 or Server, whether the install was in-place upgraded, OS and processor bitness, ARM64, UAC disabled, and the machine name. One failed probe becomes a null field.
+Returns the host Windows name, edition, display version (for example 24H2), version string, major/minor/build/UBR, whether it is Windows 11 or Server, whether the install was in-place upgraded, OS and processor bitness, ARM64, UAC disabled, and the machine name. Also returns the physical NetBIOS name, DNS host name, DNS domain (null when no primary DNS suffix is configured or available), FQDN (falls back to the DNS host name when no suffix is available), OS architecture, process architecture, and .NET version. One failed probe becomes a null field. netBiosName and machineName fall back to the process machine name.
 
 No parameters.
 
@@ -906,6 +964,12 @@ Lists captures owned by this Vestigo process.
 
 No parameters.
 
+## `list_config_snapshots`
+
+Lists snapshots that have not expired, newest first. Expired snapshots are removed first.
+
+No parameters.
+
 ## `list_crash_reports`
 
 Lists Windows Error Reporting ReportArchive and ReportQueue metadata from the fixed machine and user stores. Each row has the store, profile label, folder name, event type, event time, application name and path, report id, and signature values. Dump files beside a report are named with their length only. Dump bytes and raw Report.wer text are not returned. scope is machine, user, or all. since drops reports whose event time is missing or earlier. This is a metadata snapshot and does not explain the crash.
@@ -1048,7 +1112,7 @@ Lists MEMORY.DMP, the dedicated CrashControl dump file, and Minidump *.dmp files
 
 ## `list_logon_sessions`
 
-Lists Windows logon sessions. isCurrentInput marks the session interactive tools would use. includeClientAddresses adds the client name and address; otherwise those fields are null and are not written to the log. Station names are displayed, not interpreted. There is no logoff or connect tool.
+Lists Windows logon sessions. isCurrentInput marks the session interactive tools would use. Each row includes lockState (locked, unlocked, logonScreen, no_token, not_applicable, or unknown), hasUserToken, desktopAvailability (interactive_ready, locked_secure_desktop, disconnected_no_display, non_console_active, no_user_token, session_0, listener, or unavailable), and capabilities (canLaunchUserProcess, canElevate, canRunGuiCapture, canInjectInput, canReadUserHive). canLaunchUserProcess is true for a console session with a user token, and for another session only when Processes:AllowSessionTargeting is enabled. canElevate follows that rule, then is false when the opened token is a default non-administrator token. managedDesktopIds lists open or active managed desktops whose recorded Windows session id matches this logon session and is empty when none belong to it. includeClientAddresses adds the client name and address; otherwise those fields are null and are not written to the log. Station names are displayed, not interpreted. There is no logoff or connect tool.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1390,13 +1454,18 @@ Reads a page of NDJSON OutputDebugString events from a capture spool. Each line 
 
 ## `read_job_output`
 
-Reads a page of text output from a job. Pass the returned NextOffset to continue.
+Reads a page of job output. Pass the returned NextOffset to continue. stream is combined, stdout, or stderr.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `jobId` | `string` | yes |  | Job identifier. |
-| `offset` | `long` | no | `0` | Byte offset to read from. Use 0 for the beginning. |
+| `offset` | `long` | no | `0` | Byte offset to read from. Use 0 for the beginning. Ignored when fromEnd or startLine is set. |
 | `limit` | `int?` | no | `null` | Maximum bytes to return. Clamped to MaxJobReadBytes. |
+| `stream` | `string` | no | `combined` | combined, stdout, or stderr. |
+| `fromEnd` | `bool` | no | `false` | Return the last limit bytes instead of reading from offset. |
+| `startLine` | `int?` | no | `null` | 1-based line number to start from. Cannot be combined with fromEnd. |
+| `lineCount` | `int?` | no | `null` | Number of lines to return from startLine. |
+| `waitSeconds` | `int` | no | `0` | When a running read made no progress, wait this many seconds for new output. Clamped to MaxReadWait. |
 
 ## `read_json_path`
 
@@ -1556,6 +1625,19 @@ Stops a service (waiting for Stopped) and starts it again (waiting for Running).
 | `stopDependents` | `bool` | no | `false` | Also stop running dependent services first. |
 | `timeoutSeconds` | `int` | no | `30` | Seconds to wait for each phase, 1 to 300. |
 
+## `restore_config_snapshot`
+
+Writes snapshot bytes back through the file deployer and registry values back through the registry writer. An entry that was absent is deleted when the live file or value exists. A non-empty expectedCurrentHashes map (SHA-256 or absent), keyed by the requested or full file path or by registry keyPath::valueName (optional ::32 or ::64), leaves an entry untouched when the live hash does not match unless force is true. A view-qualified registry hash wins over an unqualified one. A legacy keyPath\valueName key is used only when it matches one value in one view. A legacy key ending in \32 or \64 does not also match a different value whose name ends in \32 or \64. A selected entry omitted from that map conflicts. An omitted or empty map is a normal rollback. The registry hash check is a pre-write read: RegSetValueExW and RegDeleteValueW have no compare-and-swap. Registry writes re-check AllowSnapshotRestore, WriteAllowedPrefixes, and the deny list, and refuse symbolic links. restorePermissions reapplies a captured file security descriptor. verify re-reads file bytes and permissions, or registry existence, type, and SHA-256. Inspect each item status: an earlier entry may already be restored when a later one conflicts or fails.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `name` | `string` | yes |  | Snapshot name. |
+| `paths` | `string[]` | no | `null` | Requested or full paths to roll back. A registry value is keyPath::valueName, with optional ::32 or ::64. An empty value name (keyPath:: or keyPath::::32) is the default value. A legacy keyPath\valueName selector is accepted only when it matches one value in one view. Omit to roll back every entry. An empty list is rejected. |
+| `expectedCurrentHashes` | `Dictionary<string, string>` | no | `null` | Expected live SHA-256, or absent when the target should be missing, keyed by requested or full file path or by registry keyPath::valueName. An empty value name (keyPath:: or keyPath::::32) is the default value. A legacy key matches one value in one view. |
+| `force` | `bool` | no | `false` | Restore even when the live hash does not match expectedCurrentHashes. |
+| `restorePermissions` | `bool` | no | `false` | Reapply the security descriptor captured with the snapshot. |
+| `verify` | `bool` | no | `true` | Re-read the live file and report whether bytes and permissions match the snapshot. |
+
 ## `restore_desktop_session`
 
 Switches the input desktop back to the one recorded before this session was activated, when this session is still the input desktop. If the user or another session has since changed the input desktop, the call returns input_desktop_changed and does not switch. Refuses while a secure desktop is active. Requires Vestigo:Desktop:AllowDesktopSessions.
@@ -1583,9 +1665,31 @@ Restores a placement saved by set_window_client_rect. The window and process ide
 | `elevated` | `bool` | no | `false` | Interactive only: use the elevated token. |
 | `desktopSessionId` | `string` | no | `null` | Managed desktop session id used when the placement was saved. Omit for the default desktop. |
 
+## `run_powershell`
+
+Runs PowerShell as a job in the Processes module. script is inline text (at most 512 KiB) or scriptPath is a file under a root with Execute access; the two are mutually exclusive. parameters are a JSON object passed on stdin and splatted for a script file, or exposed as $VestigoParams for inline script. Stdin keeps submitted payloads out of the PowerShell command line, disk, and Vestigo's launch log, though PowerShell logging policies can still record scripts and parameters and job spools retain anything the script emits. runtime is auto (pwsh, then Windows PowerShell 5.1), pwsh, or windowsPowerShell. outputMode text formats the success pipeline to stdout; json returns those objects as Data (parsed JSON, not a string) and leaves Write-Host on stdout. errorAction is continue or stop. context, elevated, desktopSessionId, and sessionId match run_process, including Vestigo:Processes:AllowSessionTargeting. timeoutSeconds is the execution limit (clamped to 1..600, default 60). wait is seconds to wait (clamped to 0..300, default 30); 0 returns after launch is observed.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `script` | `string` | no | `null` | Inline PowerShell script. Mutually exclusive with scriptPath. At most 512 KiB of UTF-8. |
+| `scriptPath` | `string` | no | `null` | Script file under a root with Execute access (name:relative\path or absolute). Mutually exclusive with script. |
+| `parameters` | `Dictionary<string, JsonElement>` | no | `null` | JSON object passed on stdin. Script files receive it as splatted parameters. Inline scripts read $VestigoParams. Never interpolated into the command line. |
+| `runtime` | `string` | no | `auto` | auto (default: pwsh, then Windows PowerShell 5.1), pwsh, or windowsPowerShell. |
+| `outputMode` | `string` | no | `text` | text (default) formats pipeline output to stdout. json returns it as Data and leaves Write-Host on stdout. |
+| `jsonDepth` | `int` | no | `4` | ConvertTo-Json depth for outputMode json. Clamped to 1..16. |
+| `errorAction` | `string` | no | `continue` | continue (default) or stop. Sets $ErrorActionPreference. |
+| `context` | `string` | no | `service` | 'service' (default) or 'interactive'. |
+| `sessionId` | `int?` | no | `null` | Interactive only: target an explicit WTS session id. Requires Vestigo:Processes:AllowSessionTargeting. Refused together with desktopSessionId before that gate is checked. |
+| `elevated` | `bool` | no | `false` | Interactive only: run with the elevated linked token. |
+| `desktopSessionId` | `string` | no | `null` | Managed desktop session id from create_desktop_session. Requires context interactive. Cannot be combined with sessionId. |
+| `workingDirectory` | `string` | no | `null` | Working directory under a root with Read access. Defaults to the PowerShell executable's directory. |
+| `env` | `Dictionary<string, string>` | no | `null` | Environment variable overrides. |
+| `timeoutSeconds` | `int` | no | `60` | Execution limit in seconds. Clamped to 1..600. The process tree is killed and the job fails with execution_timed_out. |
+| `wait` | `int` | no | `30` | Seconds to wait (clamped to 0..300) before returning. 0 returns after launch is observed. |
+
 ## `run_process`
 
-Starts a process as a job. path is a file under a root with Execute access (name:relative\path or absolute), or a bare name such as cmd.exe when AllowPathLookup is enabled. .ps1 files run through pwsh.exe, else powershell.exe. context 'service' runs as the Vestigo service account; 'interactive' runs as the console user on winsta0\default unless desktopSessionId selects a managed test desktop. elevated: true uses the linked administrator token. The result reports the process id, Windows session, window station, desktop, and elevation actually used. stdout and stderr go to the job output. wait > 0 waits that many seconds and returns the output tail; wait 0 returns the job id immediately.
+Starts a process as a job. path is a file under a root with Execute access (name:relative\path or absolute), or a bare name such as cmd.exe when AllowPathLookup is enabled. .ps1 files run through pwsh.exe, else powershell.exe. context 'service' runs as the Vestigo service account; 'interactive' runs as the console user on winsta0\default unless desktopSessionId selects a managed test desktop or sessionId targets an explicit Windows session (requires Vestigo:Processes:AllowSessionTargeting). elevated: true uses the linked administrator token. The result reports the process id, Windows session, window station, desktop, and elevation actually used. stdout and stderr go to separate job spools. outputStream selects the tail returned when wait > 0. timeoutSeconds is an execution limit. wait > 0 waits that many seconds and returns the output tail; wait 0 returns after launch is observed, including an immediate launch failure.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1596,7 +1700,10 @@ Starts a process as a job. path is a file under a root with Execute access (name
 | `context` | `string` | no | `service` | 'service' (default) or 'interactive'. |
 | `elevated` | `bool` | no | `false` | Interactive only: run with the elevated linked token. |
 | `desktopSessionId` | `string` | no | `null` | Managed desktop session id from create_desktop_session. Requires context interactive. Omit to keep winsta0\default. |
-| `wait` | `int` | no | `0` | Seconds to wait (0 to 300) before returning. 0 returns the job id immediately. |
+| `sessionId` | `int?` | no | `null` | Interactive only: target an explicit WTS session id from list_logon_sessions (including active RDP or disconnected user sessions). Requires Vestigo:Processes:AllowSessionTargeting. Never reconnects, unlocks, or elevates silently. |
+| `wait` | `int` | no | `0` | Seconds to wait (0 to 300) before returning. 0 returns after launch is observed. |
+| `timeoutSeconds` | `int?` | no | `null` | Execution limit in seconds, from 1 to 3600. The process tree is killed and the job fails with execution_timed_out. |
+| `outputStream` | `string` | no | `combined` | Stream returned when wait > 0: combined, stdout, or stderr. |
 
 ## `run_scheduled_task`
 
@@ -2027,12 +2134,47 @@ Checks the embedded Authenticode signature and, when the file has none, the Wind
 | `revocation` | `string` | no | `cacheOnly` | none, cacheOnly (default), or online. |
 | `includeSigner` | `bool` | no | `false` | Include signer subject, issuer, and thumbprint. |
 
+## `wait_for_condition`
+
+Waits until a condition stays true, or until the timeout elapses. kind is process_started, process_exited, service_state, path_exists, path_absent, file_content_match, tcp_endpoint_ready, window_present, window_absent, or job_terminal. A disabled owning module fails with module_disabled and does not poll. timeoutSeconds is clamped to 1..300, pollIntervalMs to 100..5000 (at least 500 for window kinds), and stabilityMs to 0..30000. The condition must remain true for stabilityMs; a false check restarts that clock. Timeout returns success with Satisfied false and TimedOut true. file_content_match returns only a short snippet and does not log file contents. Loopback tcp_endpoint_ready is allowed directly. Any other destination requires Diagnostics, AllowNetworkProbes, and AllowedProbeDestinations. job_terminal waits on the job instead of polling.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `kind` | `string` | yes |  | process_started, process_exited, service_state, path_exists, path_absent, file_content_match, tcp_endpoint_ready, window_present, window_absent, or job_terminal. |
+| `pid` | `int?` | no | `null` | Process id. For process_exited, a later start time means the original process exited. |
+| `processName` | `string` | no | `null` | Process name, with or without .exe. Case-insensitive. |
+| `sessionId` | `int?` | no | `null` | Windows session id. For windows, this filters the enumerated session and does not retarget the helper. |
+| `expectedStartTimeUtc` | `DateTimeOffset?` | no | `null` | Process start time. For process_exited this requires pid. A different start time on that pid means the original process exited. An unreadable start time does not. |
+| `serviceName` | `string` | no | `null` | Windows service name. |
+| `expectedState` | `string` | no | `null` | stopped, start_pending, stop_pending, running, continue_pending, pause_pending, or paused. |
+| `path` | `string` | no | `null` | root:relative\path or an absolute path inside a root with Read access. |
+| `entryType` | `string` | no | `null` | any (default), file, or directory. |
+| `pattern` | `string` | no | `null` | Literal text, or a regular expression when isRegex is true. Required for file_content_match. |
+| `isRegex` | `bool` | no | `false` | When true, pattern is a regular expression with a one-second timeout. Default is an ordinal literal. |
+| `fromOffset` | `long?` | no | `null` | Byte offset to start reading. Cannot be combined with tailBytes. The read is at most 1 MiB. |
+| `tailBytes` | `int?` | no | `null` | Read only the last N bytes, clamped to 1 MiB. Cannot be combined with fromOffset. |
+| `host` | `string` | no | `null` | Host name or IP address. Loopback and localhost skip the Diagnostics probe gate. |
+| `port` | `int?` | no | `null` | TCP port, 1-65535. |
+| `titleRegex` | `string` | no | `null` | Case-insensitive regular expression matched against window titles, with a one-second timeout. |
+| `className` | `string` | no | `null` | Window class name, case-insensitive. |
+| `context` | `string` | no | `null` | interactive (default) or service. |
+| `jobId` | `string` | no | `null` | Job id for job_terminal. |
+| `expectedStates` | `string[]` | no | `null` | Terminal states to accept: succeeded, failed, or cancelled. Omit to accept any finished job. |
+| `timeoutSeconds` | `int` | no | `30` | Maximum seconds to wait. Clamped to 1..300. |
+| `pollIntervalMs` | `int` | no | `500` | Milliseconds between checks. Clamped to 100..5000, and at least 500 for window kinds. |
+| `stabilityMs` | `int` | no | `0` | Milliseconds the condition must stay true. A false check resets the clock. Clamped to 0..30000. Ignored for job_terminal. |
+
 ## `wait_job`
 
-Waits up to the given number of seconds for a job to finish and returns its state.
+Waits up to the given number of seconds for a job to finish and returns its state. includeOutput attaches one output page.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `jobId` | `string` | yes |  | Job identifier. |
 | `timeoutSeconds` | `int` | no | `30` | Maximum seconds to wait, 0 to 300. |
+| `includeOutput` | `bool` | no | `false` | When true, attach one page of output. |
+| `stream` | `string` | no | `combined` | combined, stdout, or stderr. Used when includeOutput is true. |
+| `outputOffset` | `long` | no | `0` | Byte offset used when tail is false. |
+| `outputLimit` | `int?` | no | `null` | Maximum bytes of output to attach. Clamped to MaxJobReadBytes. |
+| `tail` | `bool` | no | `true` | When true, attach the end of the stream instead of reading from outputOffset. |
 
