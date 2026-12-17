@@ -164,6 +164,99 @@ public class FileDeployerTests : IDisposable
         Assert.True(File.Exists(value.AsideFile));
         Assert.False(value.RebootRequired);
     }
+
+    [Fact]
+    public async Task Deploy_PartialReplaceReturnsIoErrorInsteadOfConflict()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Target())!);
+        File.WriteAllText(Target(), "old");
+        int checks = 0;
+        FileDeployer deployer = new(_scheduler)
+        {
+            ReplaceFile = (_, destination) =>
+            {
+                File.Delete(destination);
+                throw new IOException("Unable to move the replacement file.");
+            }
+        };
+
+        OperationResult<DeployResult> result = await deployer.DeployAsync(
+            Bytes("new"),
+            new DeployRequest(Target(), Overwrite: true),
+            default,
+            _ =>
+            {
+                checks++;
+                // The live token is compared before preparation and again before replacement.
+                // A third comparison would be the post-replace recheck this test forbids.
+                return Task.FromResult<string?>(checks <= 2 ? null : "Current content does not match expectedCurrentHashes.");
+            });
+
+        Assert.Equal("io_error", result.ErrorCode);
+        Assert.Equal(2, checks);
+        Assert.Equal("new", File.ReadAllText(Target()));
+    }
+
+    [Fact]
+    public async Task Deploy_LockedReplaceDoesNotRecheckTheGuard()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Target())!);
+        File.WriteAllText(Target(), "old");
+        int checks = 0;
+        FileDeployer deployer = new(_scheduler)
+        {
+            ReplaceFile = (_, _) => throw new IOException("The process cannot access the file.")
+        };
+
+        OperationResult<DeployResult> result = await deployer.DeployAsync(
+            Bytes("new image"),
+            new DeployRequest(Target(), Overwrite: true),
+            default,
+            _ =>
+            {
+                checks++;
+                // The live token is compared before preparation and again before replacement.
+                // A third comparison would be the post-replace recheck this test forbids.
+                return Task.FromResult<string?>(checks <= 2 ? null : "Current content does not match expectedCurrentHashes.");
+            });
+
+        Assert.True(result.Success, result.Error);
+        Assert.Equal(2, checks);
+        Assert.Equal("new image", File.ReadAllText(Target()));
+        Assert.NotEqual("conflict", result.ErrorCode);
+    }
+
+    [Fact]
+    public async Task Deploy_RenameAsideLeavesADifferentFileWithTheSameStamp()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Target())!);
+        File.WriteAllText(Target(), "old");
+        string successor = Path.Combine(Path.GetDirectoryName(Target())!, "successor.txt");
+        File.WriteAllText(successor, "old");
+        DateTime stamp = new(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(Target(), stamp);
+        File.SetLastWriteTimeUtc(successor, stamp);
+        FileDeployer deployer = new(_scheduler)
+        {
+            ReplaceFile = (_, destination) =>
+            {
+                File.Delete(destination);
+                File.Move(successor, destination);
+                File.SetLastWriteTimeUtc(destination, stamp);
+                throw new IOException("The process cannot access the file.");
+            }
+        };
+
+        OperationResult<DeployResult> result = await deployer.DeployAsync(
+            Bytes("new"),
+            new DeployRequest(Target(), Overwrite: true),
+            default);
+
+        Assert.Equal("conflict", result.ErrorCode);
+        Assert.Equal("old", File.ReadAllText(Target()));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(Target())!, "*.vestigo-old-*"));
+    }
+
     [Fact]
     public async Task Deploy_ReportsLockedWhenFileCannotBeRenamed()
     {
@@ -774,6 +867,7 @@ public class FilesEndpointTests : IDisposable
         Assert.Equal(Convert.ToHexString(SHA256.HashData("hello world"u8)), json.RootElement.GetProperty("sha256").GetString());
         Assert.False(json.RootElement.GetProperty("replacedExisting").GetBoolean());
         Assert.False(json.RootElement.GetProperty("rebootRequired").GetBoolean());
+        Assert.False(json.RootElement.TryGetProperty("publishedInstance", out _));
         Assert.Equal("hello world", File.ReadAllText(Path.Combine(_work, "bin", "x.sys")));
     }
 

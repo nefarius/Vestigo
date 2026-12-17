@@ -54,7 +54,7 @@
         }
         else if (ConfigurationFieldMetadata.IsByteCount(path, out Type byteType) && field.Value is JsonValue bytes && bytes.GetValueKind() == JsonValueKind.Number)
         {
-            <ConfigByteField Label="@path" IntegerType="byteType" Value="bytes" ValueChanged="@(value => Set(key, value))" ValidChanged="@(valid => Report(key, valid))" />
+            <ConfigByteField Label="@path" IntegerType="byteType" Value="bytes" Hint="@ConfigurationFieldMetadata.BundledExecutableHint(path)" ValueChanged="@(value => Set(key, value))" ValidChanged="@(valid => Report(key, valid))" />
         }
         else if (ConfigurationFieldMetadata.IsDuration(path) && field.Value is JsonValue duration && duration.TryGetValue<string>(out string? durationText))
         {

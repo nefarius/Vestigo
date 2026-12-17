@@ -3,16 +3,17 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Vestigo.Configuration;
 using Vestigo.Processes;
 using Vestigo.SystemInfo;
+using Vestigo.Updates;
 
 namespace Vestigo.Modules;
 
-/// <summary>Host Windows version, UEFI, Secure Boot, test signing, UAC, code-integrity settings, boot state, logon sessions, opt-in machine reboot, AutoLogon, and interactive logon.</summary>
+/// <summary>Host Windows version, UEFI, Secure Boot, test signing, UAC, code-integrity settings, boot state, logon sessions, a compact host-capabilities briefing, opt-in machine reboot, AutoLogon, and interactive logon.</summary>
 public sealed class SystemModule : VestigoModule
 {
     public override string Name => "System";
 
     public override string Description =>
-        "Host Windows version, UEFI, Secure Boot, test signing, UAC, code-integrity settings, boot state, logon sessions, opt-in machine reboot, AutoLogon, and interactive logon.";
+        "Host Windows version, UEFI, Secure Boot, test signing, UAC, code-integrity settings, boot state, logon sessions, a compact host-capabilities briefing, opt-in machine reboot, AutoLogon, and interactive logon.";
 
     public override IReadOnlyList<Type> ToolTypes { get; } =
         [typeof(SystemTools), typeof(SessionTools), typeof(AutoLogonTools), typeof(InteractiveLogonTools)];
@@ -29,6 +30,8 @@ public sealed class SystemModule : VestigoModule
         services.TryAddSingleton<SessionHelperClient>();
         services.AddSingleton<IWorkstationLockPlatform, SessionHelperWorkstationLockPlatform>();
         services.AddSingleton<SystemService>();
+        services.TryAddSingleton<IInstalledVersionSource, InstalledVersionReader>();
+        services.AddSingleton<HostCapabilitiesService>();
         services.AddSingleton<IAutoLogonPlatform, WindowsAutoLogonPlatform>();
         services.AddSingleton<LogonConsentStore>();
         services.AddSingleton<LogonRequestService>();

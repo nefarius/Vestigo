@@ -27,16 +27,22 @@ See [Developers](developers.md) and [QA](qa.md) for the workflows that combine t
     <p><code>tail_text_file</code> and <code>read_text_file_since</code> follow a growing log. <code>search_text</code> runs bundled ripgrep across a root and returns only the matching lines. <code>read_json_path</code> and <code>get_json_summary</code> read one UTF-8 JSON document without downloading it.</p>
   </article>
   <article class="card">
+    <p class="pills"><span class="pill optin">Opt-in</span> <span class="pill">Needs Files</span></p>
+    <h2 id="config-snapshots">Config snapshots</h2>
+    <p><code>create_config_snapshot</code> copies files in a root with <code>Read</code> and <code>Write</code> into a named snapshot, byte for byte, so encoding and line endings stay intact, and records attributes and the NTFS security descriptor (SDDL). A missing file is stored as absent so a later restore can delete it. <code>list_config_snapshots</code> returns snapshots that have not expired. <code>delete_config_snapshot</code> removes one. Lifetime defaults to 24 hours and cannot exceed <code>ConfigSnapshots:MaxTtl</code>. Copies are kept in the protected spool, not in the Write root.</p>
+    <p><code>diff_config_snapshot</code> compares live existence, bytes, attributes, and SDDL. <code>restore_config_snapshot</code> writes those paths back. A non-empty <code>expectedCurrentHashes</code> map leaves a file or registry value untouched when the live SHA-256 is unexpected, unless <code>force</code> is true. Omitting the map performs a normal rollback. <code>restorePermissions</code> reapplies the captured SDDL, and <code>verify</code> re-reads the result. It can also capture registry values when Registry snapshot restore and <code>Registry:WriteAllowedPrefixes</code> allow the key. A registry symbolic link is refused. Symlinks, junctions, directories, and alternate data streams are refused.</p>
+  </article>
+  <article class="card">
     <p class="pills"><span class="pill optin">Registry opt-in</span></p>
     <h2 id="registry">Registry</h2>
     <p><code>read_registry_value</code>, <code>list_registry_values</code>, and <code>get_registry_metadata</code> read one allow-listed key. An empty allow list uses built-in Windows locations. A denied prefix, including Winlogon, wins. A symbolic link is followed only when its target also passes those checks. <code>HKCU</code> is the console user. Choose <code>registry64</code> or <code>registry32</code> explicitly.</p>
-    <p>There is no write tool. A binary larger than <code>Registry:MaxBinaryBytes</code> is not returned. Values are not written to the log.</p>
+    <p>There is no general write tool. Snapshot restore can write an allow-listed value when that gate is on. A binary larger than <code>Registry:MaxBinaryBytes</code> is not returned. Values are not written to the log.</p>
   </article>
   <article class="card">
     <p class="pills"><span class="pill on">On by default</span> <span class="pill optin">Processes opt-in</span></p>
     <h2 id="processes-and-services">Processes and services</h2>
     <p>List, start, stop, restart, and reconfigure Win32 services and kernel drivers. Create or delete a <code>KERNEL_DRIVER</code> service through bundled nefcon. Protected service names cannot be mutated.</p>
-    <p>The Processes module is off until enabled. Then <code>run_process</code> starts a job as the service account or the console user, <code>close_app</code> posts <code>WM_CLOSE</code> and reports each process as <code>exited</code>, <code>stillRunning</code> or <code>unknown</code>, with <code>windowsPosted</code>, <code>postError</code>, <code>verificationError</code> and <code>pidReused</code>. <code>unknown</code> is not success, and <code>close_app</code> never kills. <code>kill_process</code> terminates by pid or name.</p>
+    <p>The Processes module is off until enabled. Then <code>run_process</code> starts a job as the service account or the console user, and <code>run_powershell</code> runs inline PowerShell or a script under an Execute root on that same job path. The script and its parameters go to stdin, not the command line. Vestigo's own logs omit that text, while Windows PowerShell logging policies such as Script Block Logging can still record executed script blocks, so do not embed secrets in inline scripts. <code>close_app</code> posts <code>WM_CLOSE</code> and reports each process as <code>exited</code>, <code>stillRunning</code> or <code>unknown</code>, with <code>windowsPosted</code>, <code>postError</code>, <code>verificationError</code> and <code>pidReused</code>. <code>unknown</code> is not success, and <code>close_app</code> never kills. <code>kill_process</code> terminates by pid or name.</p>
   </article>
   <article class="card">
     <p class="pills"><span class="pill on">On by default</span> <span class="pill gated">Changes gated</span></p>
@@ -131,12 +137,13 @@ See [Developers](developers.md) and [QA](qa.md) for the workflows that combine t
     <p>A format check does not emit sound. A synthetic tone plays only when <code>Diagnostics:AllowAudioPlayback</code> is true. Camera listing does not read samples. Encoder enumeration is not proof that a frame can be encoded.</p>
   </article>
   <article class="card">
-    <p class="pills"><span class="pill optin">Diagnostics opt-in</span> <span class="pill gated">Process dumps gated</span> <span class="pill gated">Kernel dump staging gated</span></p>
+    <p class="pills"><span class="pill optin">Diagnostics opt-in</span> <span class="pill gated">Process dumps gated</span> <span class="pill gated">Kernel dump staging gated</span> <span class="pill gated">Evidence bundles gated</span></p>
     <h2 id="crash-reports-and-dumps">Crash reports and dumps</h2>
     <p><code>list_crash_reports</code> reads Windows Error Reporting metadata from the machine and user stores: application, event type, and signature values. A dump beside a report is a file name and length only.</p>
     <p><code>list_kernel_dumps</code> lists <code>MEMORY.DMP</code>, the dedicated dump file, and minidumps. It returns file names, lengths, and a small header prefix. Bugcheck fields and dump bytes are not returned.</p>
     <p><code>capture_process_dump</code> stays off until <code>Diagnostics:AllowProcessDumps</code> is true. It writes a minidump into a write root, refuses protected processes and processes on the fixed refusal list, and does not upload the file or create a download ticket. A full dump can contain process memory.</p>
     <p><code>stage_kernel_dump</code> stays off until <code>Diagnostics:AllowKernelDumpStaging</code> is true. It copies the dump selected by <code>list_kernel_dumps</code> into a write root. The result contains the length, SHA-256, and a one-time download ticket when the root also has Read access. Dump bytes are not in the tool result.</p>
+    <p><code>collect_diagnostic_bundle</code> stays off until <code>Diagnostics:AllowEvidenceBundles</code> is true. It writes a zip of only the collectors you select. Text is redacted. Screenshots stay PNG bytes and also need <code>Desktop:AllowScreenshots</code>. When the bundle finishes during <code>wait</code> and the root also has Read access, the result contains the length, SHA-256, item counts, and a download URL. <code>wait</code> of 0 or a timed-out wait omits that URL. With no API token, the URL has no ticket query parameter.</p>
   </article>
   <article class="card">
     <p class="pills"><span class="pill optin">Diagnostics opt-in</span> <span class="pill gated">Firewall inventory gated</span> <span class="pill gated">Driver Verifier gated</span></p>
@@ -163,7 +170,7 @@ See [Developers](developers.md) and [QA](qa.md) for the workflows that combine t
   <article class="card">
     <p class="pills"><span class="pill on">On by default</span></p>
     <h2 id="jobs">Jobs</h2>
-    <p>Long work (process launch, silent uninstall, file fetch, remote-debugger install, process dumps, Windows update inventory and servicing-package inventory) returns a job id. <code>wait_job</code>, <code>read_job_output</code>, and <code>cancel_job</code> wait for, page the output of, or cancel a job. Process jobs can stop their process tree; native servicing calls are not forcibly terminated.</p>
+    <p>Long work (process launch, silent uninstall, file fetch, remote-debugger install, process dumps, Windows update inventory and servicing-package inventory) returns a job id. <code>wait_job</code>, <code>read_job_output</code>, and <code>cancel_job</code> wait for, page the output of, or cancel a job. Process jobs can stop their process tree; native servicing calls are not forcibly terminated. <code>wait_for_condition</code> polls until a process, service, root-confined path, window, loopback port, or job reaches the state you name. A non-loopback port uses the Diagnostics network-probe gate.</p>
     <p>Finished jobs are kept for a bounded retention period, then discarded.</p>
   </article>
   <article class="card">

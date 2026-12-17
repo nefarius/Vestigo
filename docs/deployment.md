@@ -117,7 +117,7 @@ There are two mutually exclusive ways to select features silently:
    - Elevated silent upgrades read the existing module states from `appsettings.json` and carry them forward automatically, except `Updater` (which is not in `appsettings.json` and defaults to installed).
 2. **Pass explicit `ADDLOCAL=...` (and optionally `REMOVE=...`).**
    - Passing either `ADDLOCAL` or `REMOVE` sets Windows Installer's `Preselected` property. Once `Preselected` is set, **Windows Installer ignores every `VESTIGO_MOD_*` property**, including module states loaded from an existing `appsettings.json`.
-   - Always list **every** feature that must be installed in `ADDLOCAL`, including `Server` and any required parent feature (`Jobs`, `Processes`, `Desktop`, `Input`, `Diagnostics`, `Performance`, `System`, `Software`, `ScheduledTasks`, `Audio`, `Updates`).
+   - Always list **every** feature that must be installed in `ADDLOCAL`, including `Server` and any required parent feature (`Jobs`, `Processes`, `Desktop`, `Input`, `Diagnostics`, `Performance`, `System`, `Software`, `ScheduledTasks`, `Audio`, `Updates`, `Files` when `ConfigSnapshots` is selected).
    - Do **not** combine `REMOVE=Updater` with `VESTIGO_MOD_*` expecting default modules to remain enabled; instead, pass the full `ADDLOCAL` list together with `REMOVE=Updater`.
 
 ### Managed fleets and automatic updates (`Updater`, `Updates`, `SelfUpdate`)
@@ -132,7 +132,7 @@ Three separate features relate to updates:
 
 ### Complete MSI feature reference
 
-All 50 MSI feature IDs, their required parent feature, and default state:
+All 52 MSI feature IDs, their required parent feature, and default state:
 
 | Feature ID | Parent | Default | Effect |
 | --- | --- | --- | --- |
@@ -140,6 +140,7 @@ All 50 MSI feature IDs, their required parent feature, and default state:
 | `Updater` | `Server` | On | Packaged Vicius updater, config JSON, `Version` registry value, per-user task (skipped for `SYSTEM`) |
 | `Trace` | `Server` | On | `Vestigo:Modules:Trace:Enabled` |
 | `Files` | `Server` | On | `Vestigo:Modules:Files:Enabled` |
+| `ConfigSnapshots` | `Files` | Off | `Vestigo:Modules:ConfigSnapshots:Enabled` |
 | `Environment` | `Server` | On | `Vestigo:Modules:Environment:Enabled` (includes mutating tools) |
 | `System` | `Server` | On | `Vestigo:Modules:System:Enabled` (read-only system/boot/logon queries) |
 | `BootConfigurationChanges` | `System` | Off | `Vestigo:System:AllowBootConfigurationChanges` |
@@ -150,6 +151,7 @@ All 50 MSI feature IDs, their required parent feature, and default state:
 | `Power` | `Server` | On | `Vestigo:Modules:Power:Enabled` |
 | `Logs` | `Server` | On | `Vestigo:Modules:Logs:Enabled` |
 | `Registry` | `Server` | Off | `Vestigo:Modules:Registry:Enabled` |
+| `RegistrySnapshotRestore` | `Registry` | Off | `Vestigo:Registry:AllowSnapshotRestore` (writes also require `Registry:WriteAllowedPrefixes`; the installer does not own that list) |
 | `EventLog` | `Server` | On | `Vestigo:Modules:EventLog:Enabled` |
 | `Desktop` | `Server` | Off | `Vestigo:Modules:Desktop:Enabled` |
 | `DesktopScreenshots` | `Desktop` | Off | `Vestigo:Desktop:AllowScreenshots` |
@@ -173,6 +175,7 @@ All 50 MSI feature IDs, their required parent feature, and default state:
 | `DiagnosticsAudioPlayback` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowAudioPlayback` |
 | `DiagnosticsProcessDumps` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowProcessDumps` |
 | `DiagnosticsKernelDumpStaging` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowKernelDumpStaging` |
+| `DiagnosticsEvidenceBundles` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowEvidenceBundles` |
 | `DiagnosticsFirewallInventory` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowFirewallInventory` |
 | `DiagnosticsDriverVerifier` | `Diagnostics` | Off | `Vestigo:Diagnostics:AllowDriverVerifier` |
 | `Performance` | `Jobs` | Off | `Vestigo:Modules:Performance:Enabled` |
@@ -181,6 +184,7 @@ All 50 MSI feature IDs, their required parent feature, and default state:
 | `PerformanceStorageProbes` | `Performance` | Off | `Vestigo:Performance:AllowStorageProbes` |
 | `PerformancePacketDropCapture` | `Performance` | Off | `Vestigo:Performance:AllowPacketDropCapture` |
 | `Processes` | `Jobs` | Off | `Vestigo:Modules:Processes:Enabled` |
+| `ProcessesSessionTargeting` | `Processes` | Off | `Vestigo:Processes:AllowSessionTargeting` |
 | `RemoteDebugger` | `Processes` | Off | `Vestigo:Modules:RemoteDebugger:Enabled` |
 | `Software` | `Jobs` | On | `Vestigo:Modules:Software:Enabled` |
 | `SoftwareUninstall` | `Software` | Off | `Vestigo:Software:AllowUninstall` |

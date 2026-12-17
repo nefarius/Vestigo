@@ -58,7 +58,7 @@ public class HostTests : IDisposable
         Assert.Contains("TLS-terminating proxy", body, StringComparison.Ordinal);
         Assert.Contains("https://github.com/nefarius/Vestigo", body, StringComparison.Ordinal);
         Assert.Contains(
-            "It covers tracing, devices and drivers, processes and services, files and logs, desktop interaction, system diagnostics, network inventory and gated probes, opt-in machine and VM performance analysis including NDIS/WFP filters and drop-only pktmon, opt-in machine reboot, AutoLogon, and interactive logon from the Windows logon or lock screen.",
+            "It covers tracing, devices and drivers, processes and services, files and logs, opt-in file configuration snapshots and rollback, desktop interaction, system diagnostics, network inventory and gated probes, opt-in machine and VM performance analysis including NDIS/WFP filters and drop-only pktmon, opt-in machine reboot, AutoLogon, and interactive logon from the Windows logon or lock screen.",
             body,
             StringComparison.Ordinal);
         Assert.Contains("Explicit configuration gates many sensitive features.", body, StringComparison.Ordinal);
@@ -336,7 +336,7 @@ public class RepositoryBoundaryTests
                      "Software:MaxUninstallDuration", "Devices:NefconPath", "Devices:NefconTimeout",
                      "Services:ProtectedNames", "ScheduledTasks:AllowChanges", "ScheduledTasks:ProtectedPaths", "Processes:AllowPathLookup", "Files:MaxUploadBytes",
                      "Logs:MaxJsonBytes", "Logs:MaxJsonValueBytes", "Logs:MaxJsonMatches",
-                     "Registry:AllowedPrefixes", "Registry:DeniedPrefixes", "Registry:MaxEntries",
+                     "Registry:AllowedPrefixes", "Registry:DeniedPrefixes", "Registry:AllowSnapshotRestore", "Registry:WriteAllowedPrefixes", "Registry:MaxEntries",
                      "Registry:MaxRecursionDepth", "Registry:MaxBinaryBytes", "Registry:MaxValueStringLength",
                      "DebugOutput:ExecutablePath", "DebugOutput:ExpectedSha256",
                      "DebugOutput:MaxDuration", "DebugOutput:MaxMessages", "DebugOutput:MaxOutputBytes",
@@ -352,7 +352,9 @@ public class RepositoryBoundaryTests
                      "Diagnostics:AllowAudioPlayback", "Diagnostics:MaxVideoEncoders",
                      "Diagnostics:MaxCameraFormats", "Diagnostics:MaxAudioProbeDuration",
                      "Diagnostics:AllowProcessDumps", "Diagnostics:AllowDriverVerifier", "Diagnostics:AllowFirewallInventory",
-                     "Diagnostics:AllowKernelDumpStaging", "Diagnostics:MaxFirewallRules", "Diagnostics:MaxCrashReports",
+                     "Diagnostics:AllowKernelDumpStaging", "Diagnostics:AllowEvidenceBundles",
+                     "Diagnostics:MaxBundleBytes", "Diagnostics:MinBundleFreeBytes",
+                     "Diagnostics:MaxFirewallRules", "Diagnostics:MaxCrashReports",
                      "Diagnostics:MaxCrashReportFileBytes", "Diagnostics:MaxDumpBytes",
                      "Diagnostics:MinDumpFreeBytes",
                      "Performance:AllowKernelTrace", "Performance:AllowRawEtlCapture",

@@ -52,6 +52,8 @@ public class ModuleSelectionTests
         Assert.Equal("Diagnostics", ModuleSelection.Find(ModuleSelection.DiagnosticsProcessDumps)?.Parent);
         Assert.False(ModuleSelection.Defaults()[ModuleSelection.DiagnosticsKernelDumpStaging]);
         Assert.Equal("Diagnostics", ModuleSelection.Find(ModuleSelection.DiagnosticsKernelDumpStaging)?.Parent);
+        Assert.False(ModuleSelection.Defaults()[ModuleSelection.DiagnosticsEvidenceBundles]);
+        Assert.Equal("Diagnostics", ModuleSelection.Find(ModuleSelection.DiagnosticsEvidenceBundles)?.Parent);
         Assert.False(ModuleSelection.Defaults()["Performance"]);
         Assert.Equal("Jobs", ModuleSelection.Find("Performance")?.Parent);
         Assert.False(ModuleSelection.Defaults()[ModuleSelection.PerformanceKernelTrace]);
@@ -208,6 +210,9 @@ public class ModuleSelectionTests
         Assert.True(ModuleSelection.PreservesExistingWhenUnselected(ModuleSelection.SystemAutoLogon));
         Assert.True(ModuleSelection.PreservesExistingWhenUnselected(ModuleSelection.SystemInteractiveLogon));
         Assert.True(ModuleSelection.PreservesExistingWhenUnselected(ModuleSelection.PerformancePacketDropCapture));
+        Assert.True(ModuleSelection.PreservesExistingWhenUnselected(ModuleSelection.DiagnosticsEvidenceBundles));
+        Assert.False(ModuleSelection.ShouldWriteFeatureState(ModuleSelection.DiagnosticsEvidenceBundles, requestIsExplicit: false, currentlyInstalled: false));
+        Assert.True(ModuleSelection.ShouldWriteFeatureState(ModuleSelection.DiagnosticsEvidenceBundles, requestIsExplicit: true, currentlyInstalled: false));
         Assert.False(ModuleSelection.PreservesExistingWhenUnselected(ModuleSelection.AudioSetDefault));
         Assert.False(ModuleSelection.ShouldWriteFeatureState(ModuleSelection.DesktopWindowPlacement, requestIsExplicit: false, currentlyInstalled: false));
         Assert.False(ModuleSelection.ShouldWriteFeatureState(ModuleSelection.DesktopDisplayLayout, requestIsExplicit: false, currentlyInstalled: false));
@@ -221,6 +226,83 @@ public class ModuleSelectionTests
         Assert.False(ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true));
         Assert.True(ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: true, requestIsAbsent: true));
         Assert.True(ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: false));
+    }
+
+    [Fact]
+    public void ExplicitModulePropertyZero_IsWritten_OmittedPropertyIsPreserved()
+    {
+        Assert.True(ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: "0"));
+        Assert.False(ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: null));
+        Assert.False(ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: ""));
+        Assert.False(ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: "1"));
+
+        bool explicitZero = ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: "0");
+        bool omitted = ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: null);
+        Assert.True(ModuleSelection.ShouldWriteFeatureState(ModuleSelection.DiagnosticsEvidenceBundles, explicitZero, currentlyInstalled: false));
+        Assert.False(ModuleSelection.ShouldWriteFeatureState(ModuleSelection.DiagnosticsEvidenceBundles, omitted, currentlyInstalled: false));
+
+        const string existing = """
+            { "Vestigo": { "Diagnostics": { "AllowEvidenceBundles": true } } }
+            """;
+        string cleared = ListenSettings.Merge(
+            existing,
+            Open(),
+            new Dictionary<string, bool> { [ModuleSelection.DiagnosticsEvidenceBundles] = false });
+        Assert.False(ModuleSelection.ReadExisting(cleared)[ModuleSelection.DiagnosticsEvidenceBundles]);
+
+        string kept = ListenSettings.Merge(existing, Open(), new Dictionary<string, bool>());
+        Assert.True(ModuleSelection.ReadExisting(kept)[ModuleSelection.DiagnosticsEvidenceBundles]);
+    }
+
+    [Fact]
+    public void ExplicitZero_DisablesPreservedToggle_OmittedPropertyKeepsIt()
+    {
+        Assert.True(ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: "0"));
+        Assert.True(ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: " 0 "));
+        Assert.False(ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: null));
+        Assert.False(ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: ""));
+        Assert.False(ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: "1"));
+
+        Assert.True(ModuleSelection.ShouldWriteFeatureState(
+            ModuleSelection.DiagnosticsEvidenceBundles,
+            requestIsExplicit: ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: "0"),
+            currentlyInstalled: false));
+        Assert.False(ModuleSelection.ShouldWriteFeatureState(
+            ModuleSelection.DiagnosticsEvidenceBundles,
+            requestIsExplicit: ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: null),
+            currentlyInstalled: false));
+        Assert.True(ModuleSelection.ShouldWriteFeatureState(
+            ModuleSelection.SystemReboot,
+            requestIsExplicit: ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: "0"),
+            currentlyInstalled: false));
+        Assert.False(ModuleSelection.ShouldWriteFeatureState(
+            ModuleSelection.DesktopScreenshots,
+            requestIsExplicit: ModuleSelection.IsExplicitFeatureRequest(currentlyInstalled: false, requestIsAbsent: true, propertyValue: null),
+            currentlyInstalled: false));
+
+        const string existing = """
+            { "Vestigo": { "Diagnostics": { "AllowEvidenceBundles": true }, "System": { "AllowReboot": true }, "Modules": { "Diagnostics": { "Enabled": true }, "System": { "Enabled": true } } } }
+            """;
+
+        string kept = ListenSettings.Merge(
+            existing,
+            Open(),
+            new Dictionary<string, bool> { ["Diagnostics"] = true, ["System"] = true });
+        Assert.True(ModuleSelection.ReadExisting(kept)["DiagnosticsEvidenceBundles"]);
+        Assert.True(ModuleSelection.ReadExisting(kept)["SystemReboot"]);
+
+        string disabled = ListenSettings.Merge(
+            existing,
+            Open(),
+            new Dictionary<string, bool>
+            {
+                ["Diagnostics"] = true,
+                ["System"] = true,
+                [ModuleSelection.DiagnosticsEvidenceBundles] = false,
+                [ModuleSelection.SystemReboot] = false
+            });
+        Assert.False(ModuleSelection.ReadExisting(disabled)["DiagnosticsEvidenceBundles"]);
+        Assert.False(ModuleSelection.ReadExisting(disabled)["SystemReboot"]);
     }
 
     [Fact]
@@ -271,6 +353,22 @@ public class ModuleSelectionTests
 
         Assert.True(ModuleSelection.ReadExisting(merged)["DesktopScreenshots"]);
         Assert.DoesNotContain("DesktopScreenshots=", ModuleSelection.Serialize(new Dictionary<string, bool> { ["Desktop"] = true }));
+    }
+
+    [Fact]
+    public void Merge_WithoutEvidenceBundles_KeepsExistingAllowEvidenceBundles()
+    {
+        const string existing = """
+            { "Vestigo": { "Diagnostics": { "AllowEvidenceBundles": true }, "Modules": { "Diagnostics": { "Enabled": true } } } }
+            """;
+
+        string merged = ListenSettings.Merge(
+            existing,
+            Open(),
+            new Dictionary<string, bool> { ["Diagnostics"] = true });
+
+        Assert.True(ModuleSelection.ReadExisting(merged)["DiagnosticsEvidenceBundles"]);
+        Assert.DoesNotContain("DiagnosticsEvidenceBundles=", ModuleSelection.Serialize(new Dictionary<string, bool> { ["Diagnostics"] = true }));
     }
 
     [Fact]

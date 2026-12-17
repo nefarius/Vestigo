@@ -12,7 +12,11 @@ SERVICE_START
 SERVICE_STATUS_PROCESS
 SERVICE_NO_CHANGE
 
-// Processes module: interactive-user launch, job objects, window close helper
+// Processes module: interactive-user launch, job objects, window close helper.
+// CreatePipe and SetHandleInformation feed UTF-8 stdin to an interactive child: only the read end is inherited.
+CreatePipe
+SetHandleInformation
+HANDLE_FLAGS
 LockWorkStation
 WTSGetActiveConsoleSessionId
 WTSQueryUserToken
@@ -57,10 +61,16 @@ GetFileInformationByHandleEx
 OpenFileById
 GetSecurityInfo
 SetKernelObjectSecurity
+GetSecurityDescriptorDacl
+GetSecurityDescriptorLength
 LocalFree
+FILE_STANDARD_INFO
+FILE_DISPOSITION_INFO
+SetFileInformationByHandle
 FILE_ID_BOTH_DIR_INFO
 FILE_ATTRIBUTE_TAG_INFO
 FILE_ID_DESCRIPTOR
+FILE_ID_INFO
 
 // RemoteDebugger module: Authenticode verification of the downloaded installer
 WinVerifyTrust
@@ -363,12 +373,15 @@ SystemInformation
 UpdateServiceManager
 
 // Registry module: metadata and bounded value reads. RegOpenKeyEx uses REG_OPTION_OPEN_LINK
-// so a symbolic link is inspected before its target is opened.
+// so a symbolic link is inspected before its target is opened. Snapshot restore writes with
+// RegSetValueEx or RegDeleteValue and refuses a REG_LINK anywhere on the write path.
 RegOpenKeyEx
 RegQueryInfoKey
 RegEnumKeyEx
 RegEnumValue
 RegQueryValueEx
+RegSetValueEx
+RegDeleteValue
 REG_OPEN_CREATE_OPTIONS
 REG_SAM_FLAGS
 REG_VALUE_TYPE
@@ -407,6 +420,12 @@ PeekNamedPipe
 
 // System module: uptime. Safe mode uses GetSystemMetrics, already listed above.
 GetTickCount64
+
+// System module: physical computer identity. NetBIOS, DNS host, DNS domain, and FQDN.
+// An empty DNS domain means no primary DNS suffix is configured or available.
+// FQDN falls back to the DNS host name when no suffix is available.
+GetComputerNameEx
+COMPUTER_NAME_FORMAT
 
 // System module: local machine reboot. Always pass a null machine name.
 GetCurrentProcess

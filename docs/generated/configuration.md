@@ -12,6 +12,11 @@ Generated from `VestigoOptions` property defaults. Do not edit by hand.
 | `Audio:MeterSampleMilliseconds` | `200` |
 | `BufferSizeKb` | `64` |
 | `ClockResolution` | `QueryPerformanceCounter` |
+| `ConfigSnapshots:DefaultTtl` | `1.00:00:00` |
+| `ConfigSnapshots:MaxFilesPerSnapshot` | `64` |
+| `ConfigSnapshots:MaxSnapshotBytes` | `33554432` |
+| `ConfigSnapshots:MaxSnapshots` | `32` |
+| `ConfigSnapshots:MaxTtl` | `7.00:00:00` |
 | `DebugOutput:ExecutablePath` | `null` |
 | `DebugOutput:ExpectedSha256` | `79b01acd3aaa630e17ff4419fe9be8c66f5e8f758328c78af7346a594106fd60` |
 | `DebugOutput:MaxDuration` | `01:00:00` |
@@ -38,6 +43,7 @@ Generated from `VestigoOptions` property defaults. Do not edit by hand.
 | `Diagnostics:AllowAudioPlayback` | `false` |
 | `Diagnostics:AllowCaptureProbes` | `false` |
 | `Diagnostics:AllowDriverVerifier` | `false` |
+| `Diagnostics:AllowEvidenceBundles` | `false` |
 | `Diagnostics:AllowFirewallInventory` | `false` |
 | `Diagnostics:AllowKernelDumpStaging` | `false` |
 | `Diagnostics:AllowNetworkProbes` | `false` |
@@ -45,6 +51,7 @@ Generated from `VestigoOptions` property defaults. Do not edit by hand.
 | `Diagnostics:AllowProcessDumps` | `false` |
 | `Diagnostics:AllowedProbeDestinations` | `empty` |
 | `Diagnostics:MaxAudioProbeDuration` | `00:00:02` |
+| `Diagnostics:MaxBundleBytes` | `67108864` |
 | `Diagnostics:MaxCameraFormats` | `64` |
 | `Diagnostics:MaxCrashReportFileBytes` | `262144` |
 | `Diagnostics:MaxCrashReports` | `200` |
@@ -63,6 +70,7 @@ Generated from `VestigoOptions` property defaults. Do not edit by hand.
 | `Diagnostics:MaxUdpPayloadBytes` | `64` |
 | `Diagnostics:MaxUdpProbeDuration` | `00:00:05` |
 | `Diagnostics:MaxVideoEncoders` | `200` |
+| `Diagnostics:MinBundleFreeBytes` | `1073741824` |
 | `Diagnostics:MinDumpFreeBytes` | `1073741824` |
 | `Environment:ProtectedNames` | `COMSPEC, SystemRoot, windir` |
 | `EventLog:MaxEvents` | `500` |
@@ -121,12 +129,15 @@ Generated from `VestigoOptions` property defaults. Do not edit by hand.
 | `Plugins:Root` | `null` |
 | `Plugins:TrustMode` | `Disabled` |
 | `Processes:AllowPathLookup` | `true` |
+| `Processes:AllowSessionTargeting` | `false` |
+| `Registry:AllowSnapshotRestore` | `false` |
 | `Registry:AllowedPrefixes` | `empty` |
 | `Registry:DeniedPrefixes` | `HKLM\SAM, HKLM\SECURITY, HKLM\SYSTEM\CurrentControlSet\Control\Lsa, HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon` |
 | `Registry:MaxBinaryBytes` | `4096` |
 | `Registry:MaxEntries` | `500` |
 | `Registry:MaxRecursionDepth` | `4` |
 | `Registry:MaxValueStringLength` | `4096` |
+| `Registry:WriteAllowedPrefixes` | `empty` |
 | `RemoteDebugger:DefaultPort` | `4026` |
 | `RemoteDebugger:ExtraSearchPaths` | `empty` |
 | `RemoteDebugger:InstallerDownloadTimeout` | `00:10:00` |

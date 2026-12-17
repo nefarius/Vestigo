@@ -11,10 +11,17 @@
             }
         </MudSelect>
     </MudItem>
+    @if (!string.IsNullOrWhiteSpace(Hint))
+    {
+        <MudItem xs="12">
+            <MudText Typo="Typo.caption" Class="mb-3">@Hint</MudText>
+        </MudItem>
+    }
 </MudGrid>
 
 @code {
     [Parameter, EditorRequired] public string Label { get; set; } = "";
+    [Parameter] public string? Hint { get; set; }
     [Parameter] public JsonNode? Value { get; set; }
     [Parameter, EditorRequired] public Type IntegerType { get; set; } = typeof(long);
     [Parameter] public EventCallback<JsonNode?> ValueChanged { get; set; }

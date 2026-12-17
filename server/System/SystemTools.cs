@@ -6,11 +6,19 @@ namespace Vestigo.SystemInfo;
 
 /// <summary>MCP tools for host Windows version, boot state, UEFI, Secure Boot, test signing, UAC, and code-integrity settings.</summary>
 [McpServerToolType]
-public sealed class SystemTools(SystemService service)
+public sealed class SystemTools(SystemService service, HostCapabilitiesService? capabilities = null)
 {
-    [McpServerTool(Name = "get_system_info", ReadOnly = true)]
-    [Description("Returns the host Windows name, edition, display version (for example 24H2), version string, major/minor/build/UBR, whether it is Windows 11 or Server, whether the install was in-place upgraded, OS and processor bitness, ARM64, UAC disabled, and the machine name. One failed probe becomes a null field.")]
+    [McpServerTool(Name = "get_system_info", ReadOnly = true, UseStructuredContent = true)]
+    [Description("Returns the host Windows name, edition, display version (for example 24H2), version string, major/minor/build/UBR, whether it is Windows 11 or Server, whether the install was in-place upgraded, OS and processor bitness, ARM64, UAC disabled, and the machine name. Also returns the physical NetBIOS name, DNS host name, DNS domain (null when no primary DNS suffix is configured or available), FQDN (falls back to the DNS host name when no suffix is available), OS architecture, process architecture, and .NET version. One failed probe becomes a null field. netBiosName and machineName fall back to the process machine name.")]
     public OperationResult<SystemInfoResult> GetSystemInfo() => service.GetSystemInfo();
+
+    [McpServerTool(Name = "get_host_capabilities", ReadOnly = true, Destructive = false, UseStructuredContent = true)]
+    [Description("Returns a compact host briefing: NetBIOS and DNS identity, OS build and architecture, Vestigo version, whether this process is a Windows service, process and session ids, whether API-token authentication is enabled, and TLS mode. Also returns the service account user, SID, elevation, and integrity; console lock state and session counts; which execution contexts are available; enabled and disabled modules; loaded plugin ids, versions, and module names; opt-in action gates for enabled modules; volume-root mode; and named roots as name plus access. Does not return API tokens, token counts, certificate passwords, symbol-server secrets, filesystem paths, plugin paths, or session client names and addresses.")]
+    public OperationResult<HostCapabilitiesResult> GetHostCapabilities() =>
+        capabilities?.GetHostCapabilities()
+        ?? OperationResult<HostCapabilitiesResult>.Fail(
+            "capabilities_unavailable",
+            "Host capabilities are not available.");
 
     [McpServerTool(Name = "get_boot_state", ReadOnly = true)]
     [Description("Returns uptime in whole seconds, an approximate UTC boot time (now minus GetTickCount64; a clock change moves it), whether Fast Startup is configured (HiberbootEnabled; null when absent, and not proof the previous boot was hybrid), safe mode (normal, safe, or network), and the pending file-rename pair count. Paths are not returned. A failed probe is a null field. Does not reboot.")]

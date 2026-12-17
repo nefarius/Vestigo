@@ -203,6 +203,32 @@ public class ConfigurationEditorTests : IDisposable
     }
 
     [Fact]
+    public void EvidenceBundleSettingsRoundTripAndHaveFieldHints()
+    {
+        Assert.Contains("collect_diagnostic_bundle", ConfigurationFieldMetadata.BundledExecutableHint("Diagnostics:AllowEvidenceBundles"), StringComparison.Ordinal);
+        Assert.Contains("1 MiB", ConfigurationFieldMetadata.BundledExecutableHint("Diagnostics:MaxBundleBytes"), StringComparison.Ordinal);
+        Assert.Contains("Free bytes", ConfigurationFieldMetadata.BundledExecutableHint("Diagnostics:MinBundleFreeBytes"), StringComparison.Ordinal);
+        Assert.True(ConfigurationFieldMetadata.IsByteCount("Diagnostics:MaxBundleBytes", out Type maxType));
+        Assert.Equal(typeof(long), maxType);
+        Assert.True(ConfigurationFieldMetadata.IsByteCount("Diagnostics:MinBundleFreeBytes", out Type freeType));
+        Assert.Equal(typeof(long), freeType);
+
+        ConfigurationSnapshot snapshot = _editor.Load();
+        JsonObject diagnostics = snapshot.Values["Diagnostics"]!.AsObject();
+        Assert.False(diagnostics["AllowEvidenceBundles"]!.GetValue<bool>());
+        Assert.Equal(64L * 1024 * 1024, diagnostics["MaxBundleBytes"]!.GetValue<long>());
+        Assert.Equal(1024L * 1024 * 1024, diagnostics["MinBundleFreeBytes"]!.GetValue<long>());
+        diagnostics["AllowEvidenceBundles"] = true;
+        diagnostics["MaxBundleBytes"] = 2 * 1024 * 1024;
+        diagnostics["MinBundleFreeBytes"] = 0;
+        _editor.Save(snapshot);
+        JsonObject saved = _editor.Load().Values["Diagnostics"]!.AsObject();
+        Assert.True(saved["AllowEvidenceBundles"]!.GetValue<bool>());
+        Assert.Equal(2 * 1024 * 1024, saved["MaxBundleBytes"]!.GetValue<long>());
+        Assert.Equal(0L, saved["MinBundleFreeBytes"]!.GetValue<long>());
+    }
+
+    [Fact]
     public void SavePreservesOtherSectionsAndPluginKeysAndRoundTripsListsAndFlags()
     {
         File.WriteAllText(VestigoPaths.SettingsFilePath, """

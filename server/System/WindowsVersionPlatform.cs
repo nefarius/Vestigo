@@ -1,9 +1,14 @@
 using System.Globalization;
+using System.Net;
 
 using Microsoft.Win32;
 
 using Nefarius.Utilities.WindowsVersion.Exceptions;
 using Nefarius.Utilities.WindowsVersion.Util;
+
+using Windows.Win32;
+using Windows.Win32.Foundation;
+using Windows.Win32.System.SystemInformation;
 
 namespace Vestigo.SystemInfo;
 
@@ -11,6 +16,25 @@ namespace Vestigo.SystemInfo;
 public sealed class WindowsVersionPlatform : ISystemPlatform
 {
     public string MachineName => Environment.MachineName;
+
+    public string? NetBiosName => OperatingSystem.IsWindows()
+        ? ReadPhysicalName(COMPUTER_NAME_FORMAT.ComputerNamePhysicalNetBIOS) ?? Environment.MachineName
+        : Environment.MachineName;
+
+    public string? DnsHostName => OperatingSystem.IsWindows()
+        ? ReadPhysicalName(COMPUTER_NAME_FORMAT.ComputerNamePhysicalDnsHostname) ?? SafeHostName()
+        : SafeHostName();
+
+    public string? DnsDomain => OperatingSystem.IsWindows()
+        ? NormalizeDnsDomain(ReadPhysicalName(COMPUTER_NAME_FORMAT.ComputerNamePhysicalDnsDomain))
+        : null;
+
+    public string? Fqdn => ComposeFqdn(
+        OperatingSystem.IsWindows()
+            ? ReadPhysicalName(COMPUTER_NAME_FORMAT.ComputerNamePhysicalDnsFullyQualified)
+            : null,
+        DnsHostName,
+        DnsDomain);
 
     public string Name => OsVersionInfo.Name;
 
@@ -152,6 +176,73 @@ public sealed class WindowsVersionPlatform : ISystemPlatform
         {
             key.SetValue(name, dword, RegistryValueKind.DWord);
         }
+    }
+
+    /// <summary>Empty and whitespace primary DNS suffixes stay null.</summary>
+    internal static string? NormalizeDnsDomain(string? domain) =>
+        string.IsNullOrWhiteSpace(domain) ? null : domain.Trim();
+
+    /// <summary>
+    ///     Uses the reported FQDN. Otherwise joins a non-empty domain, or returns the host name alone.
+    /// </summary>
+    internal static string? ComposeFqdn(string? reported, string? hostName, string? domain)
+    {
+        if (!string.IsNullOrWhiteSpace(reported))
+        {
+            return reported.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(hostName))
+        {
+            return null;
+        }
+
+        string host = hostName.Trim();
+        string? dnsDomain = NormalizeDnsDomain(domain);
+        return dnsDomain is null ? host : host + "." + dnsDomain;
+    }
+
+    private static string? SafeHostName()
+    {
+        try
+        {
+            string name = Dns.GetHostName();
+            return string.IsNullOrWhiteSpace(name) ? Environment.MachineName : name.Trim();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return Environment.MachineName;
+        }
+    }
+
+    /// <summary>
+    ///     <c>GetComputerNameEx</c> physical name. The size query includes the terminating null;
+    ///     a successful copy does not. Empty results are null so callers can fall back.
+    /// </summary>
+    private static unsafe string? ReadPhysicalName(COMPUTER_NAME_FORMAT format)
+    {
+        uint size = 0;
+        _ = PInvoke.GetComputerNameEx(format, default, &size);
+        if (size is 0 or > 256)
+        {
+            return null;
+        }
+
+        char* buffer = stackalloc char[(int)size];
+        if (!PInvoke.GetComputerNameEx(format, new PWSTR(buffer), &size) || size is 0 or > 256)
+        {
+            return null;
+        }
+
+        string value = new(buffer, 0, (int)size);
+        int nul = value.IndexOf('\0');
+        if (nul >= 0)
+        {
+            value = value[..nul];
+        }
+
+        value = value.Trim();
+        return value.Length == 0 ? null : value;
     }
 
     internal static string FormatSoftwareArchitecture(SoftwareArchitecture bits) => bits switch
