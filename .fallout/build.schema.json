@@ -24,6 +24,7 @@
     "ExecutableTarget": {
       "type": "string",
       "enum": [
+        "BuildCredentialProvider",
         "BuildInstaller",
         "Clean",
         "Compile",
@@ -31,6 +32,8 @@
         "PrepareNefcon",
         "PrepareRipgrep",
         "PrepareUpdater",
+        "PublishConnect",
+        "PublishInputHelper",
         "PublishLocal",
         "PublishUpdateManifest",
         "Restore"
@@ -43,7 +46,8 @@
         "Verbose",
         "Normal",
         "Minimal",
-        "Quiet"
+        "Quiet",
+        "Information"
       ]
     },
     "FalloutBuild": {
@@ -62,7 +66,7 @@
         },
         "NoLogo": {
           "type": "boolean",
-          "description": "Disables displaying the NUKE logo"
+          "description": "Disables displaying the Fallout logo"
         },
         "Partition": {
           "type": "string",
@@ -122,6 +126,10 @@
           ],
           "description": "Configuration to build - Default is 'Debug' (local) or 'Release' (server)"
         },
+        "ConnectRuntime": {
+          "type": "string",
+          "description": "Runtime identifier for PublishConnect (win-x64, linux-x64, osx-arm64). Defaults to the current OS"
+        },
         "ManifestVersion": {
           "type": "integer",
           "format": "int64",
@@ -130,6 +138,10 @@
         "PublishedAt": {
           "type": "string",
           "description": "UTC publish timestamp for updates.json (ISO 8601). Defaults to the current time"
+        },
+        "ReleaseUrl": {
+          "type": "string",
+          "description": "GitHub Release URL linked from the updater summary. Tag builds pass https://github.com/nefarius/Vestigo/releases/tag/<tag>"
         },
         "Solution": {
           "type": "string",
