@@ -252,6 +252,61 @@ public class TlsInstallerTests
     }
 
     [Fact]
+    public void MissingValidationFlagStillRequiresCertificateDetails()
+    {
+        DictionaryInstallerProperties properties = new();
+        SettingsHandoff.Load(properties, null, false, false, false, null);
+        properties.Set(SettingsHandoff.TlsModeProperty, TlsSettings.ModeCertificate);
+
+        SettingsHandoff.Apply(properties, null, false, false, false);
+
+        Assert.Contains(SettingsHandoff.TlsCertPathProperty, properties.Get(SettingsHandoff.ErrorProperty));
+    }
+
+    [Theory]
+    [InlineData(false, TlsSettings.ModeOff)]
+    [InlineData(false, TlsSettings.ModeAuto)]
+    [InlineData(true, TlsSettings.UiOff)]
+    [InlineData(true, TlsSettings.UiAuto)]
+    [InlineData(true, TlsSettings.UiKeep)]
+    public void UpgradeWizard_ValidatesCertificateDetailsOnTheFollowupPage(bool settingsProtected, string alternateMode)
+    {
+        const string existing = """{ "Vestigo": { "Tls": { "Mode": "Off" } } }""";
+        string? visibleJson = settingsProtected ? null : existing;
+        DictionaryInstallerProperties properties = new();
+        SettingsHandoff.Load(properties, visibleJson, settingsProtected, true, false, null);
+        string choice = settingsProtected ? SettingsHandoff.TlsUiModeProperty : SettingsHandoff.TlsModeProperty;
+        properties.Set(choice, TlsSettings.ModeCertificate);
+        properties.Set(SettingsHandoff.ValidateTlsProperty, "0");
+
+        SettingsHandoff.Apply(properties, visibleJson, settingsProtected, true, false);
+        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
+        Assert.Equal("1", properties.Get(SettingsHandoff.TlsModeExplicitProperty));
+
+        properties.Set(SettingsHandoff.ValidateTlsProperty, "1");
+        SettingsHandoff.Apply(properties, visibleJson, settingsProtected, true, false);
+        Assert.Contains(SettingsHandoff.TlsCertPathProperty, properties.Get(SettingsHandoff.ErrorProperty));
+
+        const string certPath = @"C:\certs\server.pfx";
+        properties.Set(SettingsHandoff.TlsCertPathProperty, certPath);
+        SettingsHandoff.Apply(properties, visibleJson, settingsProtected, true, false);
+        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
+        ResolvedTlsSettings cert = SettingsHandoff.ResolveTlsWrite(
+            SettingsHandoff.Prepare(properties, true, false, null), TlsSettings.ReadExisting(existing));
+        Assert.Equal(certPath, cert.CertificatePath);
+
+        // The TLS mode page clears inputs for the skipped certificate page before applying the new choice.
+        properties.Set(choice, alternateMode);
+        properties.Set(SettingsHandoff.TlsCertPathProperty, string.Empty);
+        SettingsHandoff.Apply(properties, visibleJson, settingsProtected, true, false);
+        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
+        ResolvedTlsSettings alternate = SettingsHandoff.ResolveTlsWrite(
+            SettingsHandoff.Prepare(properties, true, false, null), TlsSettings.ReadExisting(existing));
+        Assert.Equal(alternateMode, alternate.Mode);
+        Assert.Null(alternate.CertificatePath);
+    }
+
+    [Fact]
     public void InstallerSource_WiresTlsDialogAndHiddenPassword()
     {
         string root = RepositoryRoot();
@@ -259,6 +314,14 @@ public class TlsInstallerTests
         string actions = File.ReadAllText(Path.Combine(root, "installer", "Vestigo.Installer.Actions", "CustomActions.cs"));
         string windowsService = File.ReadAllText(Path.Combine(root, "docs", "windows-service.md"));
         Assert.Contains("VestigoTlsDlg", listen, StringComparison.Ordinal);
+        Assert.Contains("VestigoTlsCertDlg", listen, StringComparison.Ordinal);
+        Assert.Contains("SecureProperty(SettingsHandoff.ValidateTlsProperty, null)", listen, StringComparison.Ordinal);
+        Assert.Contains("WireTlsNavigation(tlsDialog, certificateSelected, showAutoFields)", listen, StringComparison.Ordinal);
+        Assert.Contains("WireNavigation(tlsCertDialog, TlsDialogId, RootsDialogId", listen, StringComparison.Ordinal);
+        Assert.Contains("Publish(\"NewDialog\", TlsCertDialogId, 2, certificateSelected)", listen, StringComparison.Ordinal);
+        Assert.Contains("PublishProperty(property, \"{}\", order++, notCertificate)", listen, StringComparison.Ordinal);
+        Assert.Contains("new XAttribute(\"Height\", \"270\")", listen, StringComparison.Ordinal);
+        Assert.DoesNotContain("int bottomLineY", listen, StringComparison.Ordinal);
         Assert.Contains("Plain HTTP (default)", listen, StringComparison.Ordinal);
         Assert.Contains("Keep existing TLS settings (recommended)", listen, StringComparison.Ordinal);
         Assert.Contains("VESTIGO_TLS_CERT_PASSWORD", listen, StringComparison.Ordinal);

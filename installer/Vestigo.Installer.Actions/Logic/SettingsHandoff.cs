@@ -65,6 +65,7 @@ namespace Vestigo.Installer.Actions.Logic
         public const string ProtectedProperty = "VESTIGO_SETTINGS_PROTECTED";
         public const string AuthUiModeProperty = "VESTIGO_AUTH_UI_MODE";
         public const string ValidateTokenProperty = "VESTIGO_VALIDATE_TOKEN";
+        public const string ValidateTlsProperty = "VESTIGO_VALIDATE_TLS";
         public const string LoadInitializedProperty = "VESTIGO_LOAD_INITIALIZED";
         public const string TlsModeProperty = "VESTIGO_TLS_MODE";
         public const string TlsUiModeProperty = "VESTIGO_TLS_UI_MODE";
@@ -289,19 +290,23 @@ namespace Vestigo.Installer.Actions.Logic
                 {
                     NoteEditableTls(session);
                 }
-                bool tlsExplicit = session.Get(TlsModeExplicitProperty) == "1";
-                ExistingTlsSettings? existingTls = protectedUi || settingsProtected ? null : TlsSettings.ReadExisting(settingsJson);
-                TlsSettings.Resolve(
-                    tlsExplicit ? BlankToNull(session.Get(TlsModeProperty)) : null,
-                    BlankToNull(session.Get(TlsCertPathProperty)),
-                    BlankToNull(session.Get(TlsKeyPathProperty)),
-                    TlsSettings.PasswordOrNull(session.Get(TlsCertPasswordProperty)),
-                    BlankToNull(session.Get(TlsCertPasswordFileProperty)),
-                    BlankToNull(session.Get(TlsStoreThumbprintProperty)),
-                    BlankToNull(session.Get(TlsStoreLocationProperty)),
-                    BlankToNull(session.Get(TlsSansProperty)),
-                    existingTls,
-                    isUpgrade || isInstalled);
+
+                if (session.Get(ValidateTlsProperty) != "0")
+                {
+                    bool tlsExplicit = session.Get(TlsModeExplicitProperty) == "1";
+                    ExistingTlsSettings? existingTls = protectedUi || settingsProtected ? null : TlsSettings.ReadExisting(settingsJson);
+                    TlsSettings.Resolve(
+                        tlsExplicit ? BlankToNull(session.Get(TlsModeProperty)) : null,
+                        BlankToNull(session.Get(TlsCertPathProperty)),
+                        BlankToNull(session.Get(TlsKeyPathProperty)),
+                        TlsSettings.PasswordOrNull(session.Get(TlsCertPasswordProperty)),
+                        BlankToNull(session.Get(TlsCertPasswordFileProperty)),
+                        BlankToNull(session.Get(TlsStoreThumbprintProperty)),
+                        BlankToNull(session.Get(TlsStoreLocationProperty)),
+                        BlankToNull(session.Get(TlsSansProperty)),
+                        existingTls,
+                        isUpgrade || isInstalled);
+                }
 
                 bool listenExplicit = session.Get(ListenModeExplicitProperty) == "1";
                 bool portExplicit = session.Get(PortExplicitProperty) == "1";
