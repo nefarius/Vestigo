@@ -352,9 +352,11 @@ def raw_tls_probe(ws, context, inner_certificate, request_bytes):
     established = True
     check(advance(lambda: session.write(request_bytes)) == len(request_bytes), "Short inner TLS request")
     response = bytearray()
-    while b"\r\n" not in response:
-        response.extend(advance(lambda: session.read(4096)))
-        check(len(response) < 8192, "Unexpectedly long inner HTTP status line")
+    while b"\r\n\r\n" not in response:
+        chunk = advance(lambda: session.read(4096))
+        check(chunk, "Inner TLS closed before the HTTP response headers were complete")
+        response.extend(chunk)
+        check(len(response) < 8192, "Unexpectedly long inner HTTP response headers")
     check(application_sent and response.startswith(b"HTTP/1.1 "), "Missing inner HTTPS response")
     return int(response.split(b" ", 2)[1])
 
@@ -383,7 +385,7 @@ def long_poll(mcp):
 
 def run(args, state, known_secrets):
     try:
-        from websockets.exceptions import InvalidStatusCode
+        from websockets.exceptions import ConnectionClosedOK, InvalidStatusCode
         from websockets.legacy.client import connect as websocket
     except ImportError as error:
         raise RuntimeError("Install the WebSocket dependency: python -m pip install websockets==15.0.1") from error
@@ -554,6 +556,19 @@ def run(args, state, known_secrets):
                 raw = (f"POST /mcp HTTP/1.1\r\nHost: {IP}:{e2ee_port}\r\n"
                        f"Authorization: Bearer {wrong}\r\nContent-Length: 0\r\n\r\n")
                 status_is(raw_tls_probe(tunnel, inner, inner_certificate, raw.encode()), 401, "Inner Vestigo auth")
+            for _ in range(12):
+                with ws_open(client_e2ee) as tunnel:
+                    raw = (f"GET /config HTTP/1.1\r\nHost: {IP}:{e2ee_port}\r\n"
+                           "Connection: close\r\n\r\n")
+                    status_is(raw_tls_probe(tunnel, inner, inner_certificate, raw.encode()),
+                              403, "Tunneled short response with Connection: close")
+                    try:
+                        for _ in range(8):
+                            tunnel.recv(timeout=TIMEOUT)
+                        raise RuntimeError("Relay did not finish closing the WebSocket")
+                    except ConnectionClosedOK:
+                        check(tunnel.peer.close_code == 1000, "Relay did not close the WebSocket normally")
+            print("PASS: E2EE short responses survived normal WebSocket shutdown")
             ws_denied(wrong, "Wrong relay client bearer")
             ws_denied(agent_e2ee, "Agent bearer used as relay client")
             ws_denied(wrong, "Wrong relay agent bearer", "/tunnel/agent",

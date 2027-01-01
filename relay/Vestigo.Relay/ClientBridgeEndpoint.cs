@@ -47,7 +47,10 @@ internal sealed class ClientBridgeEndpoint(NodeRegistry registry, AgentHub hub)
             using TunnelWebSocketStream client = new(socket);
             Task upload = client.CopyToAsync(upstream, 16 * 1024, stop.Token);
             Task download = upstream.CopyToAsync(client, 16 * 1024, stop.Token);
-            await Task.WhenAny(upload, download);
+            Task finished = await Task.WhenAny(upload, download);
+            if (finished == download && download.IsCompletedSuccessfully)
+                await CloseAfterDownloadAsync(socket, upload, stop.Token);
+
             await stop.CancelAsync();
             try
             {
@@ -57,6 +60,23 @@ internal sealed class ClientBridgeEndpoint(NodeRegistry registry, AgentHub hub)
             {
                 // Session shutdown or loss of one side ends the byte splice.
             }
+        }
+    }
+
+    private static async Task CloseAfterDownloadAsync(WebSocket socket, Task upload, CancellationToken stoppingToken)
+    {
+        // Cancelling a pending WebSocket receive aborts the socket. Send a close frame
+        // behind the last response bytes and give the peer time to acknowledge it first.
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(2));
+        try
+        {
+            await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, deadline.Token);
+            await upload.WaitAsync(deadline.Token);
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or WebSocketException)
+        {
+            // The peer disconnected, the relay is stopping, or the close deadline elapsed.
         }
     }
 }
