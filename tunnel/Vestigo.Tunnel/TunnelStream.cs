@@ -179,6 +179,16 @@ public sealed class TunnelStream : Stream
                 {
                     await _owner.SendAsync(FrameType.Data, Id, buffer[..count], cancellationToken).ConfigureAwait(false);
                 }
+                catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested
+                    && ex.CancellationToken == cancellationToken)
+                {
+                    // The cancelled frame never acquired the wire; the peer cannot refund it.
+                    lock (_gate)
+                    {
+                        if (!_aborted) _sendCredit += count;
+                    }
+                    throw;
+                }
                 catch
                 {
                     await ResetAsync().ConfigureAwait(false);

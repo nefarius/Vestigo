@@ -193,7 +193,15 @@ public sealed class TunnelMultiplexer : IAsyncDisposable
         bool interruptWire = false)
     {
         using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(token, _stop.Token);
-        await _send.WaitAsync(linked.Token).ConfigureAwait(false);
+        try
+        {
+            await _send.WaitAsync(linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!interruptWire && token.IsCancellationRequested)
+        {
+            // Distinguish cancellation before sending from failure on the wire.
+            throw new OperationCanceledException(token);
+        }
         try
         {
             // Ordinary data writes only cancel while queued. A control-frame deadline can

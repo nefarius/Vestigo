@@ -76,6 +76,44 @@ public sealed class TunnelTests
     }
 
     [Fact]
+    public async Task CancellingQueuedWritePreservesStreamAndCredit()
+    {
+        SendGate gate = new(FrameType.Data);
+        await using Pair pair = await Pair.StartAsync(wrapRelay: gate.Wrap);
+        await using Stream first = await pair.Relay.OpenAsync(pair.Token);
+        await using Stream firstPeer = await pair.Host.AcceptAsync(pair.Token);
+        await using Stream sender = await pair.Relay.OpenAsync(pair.Token);
+        await using Stream receiver = await pair.Host.AcceptAsync(pair.Token);
+        Task firstSend = first.WriteAsync(new byte[] { 24 }, pair.Token).AsTask();
+        await gate.Entered.Task.WaitAsync(pair.Token);
+
+        using CancellationTokenSource cancel = new();
+        Task queued = sender.WriteAsync(new byte[] { 99 }, cancel.Token).AsTask();
+        try
+        {
+            await cancel.CancelAsync();
+            var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued.WaitAsync(pair.Token));
+            Assert.Equal(cancel.Token, error.CancellationToken);
+        }
+        finally
+        {
+            gate.Release.TrySetResult();
+        }
+
+        await firstSend;
+        byte[] firstByte = new byte[1];
+        await firstPeer.ReadExactlyAsync(firstByte, pair.Token);
+        Assert.Equal(24, firstByte[0]);
+
+        // A whole window must fit before the peer reads and returns any credit.
+        byte[] expected = RandomNumberGenerator.GetBytes(TunnelMultiplexer.Window);
+        await sender.WriteAsync(expected, pair.Token);
+        byte[] received = new byte[expected.Length];
+        await receiver.ReadExactlyAsync(received, pair.Token);
+        Assert.Equal(expected, received);
+    }
+
+    [Fact]
     public async Task CancellingQueuedOpenDoesNotLeaveAnIdGap()
     {
         SendGate gate = new(FrameType.Data);
