@@ -52,18 +52,44 @@ public class UpdateFeedTests
         Assert.DoesNotContain("github.com/nefarius/Vestigo/releases/download", json, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
-    public void Manifest_AcceptsAPrereleaseTagAndRejectsOtherReleaseUrls()
+    [Theory]
+    [InlineData("v1.2.3", false)]
+    [InlineData("v1.2.3.4", false)]
+    [InlineData("v1.2.3+build.1", false)]
+    [InlineData("v1.2.3-beta.1", true)]
+    [InlineData("v1.2.3-alpha.0", true)]
+    [InlineData("v1.2.3-rc.2", true)]
+    [InlineData("v1.2.3-beta.1+sha.1234", true)]
+    [InlineData("v1.2.3.0-preview.1", true)]
+    public void ReleaseTag_ClassifiesStableAndPrereleaseTags(string tag, bool prerelease)
     {
-        const string prerelease = "https://github.com/nefarius/Vestigo/releases/tag/v1.2.3-beta.1";
-        using JsonDocument document = JsonDocument.Parse(UpdateFeed.CreateManifest(Sample(prerelease)));
-        Assert.Contains(
-            "[Release notes](" + prerelease + ")",
-            document.RootElement.GetProperty("releases")[0].GetProperty("summary").GetString(),
-            StringComparison.Ordinal);
+        Assert.True(UpdateFeed.TryClassifyReleaseTag(tag, out bool isPrerelease));
+        Assert.Equal(prerelease, isPrerelease);
+        Assert.Equal(prerelease, UpdateFeed.IsPrereleaseTag(tag));
+    }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("1.2.3")]
+    [InlineData("v1.2")]
+    [InlineData("v01.2.3")]
+    [InlineData("v1.2.3-")]
+    [InlineData("v1.2.3-beta..1")]
+    [InlineData("vfoo")]
+    public void ReleaseTag_RejectsInvalidTags(string tag)
+    {
+        Assert.False(UpdateFeed.TryClassifyReleaseTag(tag, out bool isPrerelease));
+        Assert.False(isPrerelease);
+        Assert.False(UpdateFeed.IsPrereleaseTag(tag));
+    }
+
+    [Fact]
+    public void Manifest_RejectsAPrereleaseTagAndOtherReleaseUrls()
+    {
         string[] rejected =
         [
+            "https://github.com/nefarius/Vestigo/releases/tag/v1.2.3-beta.1",
+            "https://github.com/nefarius/Vestigo/releases/tag/v1.2.3-rc.1",
             "https://github.com/nefarius/Vestigo/releases",
             "https://github.com/nefarius/Vestigo/releases/tag/v1.2.3/extra",
             "https://github.com/other/Vestigo/releases/tag/v1.2.3",
@@ -78,6 +104,13 @@ public class UpdateFeedTests
         {
             Assert.Throws<ArgumentException>(() => UpdateFeed.CreateManifest(Sample(releaseUrl)));
         }
+
+        using JsonDocument document = JsonDocument.Parse(
+            UpdateFeed.CreateManifest(Sample("https://github.com/nefarius/Vestigo/releases/tag/v1.2.3")));
+        Assert.Contains(
+            "[Release notes](https://github.com/nefarius/Vestigo/releases/tag/v1.2.3)",
+            document.RootElement.GetProperty("releases")[0].GetProperty("summary").GetString(),
+            StringComparison.Ordinal);
 
         Assert.Throws<InvalidOperationException>(() => UpdateFeed.CreateManifest(Sample(
             "https://github.com/nefarius/Vestigo/releases/tag/v1.2.3",
@@ -281,6 +314,35 @@ public class UpdateFeedTests
         Assert.Contains("current-msi.txt", workflow, StringComparison.Ordinal);
         Assert.DoesNotContain("installer/Vestigo.msi", workflow, StringComparison.Ordinal);
         Assert.DoesNotContain("dist/Vestigo.msi", workflow, StringComparison.Ordinal);
+
+        Assert.Contains("is_stable: ${{ steps.release_tag.outputs.is_stable }}", workflow, StringComparison.Ordinal);
+        Assert.Contains("is_prerelease: ${{ steps.release_tag.outputs.is_prerelease }}", workflow, StringComparison.Ordinal);
+        Assert.Contains(UpdateFeed.ReleaseTagPatternText, workflow, StringComparison.Ordinal);
+        Assert.Contains(
+            "if: success() && startsWith(github.ref, 'refs/tags/v') && steps.release_tag.outputs.is_stable == 'true'",
+            workflow,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "if: startsWith(github.ref, 'refs/tags/v') && needs.build-installer.outputs.is_stable == 'true'",
+            workflow,
+            StringComparison.Ordinal);
+        Assert.Contains("Upload prerelease MSI artifact", workflow, StringComparison.Ordinal);
+        int prereleaseUpload = workflow.IndexOf("Upload prerelease MSI artifact", StringComparison.Ordinal);
+        int notify = workflow.IndexOf("notify-buildbot:", StringComparison.Ordinal);
+        Assert.True(prereleaseUpload >= 0 && notify > prereleaseUpload);
+        string prereleaseUploadBlock = workflow[prereleaseUpload..notify];
+        Assert.Contains("publish-x64/installer/Vestigo-v*.msi", prereleaseUploadBlock, StringComparison.Ordinal);
+        Assert.DoesNotContain("updates.json", prereleaseUploadBlock, StringComparison.Ordinal);
+        Assert.Contains("Publish GitHub Release", workflow, StringComparison.Ordinal);
+        Assert.Contains("prerelease: false", workflow, StringComparison.Ordinal);
+        Assert.Contains("Publish GitHub Pre-release", workflow, StringComparison.Ordinal);
+        Assert.Contains("prerelease: true", workflow, StringComparison.Ordinal);
+        Assert.Contains("make_latest: false", workflow, StringComparison.Ordinal);
+        int preReleasePublish = workflow.IndexOf("Publish GitHub Pre-release", StringComparison.Ordinal);
+        Assert.True(preReleasePublish >= 0);
+        string preReleasePublishBlock = workflow[preReleasePublish..];
+        Assert.DoesNotContain("dist/updates.json", preReleasePublishBlock, StringComparison.Ordinal);
+        Assert.DoesNotContain("dist/updates.json.minisig", preReleasePublishBlock, StringComparison.Ordinal);
     }
 
     private static UpdateManifestSpec Sample(

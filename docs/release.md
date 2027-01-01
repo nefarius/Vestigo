@@ -2,19 +2,21 @@
 
 Version numbers come from MinVer and `v*` tags. MinVer's default CLR `AssemblyVersion` is `{major}.0.0.0`; Vestigo overrides that after MinVer to `{major}.{minor}.{patch}.0` so a `v2.1.0` build advertises `2.1.0.0` to MCP clients. `FileVersion` remains `{major}.{minor}.{patch}.0`, and `InformationalVersion`/`Version` remain the MinVer SemVer. The MSI product version is read from the published `Vestigo.exe`. The installer writes `Vestigo-v<product-version>.msi`.
 
+A stable tag is `v<major>.<minor>.<patch>` or `v<major>.<minor>.<patch>.<revision>`, optionally with `+<build>` metadata. A pre-release tag adds a SemVer suffix, for example `v2.5.0-beta.1` or `v2.5.0-rc.1`. Both kinds of `v*` tags sign the payload. Only a stable tag writes `updates.json`, notifies Buildbot, and publishes a regular GitHub Release. A pre-release tag publishes a GitHub Pre-release and is not offered by the auto-updater.
+
 ## CI pipeline
 
 The workflow (`.github/workflows/build.yml`) builds the app once and hands the result to the installer job:
 
-`security`, `osv-restore`, and `build` run in parallel, then `osv`, `build-installer`, and `publish-connect`. Tags then run `notify-buildbot` after `build-installer`, and `release` after both `build-installer` and `publish-connect`.
+`security`, `osv-restore`, and `build` run in parallel, then `osv`, `build-installer`, and `publish-connect`. Stable tags then run `notify-buildbot` after `build-installer`, and every `v*` tag runs `release` after both `build-installer` and `publish-connect`.
 
 - `security` (Ubuntu) runs Gitleaks against git history and the checked-out tree, then Semgrep (`p/csharp`). `.gitleaks.toml` allowlists the fake installer test token. Semgrep uses a digest-pinned image.
 - `osv-restore` (Windows) writes NuGet lock files for the net10 projects (including `client/Vestigo.Connect` and its tests) and the net48 custom-action project. `osv` (Ubuntu) scans those lock files with a digest-pinned OSV Scanner image. A finding fails the job, and `build-installer` needs `security` and `osv`, so secrets, SAST, and dependency advisories block the MSI and release. The DTF packages stay on the frozen WiX 5.0.2 set.
 - `build` (Windows) runs the tests and the net48 custom-action package check, then `.\build.ps1 PublishLocal PublishInputHelper PrepareUpdater PrepareNefcon PrepareDebugView PrepareRipgrep BuildCredentialProvider`, and uploads `publish-x64/` (`server`, `input-helper`, `updater`, `tools`, `credential-provider`) as the `vestigo-publish-x64` artifact (3-day retention). `PublishInputHelper` publishes the win-x64 Native AOT `Vestigo.InputHelper.exe` using the installed .NET 10 SDK's ILCompiler pack.
-- `build-installer` (Windows, `needs: [build, security, osv]`) downloads that artifact into `publish-x64`, installs WiX, and builds the MSI with `.\build.ps1 BuildInstaller --skip PublishLocal PublishInputHelper PrepareUpdater PrepareNefcon PrepareDebugView PrepareRipgrep BuildCredentialProvider`. `BuildInstaller` only runs the installer project (`dotnet run` on `installer/`, which also builds the net48 custom actions); the skipped targets are its only `DependsOn`, so the server and the input helper are never rebuilt or republished in that job. Locally, `.\build.ps1 BuildInstaller` without `--skip` still publishes and stages everything. A `v*` tag also signs the payload and uploads `Vestigo-msi`.
-- `notify-buildbot` (Ubuntu, tags only, `needs: build-installer`) waits up to 60 seconds for `Vestigo-msi` to appear in `listWorkflowRunArtifacts`, then posts the Buildbot webhook. Splitting it out also lets a failed webhook rerun without re-signing or duplicating the MSI artifact.
+- `build-installer` (Windows, `needs: [build, security, osv]`) downloads that artifact into `publish-x64`, installs WiX, and builds the MSI with `.\build.ps1 BuildInstaller --skip PublishLocal PublishInputHelper PrepareUpdater PrepareNefcon PrepareDebugView PrepareRipgrep BuildCredentialProvider`. `BuildInstaller` only runs the installer project (`dotnet run` on `installer/`, which also builds the net48 custom actions); the skipped targets are its only `DependsOn`, so the server and the input helper are never rebuilt or republished in that job. Locally, `.\build.ps1 BuildInstaller` without `--skip` still publishes and stages everything. A `v*` tag also signs the payload and uploads `Vestigo-msi`. A tag that is not a SemVer `v*` value fails before signing.
+- `notify-buildbot` (Ubuntu, stable tags only, `needs: build-installer`) waits up to 60 seconds for `Vestigo-msi` to appear in `listWorkflowRunArtifacts`, then posts the Buildbot webhook. Splitting it out also lets a failed webhook rerun without re-signing or duplicating the MSI artifact. Pre-release tags skip this job.
 - `publish-connect` (Windows, Ubuntu, and macOS, `needs: [build, security, osv]`) publishes Native AOT `vestigo-connect` for `win-x64`, `linux-x64`, and `osx-arm64`. Tag builds Authenticode-sign the Windows binary. The archives are not part of the MSI payload.
-- `release` (Ubuntu, tags only, `needs: [build-installer, publish-connect]`) publishes the signed MSI files and the `vestigo-connect` archives. It does not depend on the webhook.
+- `release` (Ubuntu, tags only, `needs: [build-installer, publish-connect]`) publishes the signed MSI files and the `vestigo-connect` archives. A stable tag also attaches `updates.json` and `updates.json.minisig`. A pre-release tag publishes a GitHub Pre-release (`prerelease: true`, `make_latest: false`) without those feed files. It does not depend on the webhook.
 
 Pull requests and `master` build an unsigned MSI as a smoke test and do not upload it.
 
@@ -22,7 +24,7 @@ To repeat the custom-action check locally, run `powershell.exe -NoProfile -Execu
 
 The project site at `https://nefarius.github.io/Vestigo/` is built from `site/` by `.github/workflows/pages.yml` and redeploys when `master` receives a change under `site/` or that workflow.
 
-A `v*` tag, in `build-installer`, using the unsigned payload from the artifact:
+A stable `v*` tag, in `build-installer`, using the unsigned payload from the artifact:
 
 1. Checks that `Vestigo.exe`, `Vestigo.dll`, `Vestigo.CredentialProvider.dll`, and `Vestigo.InputHelper.exe` are unsigned.
 2. Signs all four with SignRelay.
@@ -34,9 +36,13 @@ A `v*` tag, in `build-installer`, using the unsigned payload from the artifact:
 8. `notify-buildbot` waits for `Vestigo-msi` to appear in the run's REST artifact list (it can lag behind `upload-artifact`) and posts the Buildbot webhook.
 9. `release` publishes a GitHub Release for the tag, with generated notes, those three files, and the `vestigo-connect` archives attached. It does not wait for the webhook, so a receiver outage still publishes the GitHub copies. Installed clients do not download those copies.
 
+A pre-release `v*` tag follows steps 1–4, then uploads only the signed MSI. It does not write `updates.json`, does not notify Buildbot, and `release` publishes a GitHub Pre-release with the MSI and the `vestigo-connect` archives. `PublishUpdateManifest` also rejects a pre-release `--release-url`, so a manual manifest build cannot put a beta on the live feed.
+
+Windows Installer `ProductVersion` is numeric. The installer strips a SemVer suffix, so `v2.5.0-beta.1` and `v2.5.0` both produce `Vestigo-v2.5.0.0.msi` with `ProductVersion` `2.5.0.0`. A machine that installed the pre-release MSI already reports `2.5.0.0`, so the later stable feed is not newer and the auto-updater will not replace that install. Install the matching stable MSI manually if that host should move from the pre-release to GA.
+
 The updater summary is Markdown. `PublishUpdateManifest` receives `--release-url` from `VESTIGO_RELEASE_URL`, which the tag build sets to `https://github.com/nefarius/Vestigo/releases/tag/<tag>` using `github.ref_name`. That page does not exist yet: the manifest is signed before the `release` job publishes the generated changelog. The link stays the same, so the updater can show it immediately and the generated notes appear there once the release exists. The MSI download URL remains the Buildbot package. A summary may also mention a URL under `https://buildbot.nefarius.at/builds/Vestigo/latest/`. Any other summary link, and any package or resource URL outside that directory, fails the manifest step. `check_for_updates` applies the same rule.
 
-The tag pipeline requires `SIGN_RELAY_SERVER`, `SIGN_RELAY_CI_TOKEN`, `WEBHOOK_URL`, `MINISIGN_PRIVATE_KEY`, and `MINISIGN_PASSWORD`. `MINISIGN_PRIVATE_KEY` is the minisign private-key file contents. The workflow writes it to a temporary file, passes that path as `VESTIGO_MINISIGN_KEY`, and deletes the file. It does not print the key or passphrase.
+A stable tag pipeline requires `SIGN_RELAY_SERVER`, `SIGN_RELAY_CI_TOKEN`, `WEBHOOK_URL`, `MINISIGN_PRIVATE_KEY`, and `MINISIGN_PASSWORD`. A pre-release tag requires `SIGN_RELAY_SERVER` and `SIGN_RELAY_CI_TOKEN`. `MINISIGN_PRIVATE_KEY` is the minisign private-key file contents. The workflow writes it to a temporary file, passes that path as `VESTIGO_MINISIGN_KEY`, and deletes the file. It does not print the key or passphrase.
 
 `manifestVersion` is `github.run_id`. It must increase for every published feed. Vicius stores the last accepted value per user and rejects a lower one. Re-running the same Actions run keeps the same value.
 

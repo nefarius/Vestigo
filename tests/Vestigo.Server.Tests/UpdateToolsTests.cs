@@ -64,6 +64,22 @@ public class UpdateToolsTests : IDisposable, IClassFixture<UpdateToolsTests.Sign
         Assert.False(UpdateFeedClient.IsNewer("1.2.3.0", "1.2.3"));
         Assert.True(UpdateFeedClient.IsNewer("2.0.0.0", "1.9.9"));
         Assert.False(UpdateFeedClient.IsNewer("not-a-version", "1.0.0"));
+        Assert.False(UpdateFeedClient.IsNewer("1.2.3.0", "1.2.3+sha"));
+        Assert.True(UpdateFeedClient.IsNewer("1.2.4.0", "1.2.3+sha"));
+    }
+
+    [Fact]
+    public void VersionCompare_TreatsAGaFeedAsNewerThanTheMatchingPrerelease()
+    {
+        Assert.False(UpdateFeedClient.IsNewer("2.4.0.0", "2.5.0-beta.1"));
+        Assert.True(UpdateFeedClient.IsNewer("2.5.0.0", "2.5.0-beta.1"));
+        Assert.True(UpdateFeedClient.IsNewer("2.6.0.0", "2.5.0-beta.1"));
+        Assert.True(UpdateFeedClient.IsNewer("2.5.0.0", "2.5.0-beta.1+sha"));
+        Assert.True(UpdateFeedClient.TryParseInstalledVersion("2.5.0-beta.1", out Version version, out bool isPrerelease));
+        Assert.Equal(new Version(2, 5, 0, 0), version);
+        Assert.True(isPrerelease);
+        Assert.False(UpdateFeedClient.TryParseVersion("2.5.0-beta.1", out _));
+        Assert.Null(SelfUpdateRunner.SucceededFor(207, "2.5.0-beta.1", "2.5.0.0"));
     }
 
     [Fact]
@@ -177,6 +193,38 @@ public class UpdateToolsTests : IDisposable, IClassFixture<UpdateToolsTests.Sign
         OperationResult<UpdateFeedRelease> result = await client.GetLatestAsync(CancellationToken.None);
 
         Assert.Equal("feed_unavailable", result.ErrorCode);
+    }
+
+    [Fact]
+    public async Task Feed_AcceptsAPrereleaseReleaseNotesLinkInTheSummary()
+    {
+        using SignedFeed feed = new(_keys);
+        string downloadUrl = UpdateEndpoints.DirectoryUrl + "Vestigo-v9.0.0.msi";
+        feed.Sign(Encoding.UTF8.GetBytes(
+            $$"""
+            {
+              "manifestVersion": 7,
+              "releases": [
+                {
+                  "name": "Vestigo",
+                  "version": "9.0.0",
+                  "summary": "[Release notes](https://github.com/nefarius/Vestigo/releases/tag/v9.0.0-beta.1)",
+                  "publishedAt": "2026-10-12T00:00:00Z",
+                  "downloadUrl": "{{downloadUrl}}"
+                }
+              ]
+            }
+            """));
+        UpdateFeedClient client = Client(feed);
+
+        OperationResult<UpdateFeedRelease> result = await client.GetLatestAsync(CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.Equal("9.0.0", result.Value!.Version);
+        Assert.Contains(
+            "https://github.com/nefarius/Vestigo/releases/tag/v9.0.0-beta.1",
+            result.Value.Summary,
+            StringComparison.Ordinal);
     }
 
     [Fact]

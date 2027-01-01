@@ -43,10 +43,15 @@ public static class UpdateFeed
         @"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(\.(0|[1-9]\d*))?$",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
-    // Keep this aligned with Vestigo.Updates.UpdateFeedClient. Release tags are MinVer v* tags,
-    // including an optional numeric revision and a prerelease suffix.
+    // Keep this aligned with the tag classifier in .github/workflows/build.yml.
+    // Release tags are MinVer v* tags, including an optional numeric revision, a
+    // SemVer prerelease suffix, and build metadata. Prerelease identifiers are
+    // dot-separated so v1.2.3-beta..1 is rejected.
+    public const string ReleaseTagPatternText =
+        @"^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))?(?:-(?<prerelease>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$";
+
     static readonly Regex ReleaseTagPattern = new(
-        @"^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$",
+        ReleaseTagPatternText,
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     static readonly JsonSerializerOptions SerializerOptions = new()
@@ -197,8 +202,45 @@ public static class UpdateFeed
                 nameof(releaseUrl));
         }
 
+        string tag = canonical[ReleaseNotesUrlPrefix.Length..];
+        if (IsPrereleaseTag(tag))
+        {
+            throw new ArgumentException(
+                "Pre-release tags cannot be published to the Buildbot auto-updater feed.",
+                nameof(releaseUrl));
+        }
+
         return canonical;
     }
+
+    /// <summary>
+    ///     Classifies a MinVer <c>v*</c> tag as stable or pre-release. Returns
+    ///     <see langword="false" /> when <paramref name="tag" /> is not a SemVer release tag.
+    /// </summary>
+    public static bool TryClassifyReleaseTag(string tag, out bool isPrerelease)
+    {
+        isPrerelease = false;
+        if (string.IsNullOrWhiteSpace(tag))
+        {
+            return false;
+        }
+
+        Match match = ReleaseTagPattern.Match(tag.Trim());
+        if (!match.Success)
+        {
+            return false;
+        }
+
+        isPrerelease = match.Groups["prerelease"].Success;
+        return true;
+    }
+
+    /// <summary>
+    ///     Returns <see langword="true" /> when <paramref name="tag" /> is a SemVer
+    ///     pre-release tag such as <c>v1.2.3-beta.1</c>.
+    /// </summary>
+    public static bool IsPrereleaseTag(string tag) =>
+        TryClassifyReleaseTag(tag, out bool isPrerelease) && isPrerelease;
 
     public static string DefaultSummary(string productVersion, string releaseUrl)
     {
