@@ -381,9 +381,77 @@ public sealed class UpdateFeedClient : IUpdateFeedClient
         return true;
     }
 
-    internal static bool IsNewer(string latest, string installed) =>
-        TryParseVersion(latest, out Version latestVersion) &&
-        (!TryParseVersion(installed, out Version installedVersion) || latestVersion > installedVersion);
+    internal static bool IsNewer(string latest, string installed)
+    {
+        if (!TryParseVersion(latest, out Version latestVersion))
+        {
+            return false;
+        }
+
+        if (!TryParseInstalledVersion(installed, out Version installedVersion, out bool isPrerelease))
+        {
+            // Unparseable installed versions keep the previous behavior: any signed
+            // numeric feed version is treated as newer.
+            return true;
+        }
+
+        if (latestVersion > installedVersion)
+        {
+            return true;
+        }
+
+        if (latestVersion < installedVersion)
+        {
+            return false;
+        }
+
+        // SemVer: 2.5.0 is newer than 2.5.0-beta.1. Numeric registry values stay equal.
+        return isPrerelease;
+    }
+
+    /// <summary>
+    ///     Parses an installed version, including a MinVer informational version such as
+    ///     <c>2.5.0-beta.1</c>. Numeric comparison uses the core version; the prerelease
+    ///     flag is reported separately so <see cref="TryParseVersion" /> stays numeric-only.
+    /// </summary>
+    internal static bool TryParseInstalledVersion(string? text, out Version version, out bool isPrerelease)
+    {
+        version = new Version(0, 0, 0, 0);
+        isPrerelease = false;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        string trimmed = text.Trim();
+        int plus = trimmed.IndexOf('+');
+        if (plus >= 0)
+        {
+            trimmed = trimmed[..plus];
+        }
+
+        int hyphen = trimmed.IndexOf('-');
+        string numeric = hyphen >= 0 ? trimmed[..hyphen] : trimmed;
+        if (hyphen >= 0)
+        {
+            string prerelease = trimmed[(hyphen + 1)..];
+            if (prerelease.Length == 0)
+            {
+                return false;
+            }
+
+            isPrerelease = true;
+        }
+
+        if (!Version.TryParse(numeric, out Version? parsed))
+        {
+            isPrerelease = false;
+            return false;
+        }
+
+        version = Normalize(parsed);
+        return true;
+    }
 
     private static OperationResult<UpdateFeedRelease> Fail(string code, string message) =>
         OperationResult<UpdateFeedRelease>.Fail(code, message);
