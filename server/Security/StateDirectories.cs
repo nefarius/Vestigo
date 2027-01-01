@@ -47,7 +47,8 @@ public static class StateDirectories
             Path.GetFullPath(VestigoPaths.LogDirectory),
             Path.GetFullPath(VestigoPaths.SpoolDirectory),
             Path.GetFullPath(VestigoPaths.DefaultSymbolCache),
-            Path.GetFullPath(VestigoPaths.TraceDirectory)
+            Path.GetFullPath(VestigoPaths.TraceDirectory),
+            Path.GetFullPath(VestigoPaths.TlsDirectory)
         ];
 
         if (OperatingSystem.IsWindows())
@@ -322,6 +323,12 @@ public static class StateDirectories
         foreach ((string name, long fileId) in ListChildren(directory))
         {
             string childPath = Path.Combine(displayPath, name);
+            // Executable deployments must be rejected on their existing ACLs, never made
+            // apparently trustworthy by repairing mutable state. The plugin loader validates them.
+            if (string.Equals(childPath, VestigoPaths.PluginDirectory, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
             string? rejection = null;
             try
             {

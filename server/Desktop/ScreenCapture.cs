@@ -10,7 +10,6 @@ using Windows.Win32.Graphics.Imaging;
 using Windows.Win32.Storage.Xps;
 using Windows.Win32.System.Com;
 using Windows.Win32.System.Com.StructuredStorage;
-using Windows.Win32.System.StationsAndDesktops;
 using Windows.Win32.UI.WindowsAndMessaging;
 
 using Win32PInvoke = Windows.Win32.PInvoke;
@@ -24,8 +23,6 @@ namespace Vestigo.Desktop;
 public static class ScreenCapture
 {
     private const uint CaptureBlt = 0x40000000;
-
-    private const uint DesktopReadObjects = 0x0001;
 
     private const uint PwRenderFullContent = 2;
 
@@ -99,7 +96,9 @@ public static class ScreenCapture
                 previewBase64,
                 fullBase64,
                 Process.GetCurrentProcess().SessionId,
-                fidelity));
+                fidelity,
+                target.WindowBounds,
+                target.EffectiveCrop));
         }
         catch (Exception ex) when (ex is COMException or InvalidOperationException or ExternalException)
         {
@@ -161,9 +160,72 @@ public static class ScreenCapture
         return new DesktopSize(width, height);
     }
 
+    /// <summary>
+    ///     Clips a window-relative crop to the window frame. The crop is unscaled physical pixels from the window origin.
+    ///     Screen bounds are the intersection in virtual-screen pixels. Effective crop is that intersection translated back
+    ///     to window-relative coordinates.
+    /// </summary>
+    internal static OperationResult<WindowCropClip> ClipWindowCrop(DesktopRect windowBounds, DesktopRect crop)
+    {
+        if (crop.Width <= 0 || crop.Height <= 0)
+        {
+            return OperationResult<WindowCropClip>.Fail(
+                "invalid_request",
+                "cropWidth and cropHeight must be greater than zero.");
+        }
+
+        long windowLeft = windowBounds.X;
+        long windowTop = windowBounds.Y;
+        long windowRight = windowLeft + windowBounds.Width;
+        long windowBottom = windowTop + windowBounds.Height;
+        long cropLeft = windowLeft + crop.X;
+        long cropTop = windowTop + crop.Y;
+        long left = Math.Max(windowLeft, cropLeft);
+        long top = Math.Max(windowTop, cropTop);
+        long right = Math.Min(windowRight, cropLeft + crop.Width);
+        long bottom = Math.Min(windowBottom, cropTop + crop.Height);
+        long width = right - left;
+        long height = bottom - top;
+        if (width <= 0 || height <= 0)
+        {
+            return OperationResult<WindowCropClip>.Fail(
+                "empty_region",
+                "The crop rectangle does not intersect the window.");
+        }
+
+        if (left < int.MinValue || top < int.MinValue || left > int.MaxValue || top > int.MaxValue
+            || width > int.MaxValue || height > int.MaxValue
+            || left + width > int.MaxValue || top + height > int.MaxValue)
+        {
+            return OperationResult<WindowCropClip>.Fail(
+                "invalid_request",
+                "The clipped crop is outside the range of screen coordinates.");
+        }
+
+        DesktopRect screen = new((int)left, (int)top, (int)width, (int)height);
+        DesktopRect effective = new((int)(left - windowLeft), (int)(top - windowTop), (int)width, (int)height);
+        return OperationResult<WindowCropClip>.Ok(new WindowCropClip(screen, effective));
+    }
 
     private static OperationResult<ResolvedCapture> Resolve(ScreenCaptureRequest request, IReadOnlyList<DisplayInfo> displays)
     {
+        if (request.WindowCrop is { } crop)
+        {
+            if (request.Target != ScreenCaptureTarget.Window)
+            {
+                return OperationResult<ResolvedCapture>.Fail(
+                    "invalid_request",
+                    "cropX, cropY, cropWidth and cropHeight are only valid when target is 'window'.");
+            }
+
+            if (crop.Width <= 0 || crop.Height <= 0)
+            {
+                return OperationResult<ResolvedCapture>.Fail(
+                    "invalid_request",
+                    "cropWidth and cropHeight must be greater than zero.");
+            }
+        }
+
         DesktopRect? virtualScreen = VirtualScreen(displays);
         if (virtualScreen is null)
         {
@@ -222,10 +284,12 @@ public static class ScreenCapture
                 return OperationResult<ResolvedCapture>.Fail("window_minimized", "The window is minimized.");
             }
 
-            return DescribeWindow(hwnd, displays);
+            return DescribeWindow(hwnd, displays, windowCrop: request.WindowCrop);
         }
 
-        if (request.Pids.Count == 0 && request.ProcessNames.Count == 0 && string.IsNullOrWhiteSpace(request.TitlePattern))
+        IReadOnlyList<int> pids = request.Pids ?? [];
+        IReadOnlyList<string> names = request.ProcessNames ?? [];
+        if (pids.Count == 0 && names.Count == 0 && string.IsNullOrWhiteSpace(request.TitlePattern))
         {
             return OperationResult<ResolvedCapture>.Fail(
                 "invalid_request",
@@ -233,8 +297,8 @@ public static class ScreenCapture
         }
 
         WindowSelector selector = new(
-            request.Pids,
-            request.ProcessNames,
+            pids,
+            names,
             request.TitlePattern,
             null,
             false,
@@ -266,10 +330,14 @@ public static class ScreenCapture
             return OperationResult<ResolvedCapture>.Fail("window_not_found", "The matched window no longer exists.");
         }
 
-        return DescribeWindow(found, displays, match.Title);
+        return DescribeWindow(found, displays, match.Title, request.WindowCrop);
     }
 
-    private static OperationResult<ResolvedCapture> DescribeWindow(HWND hwnd, IReadOnlyList<DisplayInfo> displays, string? title = null)
+    private static OperationResult<ResolvedCapture> DescribeWindow(
+        HWND hwnd,
+        IReadOnlyList<DisplayInfo> displays,
+        string? title = null,
+        DesktopRect? windowCrop = null)
     {
         if (!Win32PInvoke.GetWindowRect(hwnd, out RECT raw))
         {
@@ -277,10 +345,26 @@ public static class ScreenCapture
         }
 
         DesktopRect windowRect = new(raw.left, raw.top, raw.right - raw.left, raw.bottom - raw.top);
-        DesktopRect bounds = ExtendedFrameBounds(hwnd) ?? windowRect;
-        if (bounds.Width <= 0 || bounds.Height <= 0)
+        DesktopRect windowBounds = ExtendedFrameBounds(hwnd) ?? windowRect;
+        if (windowBounds.Width <= 0 || windowBounds.Height <= 0)
         {
             return OperationResult<ResolvedCapture>.Fail("empty_region", "The window has an empty frame.");
+        }
+
+        DesktopRect bounds = windowBounds;
+        DesktopRect? reportedWindowBounds = null;
+        DesktopRect? effectiveCrop = null;
+        if (windowCrop is { } crop)
+        {
+            OperationResult<WindowCropClip> clipped = ClipWindowCrop(windowBounds, crop);
+            if (!clipped.Success)
+            {
+                return OperationResult<ResolvedCapture>.Fail(clipped.ErrorCode!, clipped.Error!);
+            }
+
+            bounds = clipped.Value!.ScreenBounds;
+            effectiveCrop = clipped.Value.EffectiveCrop;
+            reportedWindowBounds = windowBounds;
         }
 
         title ??= WindowInspection.Title(hwnd);
@@ -293,7 +377,9 @@ public static class ScreenCapture
             WindowInspection.FormatHandle(hwnd),
             title,
             hwnd,
-            windowRect);
+            windowRect,
+            reportedWindowBounds,
+            effectiveCrop);
     }
 
     private static OperationResult<ResolvedCapture> OkResolved(
@@ -304,8 +390,20 @@ public static class ScreenCapture
         string? handle,
         string? title,
         HWND hwnd = default,
-        DesktopRect? windowRect = null) =>
-        OperationResult<ResolvedCapture>.Ok(new ResolvedCapture(target, bounds, displayNames, dpi, handle, title, hwnd, windowRect));
+        DesktopRect? windowRect = null,
+        DesktopRect? windowBounds = null,
+        DesktopRect? effectiveCrop = null) =>
+        OperationResult<ResolvedCapture>.Ok(new ResolvedCapture(
+            target,
+            bounds,
+            displayNames,
+            dpi,
+            handle,
+            title,
+            hwnd,
+            windowRect,
+            windowBounds,
+            effectiveCrop));
 
     private static OperationResult<byte[]> CopyPixels(ResolvedCapture target, bool includeCursor)
     {
@@ -667,75 +765,8 @@ public static class ScreenCapture
     internal static bool IsInputDesktopAvailable(out string? error, bool requireDesktopNames = false) =>
         TryReadDesktopRelation(out error, out bool inactive, requireDesktopNames) && !inactive;
 
-    internal static unsafe bool TryReadDesktopRelation(out string? error, out bool inactive, bool requireDesktopNames = false)
-    {
-        error = null;
-        inactive = false;
-        HDESK input = Win32PInvoke.OpenInputDesktop(0, false, (DESKTOP_ACCESS_FLAGS)DesktopReadObjects);
-        if (input.IsNull)
-        {
-            error = "The input desktop is not available (lock screen, UAC, or a secure desktop).";
-            return false;
-        }
-
-        try
-        {
-            string? inputName = DesktopName((nint)input.Value);
-            HDESK current = Win32PInvoke.GetThreadDesktop(Win32PInvoke.GetCurrentThreadId());
-            string? currentName = current.IsNull ? null : DesktopName((nint)current.Value);
-            if (requireDesktopNames && (string.IsNullOrEmpty(inputName) || string.IsNullOrEmpty(currentName)))
-            {
-                error = "The input desktop could not be identified, so input was not sent.";
-                return false;
-            }
-
-            if (DesktopSessionPolicy.IsSecure(inputName))
-            {
-                error = "The input desktop is not available (lock screen, UAC, or a secure desktop).";
-                return false;
-            }
-
-            if (!string.IsNullOrEmpty(inputName) &&
-                !string.IsNullOrEmpty(currentName) &&
-                !string.Equals(inputName, currentName, StringComparison.OrdinalIgnoreCase))
-            {
-                inactive = true;
-                error = "The helper is not running on the input desktop.";
-            }
-
-            return true;
-        }
-        finally
-        {
-            Win32PInvoke.CloseDesktop(input);
-        }
-    }
-
-    private static unsafe string? DesktopName(nint handle)
-    {
-        uint needed = 0;
-        Win32PInvoke.GetUserObjectInformation((HANDLE)handle, USER_OBJECT_INFORMATION_INDEX.UOI_NAME, null, 0, &needed);
-        if (needed == 0)
-        {
-            return null;
-        }
-
-        byte[] buffer = new byte[needed];
-        fixed (byte* pointer = buffer)
-        {
-            if (!Win32PInvoke.GetUserObjectInformation(
-                    (HANDLE)handle,
-                    USER_OBJECT_INFORMATION_INDEX.UOI_NAME,
-                    pointer,
-                    needed,
-                    &needed))
-            {
-                return null;
-            }
-        }
-
-        return buffer.Length < 2 ? null : MemoryMarshal.Cast<byte, char>(buffer.AsSpan()).ToString().TrimEnd('\0');
-    }
+    internal static bool TryReadDesktopRelation(out string? error, out bool inactive, bool requireDesktopNames = false) =>
+        InputDesktopCheck.TryReadDesktopRelation(out error, out inactive, requireDesktopNames);
 
     private static unsafe DesktopRect? ExtendedFrameBounds(HWND window)
     {
@@ -769,8 +800,13 @@ public static class ScreenCapture
         string? WindowHandle,
         string? WindowTitle,
         HWND Window,
-        DesktopRect? WindowRect);
+        DesktopRect? WindowRect,
+        DesktopRect? WindowBounds,
+        DesktopRect? EffectiveCrop);
 }
+
+/// <summary>A window crop after clipping: where to capture, and the window-relative rectangle to report.</summary>
+internal sealed record WindowCropClip(DesktopRect ScreenBounds, DesktopRect EffectiveCrop);
 
 internal static class DesktopRectExtensions
 {

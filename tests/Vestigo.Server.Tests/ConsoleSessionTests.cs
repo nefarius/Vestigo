@@ -30,11 +30,18 @@ public class ConsoleSessionTests
                 new SessionPresence(2, ConsoleSession.DisconnectedState)
             ]));
         Assert.Equal(
-            ConsoleSessionReasons.NobodyLoggedOn,
+            ConsoleSessionReasons.ActiveNonConsoleSessionOnly,
             ConsoleSession.ExplainTable(
             [
                 new SessionPresence(2, ConsoleSession.DisconnectedState),
                 new SessionPresence(3, 0)
+            ]));
+        Assert.Equal(
+            ConsoleSessionReasons.NobodyLoggedOn,
+            ConsoleSession.ExplainTable(
+            [
+                new SessionPresence(2, ConsoleSession.DisconnectedState),
+                new SessionPresence(3, 5)
             ]));
         Assert.Equal(
             ConsoleSessionReasons.Session0Only,

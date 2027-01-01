@@ -14,7 +14,7 @@ namespace Vestigo.Etws;
 /// </summary>
 public sealed class PresentationObserver : IHostedService
 {
-    public const int MaxEvents = 2000;
+    public const int MaxEvents = 250_000;
 
     public static readonly TimeSpan DefaultDuration = TimeSpan.FromSeconds(5);
 
@@ -24,6 +24,7 @@ public sealed class PresentationObserver : IHostedService
     private readonly VestigoOptions _options;
     private readonly TimeProvider _time;
     private readonly ILogger<PresentationObserver> _logger;
+    private readonly int _maxEvents;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     public PresentationObserver(
@@ -31,11 +32,22 @@ public sealed class PresentationObserver : IHostedService
         VestigoOptions options,
         TimeProvider time,
         ILogger<PresentationObserver> logger)
+        : this(sessions, options, time, logger, MaxEvents)
+    {
+    }
+
+    internal PresentationObserver(
+        IRealtimeTraceSessionFactory sessions,
+        VestigoOptions options,
+        TimeProvider time,
+        ILogger<PresentationObserver> logger,
+        int maxEvents)
     {
         _sessions = sessions;
         _options = options;
         _time = time;
         _logger = logger;
+        _maxEvents = maxEvents < 1 ? 1 : maxEvents;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -80,11 +92,24 @@ public sealed class PresentationObserver : IHostedService
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
+    public Task<OperationResult<PresentationObservation>> ObserveAsync(
+        int processId,
+        long? windowHandle,
+        TimeSpan duration,
+        CancellationToken cancellationToken) =>
+        ObserveAsync(processId, windowHandle, duration, cancellationToken, null, true);
+
+    /// <param name="sessionName">Session selected by the parent. The worker must not invent another one.</param>
+    /// <param name="manageCheckpoint">False when the parent process owns the checkpoint and orphan stop.</param>
+    /// <param name="release">Set when the caller needs to know whether this process disposed the ETW session.</param>
     public async Task<OperationResult<PresentationObservation>> ObserveAsync(
         int processId,
         long? windowHandle,
         TimeSpan duration,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? sessionName,
+        bool manageCheckpoint,
+        PresentationSessionRelease? release = null)
     {
         if (processId <= 0)
         {
@@ -104,6 +129,11 @@ public sealed class PresentationObserver : IHostedService
                 $"Duration must be greater than zero and no more than {cap:c}.");
         }
 
+        if (!string.IsNullOrWhiteSpace(sessionName) && !PresentationWorker.IsOwnedSession(sessionName))
+        {
+            return OperationResult<PresentationObservation>.Fail("invalid_request", "Presentation session name is not owned by Vestigo.");
+        }
+
         if (!await _gate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
         {
             return OperationResult<PresentationObservation>.Fail(
@@ -111,19 +141,23 @@ public sealed class PresentationObserver : IHostedService
                 "A presentation observation is already running.");
         }
 
-        string sessionName = CaptureManager.SessionPrefix + "P" + Guid.NewGuid().ToString("N")[..11];
         IRealtimeTraceSession? session = null;
+        bool sessionReleased = false;
         List<string> enabled = [];
         List<string> failed = [];
-        List<PresentationSample> samples = [];
-        int undecoded = 0;
+        PresentationAccumulator accumulator = new(processId, windowHandle);
         bool truncated = false;
         bool cancelled = false;
         bool eventsLost = false;
+        string? readerFailure = null;
         DateTimeOffset started = _time.GetUtcNow();
+        sessionName ??= CaptureManager.SessionPrefix + "P" + Guid.NewGuid().ToString("N")[..11];
         try
         {
-            Remember(sessionName);
+            if (manageCheckpoint)
+            {
+                Remember(sessionName);
+            }
             try
             {
                 session = _sessions.Create(sessionName, _options);
@@ -147,31 +181,37 @@ public sealed class PresentationObserver : IHostedService
                 }
             }
 
+            release?.ProvidersReady?.Invoke([.. enabled], [.. failed]);
             using CancellationTokenSource durationSource = new(duration);
             using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, durationSource.Token);
             try
             {
                 await foreach (ReadOnlyMemory<byte> item in session.ReadEventsAsync(null, false, static () => { }, linked.Token))
                 {
-                    if (PresentationEventParser.TryParse(item.Span, out PresentationSample sample))
-                    {
-                        samples.Add(sample);
-                    }
-                    else
-                    {
-                        undecoded++;
-                    }
-
-                    if (samples.Count + undecoded >= MaxEvents)
+                    if (accumulator.SeenEvents >= _maxEvents)
                     {
                         truncated = true;
                         break;
+                    }
+
+                    if (PresentationEventParser.TryParse(item, out PresentationSample sample))
+                    {
+                        accumulator.Add(sample);
+                    }
+                    else
+                    {
+                        accumulator.AddUndecoded();
                     }
                 }
             }
             catch (OperationCanceledException)
             {
                 cancelled = cancellationToken.IsCancellationRequested;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                readerFailure = ex.GetType().Name + ": " + ex.Message;
+                _logger.LogWarning(ex, "Presentation decoding failed in session {SessionName}", sessionName);
             }
         }
         finally
@@ -195,25 +235,34 @@ public sealed class PresentationObserver : IHostedService
                     releaseCheckpoint = true;
                 }
 
-                if (releaseCheckpoint)
+                sessionReleased = releaseCheckpoint;
+                if (manageCheckpoint && releaseCheckpoint)
                 {
                     Forget(sessionName);
                 }
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                sessionReleased = false;
                 _logger.LogWarning(ex, "Presentation session {SessionName} cleanup failed", sessionName);
             }
             finally
             {
+                if (release is not null)
+                {
+                    release.Released = sessionReleased;
+                }
+
                 _gate.Release();
             }
         }
 
-        return OperationResult<PresentationObservation>.Ok(PresentationClassifier.Classify(
-            samples,
-            processId,
-            windowHandle,
+        if (readerFailure is not null)
+        {
+            return Unknown(processId, windowHandle, sessionName, started, "decode_failed", readerFailure);
+        }
+
+        return OperationResult<PresentationObservation>.Ok(accumulator.Build(
             enabled,
             failed,
             started,
@@ -221,7 +270,6 @@ public sealed class PresentationObserver : IHostedService
             sessionName,
             cancelled,
             truncated,
-            undecoded,
             eventsLost));
     }
 
@@ -280,4 +328,13 @@ public sealed class PresentationObserver : IHostedService
             File.Move(tempPath, VestigoPaths.OwnedPresentationPath);
         }
     }
+}
+
+/// <summary>Set by <see cref="PresentationObserver"/> after it attempts to dispose the ETW session.</summary>
+public sealed class PresentationSessionRelease
+{
+    public bool Released { get; set; }
+
+    /// <summary>Called once with the enable outcomes the session actually reported, before any event is decoded.</summary>
+    public Action<IReadOnlyList<string>, IReadOnlyList<string>>? ProvidersReady { get; set; }
 }

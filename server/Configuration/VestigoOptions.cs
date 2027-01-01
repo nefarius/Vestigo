@@ -7,6 +7,7 @@ using Vestigo.Desktop;
 using Vestigo.Devices;
 using Vestigo.Diagnostics;
 using Vestigo.Input;
+using Vestigo.Performance;
 using Vestigo.RegistryProbe;
 using Vestigo.ScheduledTasks;
 using Vestigo.Services;
@@ -23,9 +24,13 @@ public sealed class VestigoOptions
 {
     public const string SectionName = "Vestigo";
 
+    public PluginOptions Plugins { get; set; } = new();
+
     public string ListenAddress { get; set; } = "127.0.0.1";
 
     public int ListenPort { get; set; } = 5098;
+
+    public TlsOptions Tls { get; set; } = new();
 
     public List<string> ApiTokens { get; set; } = [];
 
@@ -52,6 +57,8 @@ public sealed class VestigoOptions
     public RemoteDebuggerOptions RemoteDebugger { get; set; } = new();
 
     public FilesOptions Files { get; set; } = new();
+
+    public Vestigo.ConfigSnapshots.ConfigSnapshotsOptions ConfigSnapshots { get; set; } = new();
 
     public DevicesOptions Devices { get; set; } = new();
 
@@ -126,6 +133,8 @@ public sealed class VestigoOptions
 
     public DiagnosticsOptions Diagnostics { get; set; } = new();
 
+    public PerformanceOptions Performance { get; set; } = new();
+
     public InputOptions Input { get; set; } = new();
 
     public bool AuthenticationEnabled => ApiTokens.Count > 0;
@@ -193,13 +202,33 @@ public sealed class VestigoOptions
     public bool IsBoundBeyondLoopback =>
         IPAddress.TryParse(ListenAddress, out IPAddress? address) && !IPAddress.IsLoopback(address);
 
+    internal string FormattedListenEndpoint => FormatListenEndpoint(ListenAddress, ListenPort);
+
+    internal static string FormatListenEndpoint(string address, int port) =>
+        IPAddress.TryParse(address, out IPAddress? ip) && ip.AddressFamily == AddressFamily.InterNetworkV6
+            ? $"[{ip}]:{port}"
+            : $"{address}:{port}";
+
+    /// <summary>Scheme and host used when an HTTP context is not available.</summary>
+    public string PublicOrigin
+    {
+        get
+        {
+            string host = IPAddress.TryParse(ListenAddress, out IPAddress? ip) && ip.AddressFamily == AddressFamily.InterNetworkV6
+                ? $"[{ip}]"
+                : ListenAddress;
+            string scheme = Tls.IsEnabled ? "https" : "http";
+            return $"{scheme}://{host}:{ListenPort}";
+        }
+    }
+
     /// <summary>
     ///     Returns a startup warning when the server is reachable from the network without any API token, otherwise null.
     ///     The message never contains token values.
     /// </summary>
     public string? GetExposureWarning() =>
         IsBoundBeyondLoopback && !AuthenticationEnabled
-            ? $"SECURITY WARNING: Vestigo is listening on non-loopback address {ListenAddress}:{ListenPort} and no Vestigo:ApiTokens are configured. " +
+            ? $"SECURITY WARNING: Vestigo is listening on non-loopback address {FormattedListenEndpoint} and no Vestigo:ApiTokens are configured. " +
               "Anyone who can reach this port can use /mcp to capture traces and read files within the allowed roots. " +
               "Configure Vestigo:ApiTokens or bind to a loopback address."
             : null;
@@ -222,6 +251,7 @@ public sealed class VestigoOptions
 
     public void Validate()
     {
+        Plugins.Validate();
         if (!IPAddress.TryParse(ListenAddress, out IPAddress? address) || address.AddressFamily == AddressFamily.Unspecified)
         {
             throw new InvalidOperationException($"Vestigo:ListenAddress '{ListenAddress}' is not an IP address.");
@@ -232,6 +262,8 @@ public sealed class VestigoOptions
         {
             throw new InvalidOperationException("Vestigo:ListenPort must be between 1 and 65535.");
         }
+
+        Tls.Validate();
 
         if (ApiTokens.Any(string.IsNullOrWhiteSpace))
         {
@@ -266,6 +298,7 @@ public sealed class VestigoOptions
             throw new InvalidOperationException("Vestigo:Files:TicketLifetime must be positive and at most 24 hours.");
         }
 
+        ConfigSnapshots.Validate();
         Devices.Validate();
         Services.Validate();
         ScheduledTasks.Validate();
@@ -329,6 +362,7 @@ public sealed class VestigoOptions
         Audio.Validate();
         Desktop.Validate();
         Diagnostics.Validate();
+        Performance.Validate();
         Input.Validate();
 
         if (MaxReadWait < TimeSpan.Zero || MaxReadWait > TimeSpan.FromMinutes(2))

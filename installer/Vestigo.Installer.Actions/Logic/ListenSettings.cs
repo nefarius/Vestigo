@@ -2,8 +2,11 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Net;
 using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace Vestigo.Installer.Actions.Logic
 {
@@ -27,13 +30,20 @@ namespace Vestigo.Installer.Actions.Logic
     /// <summary>Validated installer choices, ready to be written to appsettings.json.</summary>
     public sealed class ResolvedSettings
     {
-        public ResolvedSettings(string listenMode, string authMode, int port, string token, string? existingAddress)
+        public ResolvedSettings(
+            string listenMode,
+            string authMode,
+            int port,
+            string token,
+            string? existingAddress,
+            bool replaceApiTokens = false)
         {
             ListenMode = listenMode;
             AuthMode = authMode;
             Port = port;
             Token = token;
             ExistingAddress = existingAddress;
+            ReplaceApiTokens = replaceApiTokens;
         }
 
         /// <summary><see cref="ListenSettings.ListenLocalhost" /> or <see cref="ListenSettings.ListenAny" />.</summary>
@@ -50,7 +60,49 @@ namespace Vestigo.Installer.Actions.Logic
         /// <summary>Address already in the file; kept when it still matches <see cref="ListenMode" />.</summary>
         public string? ExistingAddress { get; }
 
+        /// <summary>
+        ///     True when <c>ApiTokens</c> must become a singleton of <see cref="Token" />, even if that value is
+        ///     already in the existing list.
+        /// </summary>
+        public bool ReplaceApiTokens { get; }
+
         public bool BindsAny => ListenMode == ListenSettings.ListenAny;
+    }
+
+    /// <summary>Maps a protected-settings authentication radio choice onto write-time resolve flags.</summary>
+    public sealed class ProtectedUiAuthChoice
+    {
+        public ProtectedUiAuthChoice(string authMode, bool tokenIsSuggestion, bool requireTokenValidation)
+        {
+            AuthMode = authMode;
+            TokenIsSuggestion = tokenIsSuggestion;
+            RequireTokenValidation = requireTokenValidation;
+        }
+
+        /// <summary><see cref="ListenSettings.AuthNone" /> or <see cref="ListenSettings.AuthToken" />.</summary>
+        public string AuthMode { get; }
+
+        /// <summary>True when an auto-generated placeholder must not replace an existing token.</summary>
+        public bool TokenIsSuggestion { get; }
+
+        /// <summary>True when the token box must contain a valid token before Next.</summary>
+        public bool RequireTokenValidation { get; }
+    }
+
+    /// <summary>Maps a protected-settings listen radio choice onto the listen-mode override forwarded to the elevated write.</summary>
+    public sealed class ProtectedUiListenChoice
+    {
+        public ProtectedUiListenChoice(string listenMode, bool isExplicit)
+        {
+            ListenMode = listenMode;
+            IsExplicit = isExplicit;
+        }
+
+        /// <summary><see cref="ListenSettings.ListenAny" />, <see cref="ListenSettings.ListenLocalhost" />, or empty when the saved address is kept.</summary>
+        public string ListenMode { get; }
+
+        /// <summary>True when the operator chose an address mode and the saved address must not win.</summary>
+        public bool IsExplicit { get; }
     }
 
     /// <summary>
@@ -63,10 +115,16 @@ namespace Vestigo.Installer.Actions.Logic
         public const string ListenAny = "any";
         public const string AuthNone = "none";
         public const string AuthToken = "token";
+        public const string UiAuthKeep = "keep";
+        public const string UiAuthReplace = "replace";
+        public const string UiAuthNone = "none";
+        public const string UiListenKeep = "keep";
+        public const string UiListenAny = "any";
+        public const string UiListenLocalhost = "localhost";
         public const int DefaultPort = 5098;
         public const int MinimumTokenLength = 16;
         public const string LoopbackAddress = "127.0.0.1";
-        public const string AnyAddress = "0.0.0.0";
+        public const string AnyAddress = "::";
         public const string SectionName = "Vestigo";
 
         /// <summary>32 random bytes as unpadded base64url (43 characters).</summary>
@@ -102,10 +160,10 @@ namespace Vestigo.Installer.Actions.Logic
                 return null;
             }
 
-            object? root;
+            JsonNode? root;
             try
             {
-                root = MiniJson.Parse(json!);
+                root = SettingsJson.Parse(json!);
             }
             catch (FormatException)
             {
@@ -113,26 +171,26 @@ namespace Vestigo.Installer.Actions.Logic
             }
 
             if (!(root is JsonObject rootObject) ||
-                !rootObject.TryGet(SectionName, out object? section) ||
+                !rootObject.TryGetIgnoreCase(SectionName, out JsonNode? section) ||
                 !(section is JsonObject vestigo))
             {
                 return null;
             }
 
-            string? address = vestigo.TryGet("ListenAddress", out object? a) ? a as string : null;
+            string? address = vestigo.TryGetIgnoreCase("ListenAddress", out JsonNode? a) ? a.StringValue() : null;
             int? port = null;
-            if (vestigo.TryGet("ListenPort", out object? p) && p is JsonNumber number &&
-                int.TryParse(number.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int parsedPort))
+            if (vestigo.TryGetIgnoreCase("ListenPort", out JsonNode? p) && p?.GetValueKind() == JsonValueKind.Number &&
+                int.TryParse(p.ToJsonString(), NumberStyles.None, CultureInfo.InvariantCulture, out int parsedPort))
             {
                 port = parsedPort;
             }
 
             List<string> tokens = new List<string>();
-            if (vestigo.TryGet("ApiTokens", out object? t) && t is List<object?> list)
+            if (vestigo.TryGetIgnoreCase("ApiTokens", out JsonNode? t) && t is JsonArray list)
             {
-                foreach (object? item in list)
+                foreach (JsonNode? item in list)
                 {
-                    if (item is string text && text.Trim().Length > 0)
+                    if (item.StringValue() is string text && text.Trim().Length > 0)
                     {
                         tokens.Add(text);
                     }
@@ -155,7 +213,8 @@ namespace Vestigo.Installer.Actions.Logic
             string? token,
             ExistingSettings? existing,
             bool tokenIsSuggestion = false,
-            bool isUpgrade = false)
+            bool isUpgrade = false,
+            bool replaceApiTokens = false)
         {
             string? mappedListen = null;
             string? mappedAuth = null;
@@ -197,7 +256,95 @@ namespace Vestigo.Installer.Actions.Logic
                 resolvedToken = requested;
             }
 
-            return new ResolvedSettings(listen, auth, port, resolvedToken, existing?.Address);
+            return new ResolvedSettings(listen, auth, port, resolvedToken, existing?.Address, replaceApiTokens);
+        }
+
+        /// <summary>
+        ///     Initial authentication radio for an unelevated wizard that cannot read the protected settings file.
+        ///     An explicit, non-suggested token means replace; an explicit <see cref="AuthNone" /> means no token;
+        ///     otherwise keep, including on upgrade so existing tokens are not cleared by clicking Next.
+        /// </summary>
+        public static string ResolveProtectedUiAuthMode(
+            string? authMode,
+            string? token,
+            bool tokenIsSuggestion,
+            bool isUpgrade)
+        {
+            string? explicitAuth = authMode?.Trim();
+            if (!string.IsNullOrEmpty(explicitAuth) &&
+                string.Equals(explicitAuth, AuthNone, StringComparison.OrdinalIgnoreCase))
+            {
+                return UiAuthNone;
+            }
+
+            string requested = (token ?? string.Empty).Trim();
+            if (requested.Length > 0 && !tokenIsSuggestion)
+            {
+                return UiAuthReplace;
+            }
+
+            string auth = Normalize(
+                authMode,
+                "VESTIGO_AUTH_MODE",
+                AuthToken,
+                AuthNone,
+                AuthToken);
+            return auth == AuthNone ? UiAuthNone : UiAuthKeep;
+        }
+
+        /// <summary>
+        ///     Maps <see cref="UiAuthKeep" />, <see cref="UiAuthReplace" />, or <see cref="UiAuthNone" /> onto
+        ///     <c>VESTIGO_AUTH_MODE</c> and the write-time suggestion/validation flags.
+        /// </summary>
+        public static ProtectedUiAuthChoice MapProtectedUiAuth(string? uiMode)
+        {
+            string mode = Normalize(uiMode, "VESTIGO_AUTH_UI_MODE", UiAuthKeep, UiAuthKeep, UiAuthReplace, UiAuthNone);
+            if (mode == UiAuthKeep)
+            {
+                return new ProtectedUiAuthChoice(AuthToken, true, false);
+            }
+
+            if (mode == UiAuthReplace)
+            {
+                return new ProtectedUiAuthChoice(AuthToken, false, true);
+            }
+
+            return new ProtectedUiAuthChoice(AuthNone, false, false);
+        }
+
+        /// <summary>
+        ///     Initial listen radio for an unelevated wizard that cannot read the protected settings file.
+        ///     An explicit <see cref="ListenAny" /> or <see cref="ListenLocalhost" /> is kept; otherwise the saved address is kept.
+        /// </summary>
+        public static string ResolveProtectedUiListenMode(string? listenMode, bool listenModeIsExplicit)
+        {
+            if (!listenModeIsExplicit || string.IsNullOrWhiteSpace(listenMode))
+            {
+                return UiListenKeep;
+            }
+
+            string mode = Normalize(listenMode, "VESTIGO_LISTEN_MODE", UiListenKeep, ListenLocalhost, ListenAny);
+            return mode == ListenLocalhost ? UiListenLocalhost : UiListenAny;
+        }
+
+        /// <summary>
+        ///     Maps <see cref="UiListenKeep" />, <see cref="UiListenAny" />, or <see cref="UiListenLocalhost" /> onto the
+        ///     listen mode forwarded to the elevated write. Keep forwards no mode so the saved address wins.
+        /// </summary>
+        public static ProtectedUiListenChoice MapProtectedUiListen(string? uiMode)
+        {
+            string mode = Normalize(uiMode, "VESTIGO_LISTEN_UI_MODE", UiListenKeep, UiListenKeep, UiListenAny, UiListenLocalhost);
+            if (mode == UiListenKeep)
+            {
+                return new ProtectedUiListenChoice(string.Empty, false);
+            }
+
+            if (mode == UiListenAny)
+            {
+                return new ProtectedUiListenChoice(ListenAny, true);
+            }
+
+            return new ProtectedUiListenChoice(ListenLocalhost, true);
         }
 
         public static int ParsePort(string text)
@@ -235,8 +382,20 @@ namespace Vestigo.Installer.Actions.Logic
         }
 
         /// <summary>
+        ///     Keep-mode placeholder that can pass <see cref="ValidateToken" /> when existing tokens are unreadable.
+        ///     Invalid leftover replace input is discarded; callers must keep <c>tokenIsSuggestion</c> so elevated
+        ///     resolve still prefers the existing token.
+        /// </summary>
+        public static string SuggestedKeepToken(string? token)
+        {
+            string requested = (token ?? string.Empty).Trim();
+            return requested.Length > 0 && ValidateToken(requested) is null ? requested : GenerateToken();
+        }
+
+        /// <summary>
         ///     Writes <c>Vestigo:ListenAddress</c>, <c>ListenPort</c>, and <c>ApiTokens</c> into the settings JSON and keeps
-        ///     everything else. Existing tokens are kept untouched when the chosen token is already among them.
+        ///     everything else. Existing tokens are kept untouched when the chosen token is already among them,
+        ///     unless <see cref="ResolvedSettings.ReplaceApiTokens" /> is set.
         ///     Optional <paramref name="modules" /> and <paramref name="roots" /> write those installer-owned keys too.
         /// </summary>
         /// <param name="existingJson">Current file contents, or null/blank for a new file. Throws <see cref="FormatException" /> when unparseable.</param>
@@ -244,7 +403,8 @@ namespace Vestigo.Installer.Actions.Logic
             string? existingJson,
             ResolvedSettings settings,
             IDictionary<string, bool>? modules = null,
-            ResolvedRootSettings? roots = null)
+            ResolvedRootSettings? roots = null,
+            ResolvedTlsSettings? tls = null)
         {
             JsonObject root;
             if (string.IsNullOrWhiteSpace(existingJson))
@@ -253,37 +413,38 @@ namespace Vestigo.Installer.Actions.Logic
             }
             else
             {
-                root = MiniJson.Parse(existingJson!) as JsonObject
+                root = SettingsJson.Parse(existingJson!) as JsonObject
                     ?? throw new FormatException("The settings file does not contain a JSON object.");
             }
 
             JsonObject vestigo;
-            if (root.TryGet(SectionName, out object? section) && section is JsonObject existingSection)
+            if (root.TryGetIgnoreCase(SectionName, out JsonNode? section) && section is JsonObject existingSection)
             {
                 vestigo = existingSection;
             }
             else
             {
                 vestigo = new JsonObject();
-                root.Set(SectionName, vestigo);
+                root.SetIgnoreCase(SectionName, vestigo);
             }
 
             string address = ChooseAddress(settings);
-            vestigo.Set("ListenAddress", address);
-            vestigo.Set("ListenPort", new JsonNumber(settings.Port.ToString(CultureInfo.InvariantCulture)));
+            vestigo.SetIgnoreCase("ListenAddress", address);
+            vestigo.SetIgnoreCase("ListenPort", settings.Port);
 
             if (settings.AuthMode == AuthToken)
             {
-                bool keep = vestigo.TryGet("ApiTokens", out object? current) && current is List<object?> list &&
-                            list.Exists(item => item is string text && string.Equals(text, settings.Token, StringComparison.Ordinal));
+                bool keep = !settings.ReplaceApiTokens &&
+                            vestigo.TryGetIgnoreCase("ApiTokens", out JsonNode? current) && current is JsonArray list &&
+                            list.Any(item => item.StringValue() is string text && string.Equals(text, settings.Token, StringComparison.Ordinal));
                 if (!keep)
                 {
-                    vestigo.Set("ApiTokens", new List<object?> { settings.Token });
+                    vestigo.SetIgnoreCase("ApiTokens", new JsonArray(settings.Token));
                 }
             }
             else
             {
-                vestigo.Set("ApiTokens", new List<object?>());
+                vestigo.SetIgnoreCase("ApiTokens", new JsonArray());
             }
 
             if (modules != null)
@@ -296,7 +457,12 @@ namespace Vestigo.Installer.Actions.Logic
                 RootSettings.Apply(vestigo, roots);
             }
 
-            return MiniJson.Write(root);
+            if (tls != null)
+            {
+                TlsSettings.Apply(vestigo, tls);
+            }
+
+            return SettingsJson.Write(root);
         }
 
         private static string ChooseAddress(ResolvedSettings settings)
@@ -310,7 +476,7 @@ namespace Vestigo.Installer.Actions.Logic
             return existingParsed && IsLoopbackAddress(settings.ExistingAddress) ? settings.ExistingAddress! : LoopbackAddress;
         }
 
-        private static string Normalize(string? value, string propertyName, string fallback, string first, string second)
+        private static string Normalize(string? value, string propertyName, string fallback, params string[] allowed)
         {
             if (string.IsNullOrWhiteSpace(value))
             {
@@ -318,17 +484,20 @@ namespace Vestigo.Installer.Actions.Logic
             }
 
             string trimmed = value!.Trim();
-            if (string.Equals(trimmed, first, StringComparison.OrdinalIgnoreCase))
+            foreach (string candidate in allowed)
             {
-                return first;
+                if (string.Equals(trimmed, candidate, StringComparison.OrdinalIgnoreCase))
+                {
+                    return candidate;
+                }
             }
 
-            if (string.Equals(trimmed, second, StringComparison.OrdinalIgnoreCase))
+            if (allowed.Length == 2)
             {
-                return second;
+                throw new ArgumentException(propertyName + " must be '" + allowed[0] + "' or '" + allowed[1] + "'.");
             }
 
-            throw new ArgumentException(propertyName + " must be '" + first + "' or '" + second + "'.");
+            throw new ArgumentException(propertyName + " must be one of: " + string.Join(", ", allowed) + ".");
         }
     }
 }

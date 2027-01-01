@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Vestigo</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
   <style>
     :root {
       color-scheme: light dark;
@@ -66,10 +67,12 @@
   <main>
     <h1>Vestigo</h1>
     <p class="lede">A Windows MCP server for driver and application development.</p>
-    <p>Vestigo runs as a Windows service and exposes tools for WPP and ETW tracing, bounded presentation observation, devices, drivers, and read-only HID capabilities, processes, services and scheduled tasks, files, JSON document queries, windows and window-event capture, gated window placement, gated display-layout changes, a virtual-display backend that is not yet available, gated managed test desktops, foreground and cursor inspection, screenshots with an optional short-lived preview link, and screen inspection with gated mouse and keyboard input, audio, system, UAC, boot state, boot security, logon sessions, power state, and the last wake source, debug output, PE inspection, loaded modules, SetupAPI install history, device problem codes, driver load evidence, graphics adapters, gated capture probes, process connections, gated DNS, TCP, TLS, and UDP probes, Media Foundation encoders and camera formats, gated audio playback probes, Windows Error Reporting metadata, kernel dump metadata, Driver Verifier state, gated process dumps, gated kernel dump staging, gated Windows Firewall profile and rule inventory, event logs, opt-in read-only Windows Update and servicing diagnostics, opt-in allow-listed registry reads, and signed self-update.</p>
+    <p>Vestigo runs as a Windows service. It covers tracing, devices and drivers, processes and services, files and logs, opt-in file configuration snapshots and rollback, desktop interaction, system diagnostics, network inventory and gated probes, opt-in machine and VM performance analysis including NDIS/WFP filters and drop-only pktmon, opt-in machine reboot, AutoLogon, and interactive logon from the Windows logon or lock screen.</p>
+    <p>Explicit configuration gates many sensitive features. The Services and Environment modules, including their mutating tools, are enabled by default and need no separate opt-in.</p>
 
-    <h2>This is not a browser UI</h2>
-    <p>Use Vestigo through an AI agent or MCP client such as Cursor, Claude, or Visual Studio Code over Streamable HTTP. This page only explains how to connect.</p>
+    <h2>Configure this machine</h2>
+    <p>On the service machine, open <a href="/config">local configuration</a> using <code>http://localhost:5098/config</code> (or <code>https://localhost:5098/config</code> when HTTPS is enabled; adjust the port). Edit settings, save, and restart the service to apply them. This page is available only over a direct loopback connection. Do not proxy it.</p>
+    <p>Use the tools through an AI agent or MCP client such as Cursor, Claude, or Visual Studio Code over Streamable HTTP.</p>
 
     <h2>Connect an agent</h2>
     <p>Point the client at the Streamable HTTP endpoint:</p>
@@ -85,7 +88,7 @@
     }
   }
 }</code></pre>
-    <p>Bearer tokens sent over plain HTTP are visible on the network. If you connect remotely, use a trusted network or a TLS-terminating proxy.</p>
+    <p>Plain HTTP with an API token on an internal (V)LAN or VPN is the preferred setup for most users. Bearer tokens sent over plain HTTP are visible on the network; power users on untrusted networks can optionally enable <code>Vestigo:Tls</code> and connect with <code>vestigo-connect</code> using the SPKI pin from local configuration, or put a TLS-terminating proxy in front (never proxy <code>/config</code>, <code>/_blazor</code>, <code>/_framework</code>, or <code>/_content</code> scripts).</p>
 
     <h2>Authentication</h2>
     <p>When <code>ApiTokens</code> is configured, send <code>Authorization: Bearer &lt;token&gt;</code>. After an MSI install the token is in <code>%ProgramData%\Nefarius Software Solutions\Vestigo\appsettings.json</code>. <code>/health</code> is available for probes and stays anonymous. File-transfer URLs returned by tools carry a one-time <code>?ticket=</code> so clients do not need the token for <code>/files</code>.</p>

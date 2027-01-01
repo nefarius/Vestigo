@@ -14,6 +14,18 @@ public interface ISystemPlatform
 {
     string MachineName { get; }
 
+    /// <summary>Physical NetBIOS name. Defaults to <see cref="MachineName" /> so test doubles stay source-compatible.</summary>
+    string? NetBiosName => MachineName;
+
+    /// <summary>Physical DNS host name, or null when the platform does not supply one.</summary>
+    string? DnsHostName => null;
+
+    /// <summary>Physical DNS domain (primary DNS suffix). Null when no suffix is configured or available, or when the platform does not supply one.</summary>
+    string? DnsDomain => null;
+
+    /// <summary>Physical DNS fully qualified name, or null when the platform does not supply one. The Windows implementation falls back to <see cref="DnsHostName" /> when no suffix is available.</summary>
+    string? Fqdn => null;
+
     string Name { get; }
 
     string Edition { get; }

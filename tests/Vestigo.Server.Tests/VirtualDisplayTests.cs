@@ -30,6 +30,11 @@ public class VirtualDisplayTests : IDisposable
 
         Assert.Equal(UnavailableVirtualDisplayBackend.Code, created.ErrorCode);
         Assert.Empty(displays.Operations);
+        OperationResult<VirtualDisplayBackendStatus> status = await coordinator.StatusAsync(CancellationToken.None);
+        Assert.False(status.Value!.CanCreate);
+        Assert.Equal("none", status.Value.Backend);
+        Assert.Equal(UnavailableVirtualDisplayBackend.Prerequisite, status.Value.Prerequisite);
+        Assert.Contains("not that component", status.Value.Prerequisite, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -307,7 +312,7 @@ public class VirtualDisplayTests : IDisposable
 
         public bool ActivePaths { get; init; } = true;
 
-        public Task<OperationResult<DisplayLayoutSnapshot>> SnapshotAsync(bool elevated, CancellationToken cancellationToken)
+        public Task<OperationResult<DisplayLayoutSnapshot>> SnapshotAsync(bool elevated, CancellationToken cancellationToken, string? desktopPath = null)
         {
             Operations.Add("snapshot");
             DisplayTargetIdentity identity = new(@"\\.\DISPLAY1", 1, "adapter", 7, 1);
@@ -324,7 +329,7 @@ public class VirtualDisplayTests : IDisposable
                 new DisplayLayoutSnapshot(DateTimeOffset.UnixEpoch, 1, DesktopCoordinates.PhysicalScreenPixels, "fp", paths)));
         }
 
-        public Task<OperationResult<DisplayLayoutApplyResult>> ApplyAsync(DisplayLayoutRequest request, bool elevated, CancellationToken cancellationToken)
+        public Task<OperationResult<DisplayLayoutApplyResult>> ApplyAsync(DisplayLayoutRequest request, bool elevated, CancellationToken cancellationToken, string? desktopPath = null)
         {
             if (request.Targets.Count == 0)
             {

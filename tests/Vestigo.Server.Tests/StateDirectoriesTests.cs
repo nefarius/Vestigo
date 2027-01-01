@@ -29,6 +29,7 @@ public sealed class StateDirectoriesTests : IDisposable
         Assert.True(Directory.Exists(VestigoPaths.LogDirectory));
         Assert.True(Directory.Exists(VestigoPaths.DefaultSymbolCache));
         Assert.True(Directory.Exists(VestigoPaths.TraceDirectory));
+        Assert.True(Directory.Exists(VestigoPaths.TlsDirectory));
         if (!OperatingSystem.IsWindows())
         {
             return;

@@ -20,6 +20,8 @@ public static class VestigoPaths
 
     public static string SettingsFilePath => Path.Combine(SettingsDirectory, "appsettings.json");
 
+    public static string PluginDirectory => Path.Combine(SettingsDirectory, "plugins");
+
     public static string SpoolDirectory => Path.Combine(SettingsDirectory, "spool");
 
     public static string LogDirectory => Path.Combine(SettingsDirectory, "logs");
@@ -38,10 +40,21 @@ public static class VestigoPaths
 
     public static string OwnedDesktopsPath => Path.Combine(SettingsDirectory, "owned-desktops.json");
 
+    public static string OwnedPerformanceEtwPath => Path.Combine(SettingsDirectory, "owned-performance-etw.json");
+
+    public static string OwnedWprPath => Path.Combine(SettingsDirectory, "owned-wpr.json");
+
+    public static string OwnedPktmonPath => Path.Combine(SettingsDirectory, "owned-pktmon.json");
+
+    public static string PacketDropDirectory => Path.Combine(SettingsDirectory, "pktmon-drop");
+
     public static string DefaultSymbolCache => Path.Combine(SettingsDirectory, "symcache");
 
     /// <summary>Default folder for ETL, PDB, TMF, and conversion-output paths when no trace roots are configured.</summary>
     public static string TraceDirectory => Path.Combine(SettingsDirectory, "traces");
+
+    /// <summary>Persisted auto-generated TLS certificate and fingerprint files.</summary>
+    public static string TlsDirectory => Path.Combine(SettingsDirectory, "tls");
 
     private static string SettingsRoot =>
         OperatingSystem.IsWindows()

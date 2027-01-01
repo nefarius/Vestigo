@@ -192,6 +192,163 @@ public class DesktopTests
         Assert.Equal(800, parsed.MaxEdge);
         Assert.True(parsed.IncludeFullImage);
         Assert.Equal(4096, parsed.MaxBytes);
+        Assert.Null(parsed.WindowCrop);
+        Assert.DoesNotContain("--crop", args);
+    }
+
+    [Fact]
+    public void SessionHelper_RoundTripsWindowCropOnCaptureAndInspect()
+    {
+        ScreenCaptureRequest request = new(
+            ScreenCaptureTarget.Window,
+            null,
+            "0x10",
+            [],
+            [],
+            null,
+            null,
+            false,
+            0,
+            true,
+            4096,
+            new DesktopRect(-4, 8, 120, 40));
+
+        string[] args = SessionHelper.BuildCaptureArguments(request).ToArray();
+        int crop = Array.IndexOf(args, "--crop");
+        Assert.True(crop >= 0);
+        Assert.Equal("-4,8,120,40", args[crop + 1]);
+        Assert.True(SessionHelper.TryParseCapture(args, out ScreenCaptureRequest parsed, out string? error));
+        Assert.Null(error);
+        Assert.Equal(new DesktopRect(-4, 8, 120, 40), parsed.WindowCrop);
+
+        string[] inspect = SessionHelper.BuildInspectArguments(request, uia: true, ocr: false).ToArray();
+        Assert.Equal(SessionHelper.InspectScreenCommand, inspect[1]);
+        Assert.True(SessionHelper.TryParseInspect(inspect, out ScreenCaptureRequest inspected, out bool uia, out bool ocr, out error));
+        Assert.Null(error);
+        Assert.True(uia);
+        Assert.False(ocr);
+        Assert.Equal(parsed.WindowCrop, inspected.WindowCrop);
+        Assert.True(inspected.IncludeFullImage);
+        Assert.Equal(0, inspected.MaxEdge);
+
+        Assert.False(SessionHelper.TryParseCapture(
+            [SessionHelper.Flag, SessionHelper.CaptureScreenCommand, "--crop", "1,2,3"],
+            out _,
+            out _));
+        Assert.False(SessionHelper.TryParseCapture(
+            [SessionHelper.Flag, SessionHelper.CaptureScreenCommand, "--crop", "a,b,c,d"],
+            out _,
+            out _));
+        Assert.False(SessionHelper.TryParseInspect(
+            [SessionHelper.Flag, SessionHelper.InspectScreenCommand, "--crop", "1,2", "--uia", "true", "--ocr", "false"],
+            out _,
+            out _,
+            out _,
+            out _));
+    }
+
+    [Fact]
+    public void ScreenCaptureResult_OmitsCropFieldsWhenUnset()
+    {
+        ScreenCaptureResult plain = new(
+            ScreenCaptureTarget.Desktop,
+            new DesktopRect(0, 0, 2, 2),
+            new DesktopSize(2, 2),
+            null,
+            96,
+            [],
+            null,
+            null,
+            null,
+            null,
+            1);
+        string json = JsonSerializer.Serialize(plain, SessionHelper.Json);
+        Assert.DoesNotContain("effectiveCrop", json, StringComparison.Ordinal);
+        Assert.DoesNotContain("windowBounds", json, StringComparison.Ordinal);
+
+        ScreenCaptureResult cropped = plain with
+        {
+            Target = ScreenCaptureTarget.Window,
+            WindowBounds = new DesktopRect(5, 6, 200, 100),
+            EffectiveCrop = new DesktopRect(1, 2, 30, 40)
+        };
+        string withCrop = JsonSerializer.Serialize(cropped, SessionHelper.Json);
+        ScreenCaptureResult? parsed = JsonSerializer.Deserialize<ScreenCaptureResult>(withCrop, SessionHelper.Json);
+        Assert.NotNull(parsed);
+        Assert.Equal(cropped.EffectiveCrop, parsed.EffectiveCrop);
+        Assert.Equal(cropped.WindowBounds, parsed.WindowBounds);
+    }
+
+    [Fact]
+    public void ScreenCapture_PrivateWindowCrop_StaysWindowRelativeAfterAMove()
+    {
+        if (!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("VESTIGO_OCR_CROP_FIXTURES") != "1")
+        {
+            Assert.Skip("Requires Windows and VESTIGO_OCR_CROP_FIXTURES=1. Skipped so this run does not open or capture a user window.");
+        }
+
+        string className = "VestigoOcrCrop_" + Guid.NewGuid().ToString("N");
+        using HiddenWindowHost window = new(className, 80, 90, 640, 480);
+        if (!window.Created)
+        {
+            Assert.Skip("Could not open a private hidden window for the crop fixture.");
+        }
+
+        nint hwnd = window.Handle;
+        DesktopRect crop = new(10, 20, 80, 40);
+        ScreenCaptureRequest request = new(
+            ScreenCaptureTarget.Window,
+            null,
+            "0x" + hwnd.ToString("X"),
+            [],
+            [],
+            null,
+            null,
+            false,
+            0,
+            true,
+            DesktopOptions.DefaultMaxScreenshotBytes,
+            crop);
+
+        OperationResult<ScreenCaptureResult> first = ScreenCapture.Capture(request);
+        if (first.ErrorCode is "desktop_unavailable" or "unsupported_on_inactive_desktop")
+        {
+            Assert.Skip("The input desktop is not available, so the private window was not captured.");
+        }
+
+        Assert.True(first.Success, first.Error);
+        Assert.Equal(crop, first.Value!.EffectiveCrop);
+        Assert.NotNull(first.Value.WindowBounds);
+        Assert.Equal(crop.Width, first.Value.Bounds.Width);
+        Assert.Equal(crop.Height, first.Value.Bounds.Height);
+        Assert.Equal(first.Value.WindowBounds.X + crop.X, first.Value.Bounds.X);
+        Assert.Equal(first.Value.WindowBounds.Y + crop.Y, first.Value.Bounds.Y);
+        byte[] png = Convert.FromBase64String(first.Value.FullPngBase64!);
+        Assert.Equal(new DesktopSize(crop.Width, crop.Height), ScreenCapture.ReadPngSize(png));
+
+        Assert.True(SetWindowPos(hwnd, 0, 220, 160, 0, 0, 0x0001 | 0x0004 | 0x0010));
+        OperationResult<ScreenCaptureResult> second = ScreenCapture.Capture(request);
+        Assert.True(second.Success, second.Error);
+        Assert.Equal(first.Value.EffectiveCrop, second.Value!.EffectiveCrop);
+        Assert.NotEqual(first.Value.WindowBounds, second.Value.WindowBounds);
+        Assert.Equal(
+            second.Value.WindowBounds!.X - first.Value.WindowBounds.X,
+            second.Value.Bounds.X - first.Value.Bounds.X);
+        Assert.Equal(
+            second.Value.WindowBounds.Y - first.Value.WindowBounds.Y,
+            second.Value.Bounds.Y - first.Value.Bounds.Y);
+
+        Assert.Equal(
+            "empty_region",
+            ScreenCapture.Capture(request with { WindowCrop = new DesktopRect(10_000, 10_000, 20, 20) }).ErrorCode);
+        Assert.Equal(
+            "invalid_request",
+            ScreenCapture.Capture(request with { Target = ScreenCaptureTarget.Desktop }).ErrorCode);
+        OperationResult<ScreenCaptureResult> full = ScreenCapture.Capture(request with { WindowCrop = null });
+        Assert.True(full.Success, full.Error);
+        Assert.Null(full.Value!.EffectiveCrop);
+        Assert.Null(full.Value.WindowBounds);
+        Assert.Equal(second.Value.WindowBounds, full.Value.Bounds);
     }
 
     [Theory]
@@ -238,6 +395,25 @@ public class DesktopTests
         Assert.Equal("desktop_inactive", inactive.Reason);
         Assert.Equal("gone", named.Error);
         Assert.Equal("invalid_request", SessionHelperClient.Parse<ScreenCaptureResult>("""{"error":"bad"}""", 2).ErrorCode);
+    }
+
+    [Fact]
+    public void Parse_KeepsAnApplyRejectionWhenTheHelperExitsZero()
+    {
+        string json = """
+            {"applied":false,"validated":true,"persistent":false,"nativeError":87,"errorCode":"display_config_rejected","error":"SetDisplayConfig apply failed.","before":null,"after":null}
+            """;
+
+        OperationResult<DisplayLayoutApplyResult> payload = SessionHelperClient.Parse<DisplayLayoutApplyResult>(json, 0);
+        OperationResult<DisplayLayoutApplyResult> envelope = SessionHelperClient.Parse<DisplayLayoutApplyResult>(json, 2);
+
+        Assert.True(payload.Success);
+        Assert.False(payload.Value!.Applied);
+        Assert.True(payload.Value.Validated);
+        Assert.Equal(87, payload.Value.NativeError);
+        Assert.Null(payload.Value.After);
+        Assert.Equal("display_config_rejected", envelope.ErrorCode);
+        Assert.Null(envelope.Value);
     }
 
     [Fact]
@@ -601,67 +777,61 @@ public class DesktopTests
         }
 
         string className = "VestigoDesktopTest_" + Guid.NewGuid().ToString("N");
-        if (!TryCreateHiddenWindow(className, out nint hwnd))
+        using HiddenWindowHost host = new(className);
+        if (!host.Created)
         {
             return;
         }
 
-        try
+        nint hwnd = host.Handle;
+        DesktopTools tools = CreateTools(new UnavailableLauncher());
+        OperationResult<WindowListResult> listed = await tools.ListWindows(
+            pid: Environment.ProcessId,
+            className: className,
+            includeHidden: true,
+            limit: 0,
+            context: "service");
+
+        Assert.True(listed.Success, listed.Error);
+        WindowInfo window = Assert.Single(listed.Value!.Windows);
+        Assert.Equal(Environment.ProcessId, window.ProcessId);
+        Assert.Equal(className, window.ClassName);
+        Assert.False(window.Visible);
+        Assert.StartsWith("0x", window.Handle, StringComparison.Ordinal);
+        Assert.NotEmpty(listed.Value.Displays);
+        Assert.Contains(listed.Value.Displays, display => display.GdiDeviceName.StartsWith(@"\\.\DISPLAY", StringComparison.OrdinalIgnoreCase));
+        Assert.False(listed.Value.Truncated);
+
+        OperationResult<DisplayListResult> displays = await tools.ListDisplays(context: "service");
+        Assert.True(displays.Success, displays.Error);
+        Assert.NotEmpty(displays.Value!.Displays);
+        Assert.Contains(displays.Value.Displays, display => display.GdiDeviceName.StartsWith(@"\\.\DISPLAY", StringComparison.OrdinalIgnoreCase));
+
+        OperationResult<ScreenCaptureResult> shot = ScreenCapture.Capture(new ScreenCaptureRequest(
+            ScreenCaptureTarget.Window,
+            null,
+            "0x" + hwnd.ToString("X"),
+            [],
+            [],
+            null,
+            null,
+            false,
+            64,
+            false,
+            DesktopOptions.DefaultMaxScreenshotBytes));
+        if (shot.ErrorCode == "desktop_unavailable")
         {
-            DesktopTools tools = CreateTools(new UnavailableLauncher());
-            OperationResult<WindowListResult> listed = await tools.ListWindows(
-                pid: Environment.ProcessId,
-                className: className,
-                includeHidden: true,
-                limit: 0,
-                context: "service");
-
-            Assert.True(listed.Success, listed.Error);
-            WindowInfo window = Assert.Single(listed.Value!.Windows);
-            Assert.Equal(Environment.ProcessId, window.ProcessId);
-            Assert.Equal(className, window.ClassName);
-            Assert.False(window.Visible);
-            Assert.StartsWith("0x", window.Handle, StringComparison.Ordinal);
-            Assert.NotEmpty(listed.Value.Displays);
-            Assert.Contains(listed.Value.Displays, display => display.GdiDeviceName.StartsWith(@"\\.\DISPLAY", StringComparison.OrdinalIgnoreCase));
-            Assert.False(listed.Value.Truncated);
-
-            OperationResult<DisplayListResult> displays = await tools.ListDisplays(context: "service");
-            Assert.True(displays.Success, displays.Error);
-            Assert.NotEmpty(displays.Value!.Displays);
-            Assert.Contains(displays.Value.Displays, display => display.GdiDeviceName.StartsWith(@"\\.\DISPLAY", StringComparison.OrdinalIgnoreCase));
-
-            OperationResult<ScreenCaptureResult> shot = ScreenCapture.Capture(new ScreenCaptureRequest(
-                ScreenCaptureTarget.Window,
-                null,
-                "0x" + hwnd.ToString("X"),
-                [],
-                [],
-                null,
-                null,
-                false,
-                64,
-                false,
-                DesktopOptions.DefaultMaxScreenshotBytes));
-            if (shot.ErrorCode == "desktop_unavailable")
-            {
-                return;
-            }
-
-            Assert.True(shot.Success, shot.Error);
-            Assert.Equal(ScreenCaptureTarget.Window, shot.Value!.Target);
-            Assert.NotNull(shot.Value.PreviewPngBase64);
-            Assert.Null(shot.Value.FullPngBase64);
-            byte[] preview = Convert.FromBase64String(shot.Value.PreviewPngBase64);
-            Assert.Equal(0x89, preview[0]);
-            DesktopSize size = ScreenCapture.ReadPngSize(preview);
-            Assert.True(size.Width > 0 && size.Height > 0);
+            return;
         }
-        finally
-        {
-            DestroyWindow(hwnd);
-            UnregisterClass(className, GetModuleHandle(null));
-        }
+
+        Assert.True(shot.Success, shot.Error);
+        Assert.Equal(ScreenCaptureTarget.Window, shot.Value!.Target);
+        Assert.NotNull(shot.Value.PreviewPngBase64);
+        Assert.Null(shot.Value.FullPngBase64);
+        byte[] preview = Convert.FromBase64String(shot.Value.PreviewPngBase64);
+        Assert.Equal(0x89, preview[0]);
+        DesktopSize size = ScreenCapture.ReadPngSize(preview);
+        Assert.True(size.Width > 0 && size.Height > 0);
     }
 
     [Fact]
@@ -760,25 +930,154 @@ public class DesktopTests
             throw new ProcessLaunchException("no_interactive_session", "No user is logged on at the console.");
     }
 
-    private static readonly WndProc WindowProcedure = (window, message, wParam, lParam) =>
-        DefWindowProc(window, message, wParam, lParam);
-
-    private static bool TryCreateHiddenWindow(string className, out nint hwnd)
+    /// <summary>
+    ///     Owns a hidden window on a thread that runs a message loop. <c>PrintWindow</c> sends
+    ///     <c>WM_PRINT</c> to that thread and waits for the window procedure. The service-context capture
+    ///     runs after <c>await</c>, so the window cannot live on the parked xUnit worker.
+    /// </summary>
+    private sealed class HiddenWindowHost : IDisposable
     {
-        hwnd = 0;
-        WndClass wc = new()
+        private const uint WmClose = 0x0010;
+        private const uint WmDestroy = 0x0002;
+
+        private readonly object _gate = new();
+        private readonly Thread _thread;
+        private readonly ManualResetEventSlim _ready = new(false);
+        private readonly WndProc _procedure;
+        private readonly string _className;
+        private readonly nint _instance;
+        private nint _hwnd;
+        private bool _created;
+        private bool _shutdown;
+
+        public HiddenWindowHost(string className, int x = 0, int y = 0, int width = 200, int height = 100)
         {
-            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(WindowProcedure),
-            hInstance = GetModuleHandle(null),
-            lpszClassName = className
-        };
-        if (RegisterClass(ref wc) == 0)
-        {
-            return false;
+            _className = className;
+            _instance = GetModuleHandle(null);
+            _procedure = Procedure;
+            _thread = new Thread(() => Run(x, y, width, height))
+            {
+                IsBackground = true,
+                Name = "VestigoHiddenWindow"
+            };
+            _thread.SetApartmentState(ApartmentState.STA);
+            _thread.Start();
+            if (!_ready.Wait(TimeSpan.FromSeconds(5)))
+            {
+                Dispose();
+                throw new TimeoutException("The hidden window thread did not start.");
+            }
         }
 
-        hwnd = CreateWindowEx(0, className, "Vestigo Desktop Test", 0, 0, 0, 200, 100, 0, 0, wc.hInstance, 0);
-        return hwnd != 0;
+        public nint Handle
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _hwnd;
+                }
+            }
+        }
+
+        public bool Created
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _created;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            nint hwnd;
+            bool created;
+            lock (_gate)
+            {
+                _shutdown = true;
+                hwnd = _hwnd;
+                created = _created;
+            }
+
+            if (created && hwnd != 0)
+            {
+                PostMessage(hwnd, WmClose, 0, 0);
+            }
+
+            if (_thread.Join(TimeSpan.FromSeconds(5)))
+            {
+                _ready.Dispose();
+            }
+        }
+
+        private void Run(int x, int y, int width, int height)
+        {
+            WndClass windowClass = new()
+            {
+                lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_procedure),
+                hInstance = _instance,
+                lpszClassName = _className
+            };
+            ushort atom = RegisterClass(ref windowClass);
+            nint hwnd = 0;
+            if (atom != 0)
+            {
+                hwnd = CreateWindowEx(0, _className, "Vestigo Desktop Test", 0, x, y, width, height, 0, 0, _instance, 0);
+            }
+
+            bool shutdown;
+            lock (_gate)
+            {
+                _hwnd = hwnd;
+                _created = hwnd != 0;
+                shutdown = _shutdown;
+            }
+
+            _ready.Set();
+            if (hwnd == 0)
+            {
+                if (atom != 0)
+                {
+                    UnregisterClass(_className, _instance);
+                }
+
+                return;
+            }
+
+            if (shutdown)
+            {
+                PostMessage(hwnd, WmClose, 0, 0);
+            }
+
+            NativeMessage message = default;
+            while (GetMessage(ref message, 0, 0, 0) > 0)
+            {
+                TranslateMessage(ref message);
+                DispatchMessage(ref message);
+            }
+
+            UnregisterClass(_className, _instance);
+        }
+
+        private static nint Procedure(nint window, uint message, nint wParam, nint lParam)
+        {
+            if (message == WmClose)
+            {
+                DestroyWindow(window);
+                return 0;
+            }
+
+            if (message == WmDestroy)
+            {
+                PostQuitMessage(0);
+                return 0;
+            }
+
+            return DefWindowProc(window, message, wParam, lParam);
+        }
     }
 
     private delegate nint WndProc(nint window, uint message, nint wParam, nint lParam);
@@ -816,8 +1115,38 @@ public class DesktopTests
         nint instance,
         nint parameter);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeMessage
+    {
+        public nint Window;
+        public uint Message;
+        public nint WParam;
+        public nint LParam;
+        public uint Time;
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern int GetMessage(ref NativeMessage message, nint window, uint filterMin, uint filterMax);
+
+    [DllImport("user32.dll")]
+    private static extern bool TranslateMessage(ref NativeMessage message);
+
+    [DllImport("user32.dll")]
+    private static extern nint DispatchMessage(ref NativeMessage message);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool PostMessage(nint window, uint message, nint wParam, nint lParam);
+
+    [DllImport("user32.dll")]
+    private static extern void PostQuitMessage(int exitCode);
+
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyWindow(nint window);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(nint window, nint insertAfter, int x, int y, int width, int height, uint flags);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool UnregisterClass(string className, nint instance);

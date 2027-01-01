@@ -14,10 +14,12 @@
     <RollForward>Minor</RollForward>
     <TargetLatestRuntimePatch>false</TargetLatestRuntimePatch>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <ApplicationIcon>..\installer\Assets\vestigo.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="CliWrap" />
+    <PackageReference Include="Microsoft.Dism" />
     <PackageReference Include="JsonPath.Net" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" />
     <PackageReference Include="Microsoft.Windows.CsWin32">
@@ -29,10 +31,13 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <PackageReference Include="ModelContextProtocol.AspNetCore" />
+    <PackageReference Include="MudBlazor" />
     <PackageReference Include="NAudio.Wasapi" />
     <PackageReference Include="OpenCvSharp4" />
     <PackageReference Include="OpenCvSharp4.runtime.win" />
     <PackageReference Include="PeNet" />
+    <PackageReference Include="WmiLight" />
+    <PackageReference Include="Microsoft.Diagnostics.Tracing.TraceEvent" />
     <PackageReference Include="System.Security.Cryptography.Pkcs" />
     <PackageReference Include="minisign-net" />
     <PackageReference Include="Nefarius.Utilities.DeviceManagement" />
@@ -45,12 +50,17 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Remove="Vestigo.Abstractions\**\*.cs" />
+    <Content Remove="Vestigo.Abstractions\**" />
+    <None Remove="Vestigo.Abstractions\**" />
+    <ProjectReference Include="Vestigo.Abstractions\Vestigo.Abstractions.csproj" />
     <InternalsVisibleTo Include="Vestigo.Server.Tests" />
   </ItemGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="Hosting\LandingPage.html" />
     <Content Remove="Hosting\LandingPage.html" />
+    <EmbeddedResource Include="..\installer\Assets\vestigo.ico" LogicalName="Vestigo.Hosting.favicon.ico" Link="Hosting\favicon.ico" />
   </ItemGroup>
 
   <!-- MinVer defaults AssemblyVersion to {major}.0.0.0. Stamp the full release so MCP clients see 2.1.0.0, not 2.0.0.0. -->

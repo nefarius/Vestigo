@@ -14,14 +14,21 @@ public sealed class RegistryOptions
     /// <summary>
     ///     Key prefixes that are never read. Entries are added to the built-in deny list because the configuration
     ///     binder appends to existing lists, and a denied prefix wins over an allowed one.
+    ///     Snapshot restore also denies <see cref="BuiltInDeniedPrefixes" /> even when this list is cleared.
     /// </summary>
-    public List<string> DeniedPrefixes { get; set; } =
-    [
-        @"HKLM\SAM",
-        @"HKLM\SECURITY",
-        @"HKLM\SYSTEM\CurrentControlSet\Control\Lsa",
-        @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
-    ];
+    public List<string> DeniedPrefixes { get; set; } = [.. BuiltInDeniedPrefixes];
+
+    /// <summary>
+    ///     Allows configuration snapshots to capture and roll back registry values.
+    ///     Writes still require a non-empty <see cref="WriteAllowedPrefixes" /> list, and denied prefixes win.
+    /// </summary>
+    public bool AllowSnapshotRestore { get; set; }
+
+    /// <summary>
+    ///     Key prefixes a snapshot may write. Empty means no registry write is permitted.
+    ///     Matching is case-insensitive and stops at a path boundary. The built-in deny list wins.
+    /// </summary>
+    public List<string> WriteAllowedPrefixes { get; set; } = [];
 
     /// <summary>Most keys, values, and subkey names returned by one list call.</summary>
     public int MaxEntries { get; set; } = 500;
@@ -34,6 +41,15 @@ public sealed class RegistryOptions
 
     /// <summary>Longest string value returned, in characters.</summary>
     public int MaxValueStringLength { get; set; } = 4096;
+
+    /// <summary>Deny list that snapshot restore always applies, even when <see cref="DeniedPrefixes" /> is cleared.</summary>
+    public static IReadOnlyList<string> BuiltInDeniedPrefixes { get; } =
+    [
+        @"HKLM\SAM",
+        @"HKLM\SECURITY",
+        @"HKLM\SYSTEM\CurrentControlSet\Control\Lsa",
+        @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
+    ];
 
     /// <summary>Built-in allow list used when <see cref="AllowedPrefixes" /> is empty.</summary>
     public static IReadOnlyList<string> BuiltInAllowedPrefixes { get; } =
@@ -69,7 +85,8 @@ public sealed class RegistryOptions
             throw new InvalidOperationException("Vestigo:Registry:MaxValueStringLength must be from 1 through 65536.");
         }
 
-        if (AllowedPrefixes.Concat(DeniedPrefixes).Any(prefix => !RegistryPathPolicy.IsWellFormedPrefix(prefix)))
+        if (AllowedPrefixes.Concat(DeniedPrefixes).Concat(WriteAllowedPrefixes)
+            .Any(prefix => !RegistryPathPolicy.IsWellFormedPrefix(prefix)))
         {
             throw new InvalidOperationException("Vestigo:Registry prefixes must be HKLM, HKU, or HKCU paths.");
         }

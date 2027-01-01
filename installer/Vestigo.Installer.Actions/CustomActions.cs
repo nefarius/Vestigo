@@ -1,8 +1,11 @@
 #nullable disable
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -20,21 +23,23 @@ namespace Vestigo.Installer.Actions
     ///     Properties: VESTIGO_LISTEN_MODE, VESTIGO_AUTH_MODE, VESTIGO_PORT, VESTIGO_API_TOKEN (public, hidden token),
     ///     VESTIGO_ROOTS_MODE, VESTIGO_ROOTS_ACCESS,
     ///     VESTIGO_INPUT_ERROR (dialog validation text),
-    ///     VESTIGO_TOKEN_SUGGESTED (auto-generated token the user may not have edited).
+    ///     VESTIGO_TOKEN_SUGGESTED (auto-generated token the user may not have edited),
+    ///     VESTIGO_SETTINGS_PROTECTED (settings file exists but is unreadable before elevation),
+    ///     VESTIGO_AUTH_UI_MODE (keep / replace / none when settings are protected),
+    ///     VESTIGO_VALIDATE_TOKEN (1 when Next must reject an empty replace-token field),
+    ///     VESTIGO_TLS_MODE / VESTIGO_TLS_UI_MODE / VESTIGO_TLS_CERT_PATH / VESTIGO_TLS_CERT_PASSWORD (hidden).
     /// </summary>
     public static class CustomActions
     {
-        private const string ListenModeProperty = "VESTIGO_LISTEN_MODE";
-        private const string AuthModeProperty = "VESTIGO_AUTH_MODE";
-        private const string PortProperty = "VESTIGO_PORT";
-        private const string TokenProperty = "VESTIGO_API_TOKEN";
         private const string RootsModeProperty = "VESTIGO_ROOTS_MODE";
         private const string RootsAccessProperty = "VESTIGO_ROOTS_ACCESS";
         private const string RootsAccessPrefillProperty = "VESTIGO_ROOTS_ACCESS_PREFILL";
         private const string RootsAccessExplicitProperty = "VESTIGO_ROOTS_ACCESS_EXPLICIT";
         private const string ErrorProperty = "VESTIGO_INPUT_ERROR";
-        private const string SuggestedProperty = "VESTIGO_TOKEN_SUGGESTED";
         private const string WriteDataProperty = "VestigoWriteSettings";
+        private const string DeployCredentialProviderProperty = "VestigoDeployCredentialProvider";
+        private const string RemoveCredentialProviderProperty = "VestigoRemoveCredentialProvider";
+        private const int MoveFileDelayUntilReboot = 4;
 
         private const string CompanyFolder = "Nefarius Software Solutions";
         private const string ProductFolder = "Vestigo";
@@ -107,34 +112,30 @@ namespace Vestigo.Installer.Actions
         {
             try
             {
-                ExistingSettings existing = ListenSettings.ReadExisting(TryReadSettingsFile());
-                string requestedToken = session[TokenProperty];
-                bool hadToken = !string.IsNullOrWhiteSpace(requestedToken) || (existing != null && existing.Tokens.Count > 0);
-                bool suggestion = !string.IsNullOrWhiteSpace(session[SuggestedProperty]);
+                SettingsFileRead file = ReadSettingsFile();
+                bool isUpgrade = IsUpgrade(session);
+                SessionProperties properties = new SessionProperties(session);
+                SettingsHandoff.Load(
+                    properties,
+                    file.State == SettingsFileState.Protected ? null : file.Json,
+                    file.State == SettingsFileState.Protected,
+                    isUpgrade,
+                    IsInstalled(session),
+                    null);
 
-                ResolvedSettings resolved = ListenSettings.Resolve(
-                    session[ListenModeProperty],
-                    session[AuthModeProperty],
-                    session[PortProperty],
-                    requestedToken,
-                    existing,
-                    suggestion && string.Equals(requestedToken, session[SuggestedProperty], StringComparison.Ordinal),
-                    IsUpgrade(session));
-
-                Publish(session, resolved);
                 bool accessExplicit = AccessIsExplicit(session);
                 PublishRoots(
                     session,
                     RootSettings.Resolve(
                         session[RootsModeProperty],
                         session[RootsAccessProperty],
-                        RootSettings.ReadExisting(TryReadSettingsFile()),
-                        IsUpgrade(session),
+                        RootSettings.ReadExisting(file.Json),
+                        isUpgrade,
                         accessExplicit),
                     accessExplicit);
 
                 // Carry existing module choices into the feature tree (Level conditions read these properties).
-                foreach (KeyValuePair<string, bool> state in ModuleSelection.ReadExisting(TryReadSettingsFile()))
+                foreach (KeyValuePair<string, bool> state in ModuleSelection.ReadExisting(file.Json))
                 {
                     ModuleDefinition module = ModuleSelection.Find(state.Key);
                     if (module != null && string.IsNullOrWhiteSpace(session[module.PropertyName]))
@@ -143,13 +144,7 @@ namespace Vestigo.Installer.Actions
                     }
                 }
 
-                if (!hadToken && resolved.AuthMode == ListenSettings.AuthToken)
-                {
-                    session[SuggestedProperty] = resolved.Token;
-                }
-
-                session.Log("Vestigo settings: listen=" + resolved.ListenMode + ", auth=" + resolved.AuthMode + ", port=" + resolved.Port +
-                            ", roots=" + session[RootsModeProperty] + ", access=" + session[RootsAccessProperty]);
+                session.Log(SettingsHandoff.Describe(properties));
                 return ActionResult.Success;
             }
             catch (ArgumentException ex)
@@ -175,45 +170,31 @@ namespace Vestigo.Installer.Actions
             session[ErrorProperty] = string.Empty;
             try
             {
-                ExistingSettings existing = ListenSettings.ReadExisting(TryReadSettingsFile());
-                string token = session[TokenProperty];
-                bool suggestion = !string.IsNullOrWhiteSpace(token) &&
-                                  string.Equals(token, session[SuggestedProperty], StringComparison.Ordinal);
-                if (!string.IsNullOrWhiteSpace(token))
+                SettingsFileRead file = ReadSettingsFile();
+                bool isUpgrade = IsUpgrade(session);
+                SessionProperties properties = new SessionProperties(session);
+                SettingsHandoff.Apply(
+                    properties,
+                    file.State == SettingsFileState.Protected ? null : file.Json,
+                    file.State == SettingsFileState.Protected,
+                    isUpgrade,
+                    IsInstalled(session));
+                if (!string.IsNullOrEmpty(session[ErrorProperty]))
                 {
-                    token = token.Trim();
-                    string tokenError = ListenSettings.ValidateToken(token);
-                    if (session[AuthModeProperty] == ListenSettings.AuthToken && tokenError != null)
-                    {
-                        throw new ArgumentException(tokenError);
-                    }
+                    return ActionResult.Success;
                 }
 
-                string portText = session[PortProperty];
-                if (string.IsNullOrWhiteSpace(portText))
-                {
-                    portText = ListenSettings.DefaultPort.ToString();
-                }
-
-                ResolvedSettings resolved = ListenSettings.Resolve(
-                    session[ListenModeProperty],
-                    session[AuthModeProperty],
-                    portText,
-                    token,
-                    existing,
-                    suggestion,
-                    IsUpgrade(session));
-                Publish(session, resolved);
                 bool accessExplicit = AccessIsExplicit(session);
                 PublishRoots(
                     session,
                     RootSettings.Resolve(
                         session[RootsModeProperty],
                         session[RootsAccessProperty],
-                        RootSettings.ReadExisting(TryReadSettingsFile()),
-                        IsUpgrade(session),
+                        RootSettings.ReadExisting(file.Json),
+                        isUpgrade,
                         accessExplicit),
                     accessExplicit);
+                session.Log(SettingsHandoff.Describe(properties));
             }
             catch (ArgumentException ex)
             {
@@ -232,18 +213,17 @@ namespace Vestigo.Installer.Actions
         {
             try
             {
+                Dictionary<string, string> values = SettingsHandoff.Prepare(
+                    new SessionProperties(session),
+                    IsUpgrade(session),
+                    IsInstalled(session),
+                    ModuleSelection.Serialize(ReadFeatureStates(session)));
                 CustomActionData data = new CustomActionData();
-                data["ListenMode"] = session[ListenModeProperty];
-                data["AuthMode"] = session[AuthModeProperty];
-                data["Port"] = session[PortProperty];
-                data["Token"] = session[TokenProperty];
-                bool suggestion = !string.IsNullOrWhiteSpace(session[SuggestedProperty]) &&
-                                  string.Equals(session[TokenProperty], session[SuggestedProperty], StringComparison.Ordinal);
-                data["TokenIsSuggestion"] = suggestion ? "1" : "0";
-                data["RootsMode"] = session[RootsModeProperty];
-                data["RootsAccess"] = session[RootsAccessProperty];
-                data["RootsAccessExplicit"] = AccessIsExplicit(session) ? "1" : "0";
-                data["Modules"] = ModuleSelection.Serialize(ReadFeatureStates(session));
+                foreach (KeyValuePair<string, string> pair in values)
+                {
+                    data[pair.Key] = pair.Value ?? string.Empty;
+                }
+
                 session[WriteDataProperty] = data.ToString();
                 return ActionResult.Success;
             }
@@ -257,7 +237,8 @@ namespace Vestigo.Installer.Actions
         /// <summary>
         ///     Deferred, elevated, before StartServices. Merges Vestigo:ListenAddress, ListenPort, ApiTokens,
         ///     VolumeRoots, VolumeRootAccess, Modules, Software:AllowUninstall, ScheduledTasks:AllowChanges, Audio:AllowSetDefault,
-        ///     System:AllowBootConfigurationChanges, System:AllowUacChanges, and Desktop:AllowScreenshots into the ProgramData
+        ///     System:AllowBootConfigurationChanges, System:AllowUacChanges, System:AllowReboot,
+        ///     System:AllowAutoLogonChanges, System:AllowInteractiveLogon, and Desktop:AllowScreenshots into the ProgramData
         ///     appsettings.json, keeping every other key, as UTF-8 without BOM readable only by SYSTEM and Administrators.
         /// </summary>
         [CustomAction]
@@ -271,31 +252,26 @@ namespace Vestigo.Installer.Actions
                 string path = SettingsFilePath();
                 string current = File.Exists(path) ? File.ReadAllText(path, Encoding.UTF8) : null;
                 ExistingSettings existing = ListenSettings.ReadExisting(current);
-                ResolvedSettings resolved = ListenSettings.Resolve(
-                    data["ListenMode"],
-                    data["AuthMode"],
-                    data["Port"],
-                    data["Token"],
-                    existing,
-                    data["TokenIsSuggestion"] == "1");
+                ResolvedSettings resolved = SettingsHandoff.ResolveWrite(ReadActionData(data), existing);
                 IDictionary<string, bool> modules = ModuleSelection.Parse(data["Modules"]);
                 ResolvedRootSettings roots = RootSettings.Resolve(
                     data["RootsMode"],
                     data["RootsAccess"],
                     RootSettings.ReadExisting(current),
                     accessIsExplicit: data["RootsAccessExplicit"] == "1");
+                ResolvedTlsSettings tls = SettingsHandoff.ResolveTlsWrite(ReadActionData(data), TlsSettings.ReadExisting(current));
 
                 string merged;
                 try
                 {
-                    merged = ListenSettings.Merge(current, resolved, modules, roots);
+                    merged = ListenSettings.Merge(current, resolved, modules, roots, tls);
                 }
                 catch (FormatException ex)
                 {
                     string backup = path + ".bak-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
                     session.Log("Existing settings file is not valid JSON (" + ex.Message + "). Keeping it as " + backup + ".");
                     WriteSecureFile(backup, File.ReadAllBytes(path));
-                    merged = ListenSettings.Merge(null, resolved, modules, roots);
+                    merged = ListenSettings.Merge(null, resolved, modules, roots, tls);
                 }
 
                 string temp = path + ".tmp";
@@ -308,7 +284,22 @@ namespace Vestigo.Installer.Actions
                 File.Move(temp, path);
                 SecureFile(path);
                 session.Log("Wrote Vestigo settings to " + path + " (listen=" + resolved.ListenMode + ", auth=" + resolved.AuthMode +
-                            ", port=" + resolved.Port + ", roots=" + roots.Mode + ", access=" + roots.Access + ").");
+                            ", port=" + resolved.Port + ", tls=" + (tls.Keep ? "keep" : tls.Mode) + ", roots=" + roots.Mode + ", access=" + roots.Access + ").");
+                try
+                {
+                    using (WindowsFirewallRuleStore store = new WindowsFirewallRuleStore())
+                    {
+                        if (SaveFirewallRollback(store, session))
+                        {
+                            FirewallRuleSync.Sync(resolved, store, message => session.Log(message));
+                        }
+                    }
+                }
+                catch (Exception firewallEx)
+                {
+                    session.Log("Could not update the Windows Firewall rule: " + FirewallRuleSync.FormatError(firewallEx));
+                }
+
                 return ActionResult.Success;
             }
             catch (Exception ex)
@@ -319,9 +310,175 @@ namespace Vestigo.Installer.Actions
         }
 
         /// <summary>
+        ///     Deferred, elevated, before RemoveFiles on a real uninstall. Major upgrade skips this and lets the new product's
+        ///     settings write recreate the rule from the preserved listen address and port. Failure is logged and does not
+        ///     block uninstall.
+        /// </summary>
+        [CustomAction]
+        public static ActionResult VestigoRemoveFirewallRule(Session session)
+        {
+            try
+            {
+                using (WindowsFirewallRuleStore store = new WindowsFirewallRuleStore())
+                {
+                    if (SaveFirewallRollback(store, session))
+                    {
+                        FirewallRuleSync.Remove(store, message => session.Log(message));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                session.Log("Could not remove the Windows Firewall rule: " + FirewallRuleSync.FormatError(ex));
+            }
+
+            return ActionResult.Success;
+        }
+
+        /// <summary>
+        ///     Rollback, elevated. Restores the firewall rules recorded immediately before the install or uninstall change.
+        ///     A missing snapshot means this transaction did not change the rule.
+        /// </summary>
+        [CustomAction]
+        public static ActionResult VestigoRollbackFirewallRule(Session session)
+        {
+            try
+            {
+                string path = FirewallRollbackPath();
+                if (!File.Exists(path))
+                {
+                    session.Log("No firewall rollback snapshot.");
+                    return ActionResult.Success;
+                }
+
+                string text = File.ReadAllText(path, Encoding.UTF8);
+                using (WindowsFirewallRuleStore store = new WindowsFirewallRuleStore())
+                {
+                    FirewallRuleSync.Restore(FirewallRuleSync.Deserialize(text), store, message => session.Log(message));
+                }
+
+                File.Delete(path);
+            }
+            catch (Exception ex)
+            {
+                session.Log("Could not restore the Windows Firewall rule: " + FirewallRuleSync.FormatError(ex));
+            }
+
+            return ActionResult.Success;
+        }
+
+        /// <summary>Commit, elevated. Drops the firewall rollback snapshot after the transaction succeeds.</summary>
+        [CustomAction]
+        public static ActionResult VestigoCommitFirewallRule(Session session)
+        {
+            try
+            {
+                string path = FirewallRollbackPath();
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch (Exception ex)
+            {
+                session.Log("Could not delete the firewall rollback snapshot: " + ex.GetType().Name + ": " + ex.Message);
+            }
+
+            return ActionResult.Success;
+        }
+
+        /// <summary>
+        ///     Immediate. Packs INSTALLDIR and whether this is a major-upgrade removal for the deferred Credential Provider actions.
+        /// </summary>
+        [CustomAction]
+        public static ActionResult VestigoPrepareCredentialProvider(Session session)
+        {
+            try
+            {
+                CustomActionData data = new CustomActionData();
+                data["InstallDir"] = session["INSTALLDIR"];
+                data["Upgrading"] = string.IsNullOrWhiteSpace(session["UPGRADINGPRODUCTCODE"]) ? "0" : "1";
+                string packed = data.ToString();
+                session[DeployCredentialProviderProperty] = packed;
+                session[RemoveCredentialProviderProperty] = packed;
+                return ActionResult.Success;
+            }
+            catch (Exception ex)
+            {
+                session.Log("Could not prepare Credential Provider action: " + ex.GetType().Name + ": " + ex.Message);
+                return ActionResult.Failure;
+            }
+        }
+
+        /// <summary>
+        ///     Deferred. Copies the staged Credential Provider to a hash-suffixed live path and updates InprocServer32.
+        ///     An unchanged hash leaves a LogonUI-mapped DLL untouched so upgrades stay reboot-free.
+        /// </summary>
+        [CustomAction]
+        public static ActionResult VestigoDeployCredentialProvider(Session session)
+        {
+            try
+            {
+                CustomActionData data = session.CustomActionData;
+                string installDir = data["InstallDir"];
+                WindowsCredentialProviderStore store = new WindowsCredentialProviderStore();
+                CredentialProviderDeployResult result = CredentialProviderDeployment.Deploy(installDir, store);
+                session.Log("Credential Provider deploy " + result.Action + " live=" + result.LivePath +
+                            " registration=" + result.RegistrationUpdated +
+                            " leftover=" + result.LeftoverLocked.Count);
+                return ActionResult.Success;
+            }
+            catch (Exception ex)
+            {
+                session.Log("Could not deploy Credential Provider: " + ex.GetType().Name + ": " + ex.Message);
+                return ActionResult.Failure;
+            }
+        }
+
+        /// <summary>
+        ///     Deferred. Unregisters the Credential Provider and best-effort deletes live DLLs. Skipped during a major upgrade.
+        ///     A locked live file is scheduled for deletion at the next reboot without forcing one.
+        /// </summary>
+        [CustomAction]
+        public static ActionResult VestigoRemoveCredentialProvider(Session session)
+        {
+            try
+            {
+                CustomActionData data = session.CustomActionData;
+                string installDir = data["InstallDir"];
+                bool upgrading = data["Upgrading"] == "1";
+                WindowsCredentialProviderStore store = new WindowsCredentialProviderStore();
+                CredentialProviderDeployResult result = CredentialProviderDeployment.Remove(installDir, upgrading, store);
+                foreach (string leftover in result.LeftoverLocked)
+                {
+                    if (MoveFileEx(leftover, null, MoveFileDelayUntilReboot))
+                    {
+                        session.Log("Scheduled locked Credential Provider DLL for delete on reboot: " + leftover);
+                    }
+                    else
+                    {
+                        session.Log("Could not schedule delete for locked Credential Provider DLL: " + leftover);
+                    }
+                }
+
+                session.Log("Credential Provider remove " + result.Action + " leftover=" + result.LeftoverLocked.Count);
+                return ActionResult.Success;
+            }
+            catch (Exception ex)
+            {
+                session.Log("Could not remove Credential Provider: " + ex.GetType().Name + ": " + ex.Message);
+                return ActionResult.Failure;
+            }
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool MoveFileEx(string existingFileName, string newFileName, int flags);
+
+        /// <summary>
         ///     A module is enabled when its feature will be installed locally; when the request state is unknown the
         ///     current state decides (repair and modify keep untouched features as they are). DesktopScreenshots is
         ///     omitted when it is a new, unselected feature so an unelevated upgrade does not write AllowScreenshots=false.
+        ///     A VESTIGO_MOD_* property that was supplied as 0 is an explicit removal even when the request stays Absent.
         /// </summary>
         private static IDictionary<string, bool> ReadFeatureStates(Session session)
         {
@@ -332,10 +489,17 @@ namespace Vestigo.Installer.Actions
                 {
                     FeatureInfo feature = session.Features[module.Name];
                     InstallState request = feature.RequestState;
-                    bool requestIsExplicit = request != InstallState.Unknown &&
+                    bool currentlyInstalled = feature.CurrentState == InstallState.Local;
+                    string propertyValue = session[module.PropertyName];
+                    bool requestStateKnown = request != InstallState.Unknown &&
                                              request != InstallState.Default &&
                                              request != InstallState.NotUsed;
-                    bool currentlyInstalled = feature.CurrentState == InstallState.Local;
+                    // Supplied includes "0". An unknown request still falls back to the installed state.
+                    bool requestIsExplicit = requestStateKnown &&
+                                             ModuleSelection.IsExplicitFeatureRequest(
+                                                 currentlyInstalled,
+                                                 request == InstallState.Absent,
+                                                 !string.IsNullOrEmpty(propertyValue) ? propertyValue : null);
                     if (!ModuleSelection.ShouldWriteFeatureState(module.Name, requestIsExplicit, currentlyInstalled))
                     {
                         continue;
@@ -357,18 +521,78 @@ namespace Vestigo.Installer.Actions
             return states;
         }
 
+        private static string FirewallRollbackPath()
+        {
+            return Path.Combine(Path.GetTempPath(), "Vestigo-firewall-rule-rollback.txt");
+        }
+
+        /// <summary>
+        ///     Records the current Vestigo firewall rules before changing them. A failed write deletes a stale snapshot so a
+        ///     later rollback cannot restore the wrong rule. Returns false, without changing anything, when the existing rules
+        ///     could not be fully enumerated: a partial snapshot would make a rollback drop the rules it missed.
+        /// </summary>
+        private static bool SaveFirewallRollback(IFirewallRuleStore store, Session session)
+        {
+            string path = FirewallRollbackPath();
+            try
+            {
+                IReadOnlyList<FirewallRuleRecord> rules = FirewallRuleSync.FindWithRetry(store, FirewallRuleSync.RuleName, out bool complete);
+                if (!complete)
+                {
+                    DeleteStaleSnapshot(path, session);
+                    session.Log("The Vestigo firewall rules could not be fully enumerated, so no rollback snapshot was recorded and the " +
+                                "rule is left unchanged; repair the installation to retry.");
+                    return false;
+                }
+
+                File.WriteAllText(path, FirewallRuleSync.Serialize(rules), new UTF8Encoding(false));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                session.Log("Could not record the firewall rule for rollback: " + ex.GetType().Name + ": " + ex.Message);
+                DeleteStaleSnapshot(path, session);
+            }
+
+            return true;
+        }
+
+        private static void DeleteStaleSnapshot(string path, Session session)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch (Exception deleteEx)
+            {
+                session.Log("Could not delete a stale firewall rollback snapshot: " + deleteEx.GetType().Name + ": " + deleteEx.Message);
+            }
+        }
+
         /// <summary>True when FindRelatedProducts flagged an older version (set before AppSearch in both sequences).</summary>
         private static bool IsUpgrade(Session session)
         {
             return !string.IsNullOrWhiteSpace(session["WIX_UPGRADE_DETECTED"]);
         }
 
-        private static void Publish(Session session, ResolvedSettings resolved)
+        /// <summary>Set to the product code when this product is already installed (repair and modify).</summary>
+        private static bool IsInstalled(Session session)
         {
-            session[ListenModeProperty] = resolved.ListenMode;
-            session[AuthModeProperty] = resolved.AuthMode;
-            session[PortProperty] = resolved.Port.ToString();
-            session[TokenProperty] = resolved.Token;
+            return !string.IsNullOrWhiteSpace(session["Installed"]);
+        }
+
+        private static Dictionary<string, string> ReadActionData(CustomActionData data)
+        {
+            Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string key in SettingsHandoff.WriteDataKeys)
+            {
+                map[key] = data[key];
+            }
+
+            return map;
         }
 
         private static void PublishRoots(Session session, ResolvedRootSettings roots, bool accessExplicit)
@@ -385,15 +609,7 @@ namespace Vestigo.Installer.Actions
 
         private static bool AccessIsExplicit(Session session)
         {
-            if (session[RootsAccessExplicitProperty] == "1")
-            {
-                return true;
-            }
-
-            string current = session[RootsAccessProperty];
-            string prefill = session[RootsAccessPrefillProperty];
-            return !string.IsNullOrWhiteSpace(prefill) &&
-                   !string.Equals(current, prefill, StringComparison.OrdinalIgnoreCase);
+            return SettingsHandoff.AccessIsExplicit(new SessionProperties(session));
         }
 
         private static string SettingsFilePath()
@@ -405,18 +621,62 @@ namespace Vestigo.Installer.Actions
                 "appsettings.json");
         }
 
-        /// <summary>Returns the file text, or null when it is missing or not readable by this (possibly non-elevated) process.</summary>
-        private static string TryReadSettingsFile()
+        /// <summary>
+        ///     Distinguishes a missing settings file from one that exists but cannot be read before elevation.
+        ///     <see cref="File.Exists" /> is not used: it returns false on <c>ERROR_ACCESS_DENIED</c>.
+        /// </summary>
+        private static SettingsFileRead ReadSettingsFile()
         {
+            string path = SettingsFilePath();
             try
             {
-                string path = SettingsFilePath();
-                return File.Exists(path) ? File.ReadAllText(path, Encoding.UTF8) : null;
+                return new SettingsFileRead(SettingsFileState.Found, File.ReadAllText(path, Encoding.UTF8));
             }
-            catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException)
+            catch (UnauthorizedAccessException)
             {
-                return null;
+                return SettingsFileRead.Protected;
             }
+            catch (Exception ex) when (ex is FileNotFoundException || ex is DirectoryNotFoundException)
+            {
+                return SettingsFileRead.Missing;
+            }
+            catch (IOException)
+            {
+                try
+                {
+                    string directory = Path.GetDirectoryName(path);
+                    return !string.IsNullOrEmpty(directory) && Directory.Exists(directory)
+                        ? SettingsFileRead.Protected
+                        : SettingsFileRead.Missing;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    return SettingsFileRead.Protected;
+                }
+            }
+        }
+
+        private enum SettingsFileState
+        {
+            Missing,
+            Protected,
+            Found
+        }
+
+        private sealed class SettingsFileRead
+        {
+            public static readonly SettingsFileRead Missing = new SettingsFileRead(SettingsFileState.Missing, null);
+            public static readonly SettingsFileRead Protected = new SettingsFileRead(SettingsFileState.Protected, null);
+
+            public SettingsFileRead(SettingsFileState state, string json)
+            {
+                State = state;
+                Json = json;
+            }
+
+            public SettingsFileState State { get; }
+
+            public string Json { get; }
         }
 
         /// <summary>Creates the file with the restricted ACL already applied, so the token is never readable by others.</summary>
@@ -441,8 +701,10 @@ namespace Vestigo.Installer.Actions
         }
 
         /// <summary>
-        ///     Creates (or re-secures on upgrade) the ProgramData state tree (settings, logs, spool, symcache, traces)
-        ///     with a protected SYSTEM + Administrators DACL and fails the install when a component is a reparse point.
+        ///     Creates (or re-secures on upgrade) the ProgramData state tree (settings, logs, spool, symcache, traces,
+        ///     tls, and spool\helper) with a protected SYSTEM + Administrators DACL and fails the install when a component is
+        ///     a reparse point. A stale spool\helper with an untrusted owner or ACL is replaced only when it holds nothing
+        ///     but Vestigo's per-run scratch files; otherwise the install fails naming the path and reason.
         ///     The company folder's ACL is always reset; an untrusted owner is logged and replaced. Other Nefarius
         ///     products' subfolders are left alone.
         /// </summary>
@@ -458,7 +720,8 @@ namespace Vestigo.Installer.Actions
                 Path.Combine(product, "logs"),
                 Path.Combine(product, "spool"),
                 Path.Combine(product, "symcache"),
-                Path.Combine(product, "traces")
+                Path.Combine(product, "traces"),
+                Path.Combine(product, "tls")
             };
 
             foreach (string existing in new[] { company }.Concat(managed))
@@ -468,6 +731,13 @@ namespace Vestigo.Installer.Actions
                     throw new InvalidOperationException("'" + existing + "' is a reparse point; refusing to use it for Vestigo state.");
                 }
             }
+
+            // Before any ACL below is rewritten: SetAccessControl on a parent propagates to unprotected children, which
+            // would hand a stale spool\helper (untrusted owner, inherited ACL) trust it has not earned. Refusals carry
+            // the exact path and reason and fail the install before the service starts.
+            string spool = Path.Combine(product, "spool");
+            WindowsHelperDirectoryStore helperStore = new WindowsHelperDirectoryStore(session.Log);
+            HelperDirectoryState helperState = HelperDirectoryProvisioning.Prepare(spool, helperStore);
 
             SecurityIdentifier administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
             SecurityIdentifier system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
@@ -500,6 +770,8 @@ namespace Vestigo.Installer.Actions
                     info.SetAccessControl(security);
                 }
             }
+
+            HelperDirectoryProvisioning.Complete(spool, helperStore, helperState);
 
             session.Log("Secured Vestigo state directories under " + product + ".");
         }
@@ -551,6 +823,150 @@ namespace Vestigo.Installer.Actions
                 FileSystemRights.FullControl,
                 AccessControlType.Allow));
             return security;
+        }
+
+        private sealed class WindowsCredentialProviderStore : ICredentialProviderStore
+        {
+            public bool Exists(string path)
+            {
+                return File.Exists(path) || Directory.Exists(path);
+            }
+
+            public bool IsReparsePoint(string path)
+            {
+                if (File.Exists(path))
+                {
+                    return (File.GetAttributes(path) & System.IO.FileAttributes.ReparsePoint) != 0;
+                }
+
+                if (Directory.Exists(path))
+                {
+                    return (new DirectoryInfo(path).Attributes & System.IO.FileAttributes.ReparsePoint) != 0;
+                }
+
+                return false;
+            }
+
+            public byte[] ReadAllBytes(string path)
+            {
+                return File.ReadAllBytes(path);
+            }
+
+            public void CreateDirectory(string path)
+            {
+                Directory.CreateDirectory(path);
+            }
+
+            public void WriteAllBytes(string path, byte[] content)
+            {
+                File.WriteAllBytes(path, content);
+                FileInfo info = new FileInfo(path);
+                info.SetAccessControl(RestrictedSecurity());
+            }
+
+            public bool TryDelete(string path)
+            {
+                try
+                {
+                    if (File.Exists(path))
+                    {
+                        File.Delete(path);
+                    }
+
+                    return true;
+                }
+                catch (IOException)
+                {
+                    return false;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    return false;
+                }
+            }
+
+            public IReadOnlyList<string> EnumerateFiles(string directory, string pattern)
+            {
+                if (!Directory.Exists(directory))
+                {
+                    return Array.Empty<string>();
+                }
+
+                return Directory.GetFiles(directory, pattern);
+            }
+
+            public string ReadInprocServer32()
+            {
+                using (RegistryKey machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (RegistryKey key = machine.OpenSubKey(CredentialProviderDeployment.InprocServer32Key, false))
+                {
+                    object value = key == null ? null : key.GetValue(null);
+                    string path = value as string;
+                    return string.IsNullOrWhiteSpace(path) ? null : path;
+                }
+            }
+
+            public void WriteRegistration(string dllPath)
+            {
+                using (RegistryKey machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                {
+                    using (RegistryKey clsid = machine.CreateSubKey(CredentialProviderDeployment.ClassesClsidKey))
+                    {
+                        clsid.SetValue(null, "Vestigo Credential Provider", RegistryValueKind.String);
+                    }
+
+                    using (RegistryKey inproc = machine.CreateSubKey(CredentialProviderDeployment.InprocServer32Key))
+                    {
+                        inproc.SetValue(null, dllPath, RegistryValueKind.String);
+                        inproc.SetValue("ThreadingModel", "Apartment", RegistryValueKind.String);
+                    }
+
+                    using (RegistryKey provider = machine.CreateSubKey(CredentialProviderDeployment.CredentialProvidersKey))
+                    {
+                        provider.SetValue(null, "Vestigo Credential Provider", RegistryValueKind.String);
+                    }
+                }
+            }
+
+            public void DeleteRegistration()
+            {
+                using (RegistryKey machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                {
+                    TryDeleteSubKey(machine, CredentialProviderDeployment.ClassesClsidKey);
+                    TryDeleteSubKey(machine, CredentialProviderDeployment.CredentialProvidersKey);
+                }
+            }
+
+            private static void TryDeleteSubKey(RegistryKey machine, string path)
+            {
+                try
+                {
+                    machine.DeleteSubKeyTree(path);
+                }
+                catch (ArgumentException)
+                {
+                }
+            }
+        }
+
+        private sealed class SessionProperties : IInstallerProperties
+        {
+            private readonly Session _session;
+
+            public SessionProperties(Session session)
+            {
+                _session = session;
+            }
+
+            public string Get(string name)
+            {
+                return _session[name] ?? string.Empty;
+            }
+
+            public void Set(string name, string value)
+            {
+                _session[name] = value ?? string.Empty;
+            }
         }
     }
 }

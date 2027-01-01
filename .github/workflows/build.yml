@@ -54,6 +54,9 @@ jobs:
             'tests/Vestigo.Server.Tests/Vestigo.Server.Tests.csproj'
             'installer/Vestigo.Installer.csproj'
             'installer/Vestigo.Installer.Actions/Vestigo.Installer.Actions.csproj'
+            'input-helper/Vestigo.InputHelper.csproj'
+            'client/Vestigo.Connect/Vestigo.Connect.csproj'
+            'tests/Vestigo.Connect.Tests/Vestigo.Connect.Tests.csproj'
             'build/_build.csproj'
           )
           foreach ($project in $projects) {
@@ -69,8 +72,11 @@ jobs:
             build/packages.lock.json
             installer/packages.lock.json
             installer/Vestigo.Installer.Actions/packages.lock.json
+            input-helper/packages.lock.json
+            client/Vestigo.Connect/packages.lock.json
             server/packages.lock.json
             tests/Vestigo.Server.Tests/packages.lock.json
+            tests/Vestigo.Connect.Tests/packages.lock.json
           if-no-files-found: error
           retention-days: 1
 
@@ -94,8 +100,11 @@ jobs:
             --lockfile=build/packages.lock.json \
             --lockfile=installer/packages.lock.json \
             --lockfile=installer/Vestigo.Installer.Actions/packages.lock.json \
+            --lockfile=input-helper/packages.lock.json \
+            --lockfile=client/Vestigo.Connect/packages.lock.json \
             --lockfile=server/packages.lock.json \
-            --lockfile=tests/Vestigo.Server.Tests/packages.lock.json
+            --lockfile=tests/Vestigo.Server.Tests/packages.lock.json \
+            --lockfile=tests/Vestigo.Connect.Tests/packages.lock.json
 
   build:
     # Vestigo is Windows-only (SCM, registry, Win32 path rules), so tests must run on Windows.
@@ -111,17 +120,87 @@ jobs:
           dotnet-version: 10.0.x
 
       - name: Test
+        timeout-minutes: 15
         run: dotnet test -c Release --filter-not-trait "Category=WindowsElevated"
+
+      - name: Verify net48 custom-action package
+        shell: powershell
+        run: .\tests\Verify-InstallerCustomAction.ps1 -Configuration Release
 
       # Build once: the payload staged here is the only input the installer job consumes.
       - name: Fallout publish and stage installer payload
-        run: .\build.ps1 PublishLocal PrepareUpdater PrepareNefcon PrepareDebugView PrepareRipgrep
+        run: .\build.ps1 PublishLocal PublishInputHelper PrepareUpdater PrepareNefcon PrepareDebugView PrepareRipgrep BuildCredentialProvider
 
       - name: Upload publish payload
         uses: actions/upload-artifact@v7
         with:
           name: vestigo-publish-x64
           path: publish-x64/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-connect:
+    needs: [build, security, osv]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+            binary: vestigo-connect.exe
+          - os: ubuntu-latest
+            rid: linux-x64
+            binary: vestigo-connect
+          - os: macos-latest
+            rid: osx-arm64
+            binary: vestigo-connect
+    runs-on: ${{ matrix.os }}
+    env:
+      SIGN_RELAY_SERVER: ${{ vars.SIGN_RELAY_SERVER }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install Linux AOT prerequisites
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+
+      - name: Publish vestigo-connect
+        run: dotnet publish client/Vestigo.Connect/Vestigo.Connect.csproj -c Release -r ${{ matrix.rid }} --self-contained -p:PublishAot=true -p:StripSymbols=true -p:DebugType=none -o publish-connect/${{ matrix.rid }}
+
+      - name: Sign win-x64
+        if: success() && matrix.rid == 'win-x64' && startsWith(github.ref, 'refs/tags/v')
+        uses: nefarius/SignRelay@31a8d34f0d7da6e44e9c4a794b0f51e0f5f2e8fd
+        with:
+          server: ${{ env.SIGN_RELAY_SERVER }}
+          token: ${{ secrets.SIGN_RELAY_CI_TOKEN }}
+          in-place: true
+          files: publish-connect/${{ matrix.rid }}/${{ matrix.binary }}
+
+      - name: Archive Windows
+        if: matrix.rid == 'win-x64'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -LiteralPath "publish-connect/${{ matrix.rid }}/${{ matrix.binary }}" -DestinationPath "dist/vestigo-connect-${{ matrix.rid }}.zip"
+
+      - name: Archive Unix
+        if: matrix.rid != 'win-x64'
+        run: |
+          mkdir -p dist
+          tar -C publish-connect/${{ matrix.rid }} -czf dist/vestigo-connect-${{ matrix.rid }}.tar.gz ${{ matrix.binary }}
+
+      - name: Upload vestigo-connect
+        uses: actions/upload-artifact@v7
+        with:
+          name: vestigo-connect-${{ matrix.rid }}
+          path: dist/vestigo-connect-${{ matrix.rid }}.*
           if-no-files-found: error
           retention-days: 3
 
@@ -147,7 +226,6 @@ jobs:
         run: |
           dotnet tool install --global wix --version 5.0.2
           wix extension add -g WixToolset.UI.wixext/5.0.2
-          wix extension add -g WixToolset.Firewall.wixext/5.0.2
           wix extension add -g WixToolset.Netfx.wixext/5.0.2
           wix extension add -g WixToolset.Util.wixext/5.0.2
 
@@ -181,6 +259,8 @@ jobs:
             'publish-x64\tools\nefconc.exe'
             'publish-x64\tools\DebugViewConsole.exe'
             'publish-x64\tools\rg.exe'
+            'publish-x64\credential-provider\Vestigo.CredentialProvider.dll'
+            'publish-x64\input-helper\Vestigo.InputHelper.exe'
           )
           foreach ($file in $files) {
             if (-not (Test-Path -LiteralPath $file)) { throw "File not found in downloaded payload: $file" }
@@ -188,7 +268,7 @@ jobs:
 
       - name: Fallout BuildInstaller
         if: ${{ success() && !startsWith(github.ref, 'refs/tags/v') }}
-        run: .\build.ps1 BuildInstaller --skip PublishLocal PrepareUpdater PrepareNefcon PrepareDebugView PrepareRipgrep
+        run: .\build.ps1 BuildInstaller --skip PublishLocal PublishInputHelper PrepareUpdater PrepareNefcon PrepareDebugView PrepareRipgrep BuildCredentialProvider
 
       - name: Assert assemblies are unsigned
         if: success() && startsWith(github.ref, 'refs/tags/v')
@@ -198,6 +278,8 @@ jobs:
           $files = @(
             'publish-x64\server\Vestigo.exe'
             'publish-x64\server\Vestigo.dll'
+            'publish-x64\credential-provider\Vestigo.CredentialProvider.dll'
+            'publish-x64\input-helper\Vestigo.InputHelper.exe'
           )
           foreach ($file in $files) {
             if (-not (Test-Path -LiteralPath $file)) { throw "File not found: $file" }
@@ -217,6 +299,8 @@ jobs:
           files: |
             publish-x64/server/Vestigo.exe
             publish-x64/server/Vestigo.dll
+            publish-x64/credential-provider/Vestigo.CredentialProvider.dll
+            publish-x64/input-helper/Vestigo.InputHelper.exe
 
       - name: Verify signed assemblies
         if: success() && startsWith(github.ref, 'refs/tags/v')
@@ -226,6 +310,8 @@ jobs:
           $files = @(
             'publish-x64\server\Vestigo.exe'
             'publish-x64\server\Vestigo.dll'
+            'publish-x64\credential-provider\Vestigo.CredentialProvider.dll'
+            'publish-x64\input-helper\Vestigo.InputHelper.exe'
           )
           foreach ($file in $files) {
             $sig = Get-AuthenticodeSignature -LiteralPath $file
@@ -236,7 +322,7 @@ jobs:
 
       - name: Build signed MSI
         if: success() && startsWith(github.ref, 'refs/tags/v')
-        run: .\build.ps1 BuildInstaller --skip PublishLocal PrepareUpdater PrepareNefcon PrepareDebugView PrepareRipgrep
+        run: .\build.ps1 BuildInstaller --skip PublishLocal PublishInputHelper PrepareUpdater PrepareNefcon PrepareDebugView PrepareRipgrep BuildCredentialProvider
 
       - name: Resolve versioned MSI
         if: success() && startsWith(github.ref, 'refs/tags/v')
@@ -296,13 +382,17 @@ jobs:
         env:
           MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
           VESTIGO_MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          VESTIGO_RELEASE_URL: https://github.com/nefarius/Vestigo/releases/tag/${{ github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:VESTIGO_RELEASE_URL)) {
+            throw 'VESTIGO_RELEASE_URL is required.'
+          }
           $keyPath = Join-Path $env:RUNNER_TEMP 'vestigo-minisign.key'
           try {
             [System.IO.File]::WriteAllText($keyPath, $env:MINISIGN_PRIVATE_KEY)
             $env:VESTIGO_MINISIGN_KEY = $keyPath
-            .\build.ps1 PublishUpdateManifest --manifest-version ${{ github.run_id }}
+            .\build.ps1 PublishUpdateManifest --manifest-version ${{ github.run_id }} --release-url "$env:VESTIGO_RELEASE_URL"
           }
           finally {
             if (Test-Path -LiteralPath $keyPath) {
@@ -335,8 +425,33 @@ jobs:
             publish-x64/installer/updates.json.minisig
           if-no-files-found: error
 
+  notify-buildbot:
+    needs: build-installer
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Wait for MSI artifact visibility
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_NAME: ${{ github.event.repository.name }}-msi
+        run: |
+          for attempt in $(seq 1 20); do
+            if gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
+              --jq '.artifacts[] | select(.expired == false) | .name' \
+              | awk -v target="$ARTIFACT_NAME" '$0 == target { found = 1 } END { exit !found }'; then
+              echo "Artifact $ARTIFACT_NAME is visible in run ${GITHUB_RUN_ID} (attempt $attempt)."
+              exit 0
+            fi
+            echo "Waiting for artifact $ARTIFACT_NAME to appear in run ${GITHUB_RUN_ID} (attempt $attempt/20)..."
+            sleep 3
+          done
+          echo "::error::Artifact $ARTIFACT_NAME did not become visible in run ${GITHUB_RUN_ID} within 60s."
+          exit 1
+
       - name: Send webhook to Buildbot
-        if: success() && startsWith(github.ref, 'refs/tags/v')
         uses: nefarius/AppVeyorArtifactsReceiver@35ce2f75ea464aec25c8e17b30d607b310942fe7
         with:
           webhook-url: ${{ secrets.WEBHOOK_URL }}
@@ -344,7 +459,7 @@ jobs:
           artifact-name: ${{ github.event.repository.name }}-msi
 
   release:
-    needs: build-installer
+    needs: [build-installer, publish-connect]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -357,6 +472,13 @@ jobs:
           name: ${{ github.event.repository.name }}-msi
           path: dist
 
+      - name: Download vestigo-connect
+        uses: actions/download-artifact@v8
+        with:
+          pattern: vestigo-connect-*
+          path: dist
+          merge-multiple: true
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -364,5 +486,8 @@ jobs:
             dist/Vestigo-v*.msi
             dist/updates.json
             dist/updates.json.minisig
+            dist/vestigo-connect-win-x64.zip
+            dist/vestigo-connect-linux-x64.tar.gz
+            dist/vestigo-connect-osx-arm64.tar.gz
           fail_on_unmatched_files: true
           generate_release_notes: true

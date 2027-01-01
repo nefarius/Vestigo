@@ -5,6 +5,8 @@ description: Test-rig workflows for a Vestigo lab PC.
 
 # QA workflows
 
+Before a run, open `http://localhost:5098/config` directly on the lab PC (adjust the port), change modules and gates, save, then confirm **Restart service**. Restart interrupts active work; reconnect at the new local URL if you changed the listener. The page exposes credentials and privileged settings to local users without a token and must never be proxied.
+
 Treat the lab PC as a remote pair of hands. The agent installs the build, puts the machine in the state the case needs, captures evidence, and pulls the files back. [Features](features.md) lists every area. [Security](security.md) says which of these stay off until you opt in.
 
 ## Install and uninstall a build
@@ -20,7 +22,7 @@ Use the Devices module when the case needs a driver stack, a filter, or a device
 
 1. `find_devices` / `get_device` to locate the instance ID.
 2. `enable_device`, `disable_device`, or `restart_device`.
-3. Install or uninstall a package with `install_driver` / `uninstall_driver` when the build under test is a driver. Reboot yourself when `rebootRequired` is true.
+3. Install or uninstall a package with `install_driver` / `uninstall_driver` when the build under test is a driver. When `rebootRequired` is true, call `reboot_machine` if `System:AllowReboot` is on, or restart the PC yourself.
 
 ## Screenshot the failure
 
@@ -29,8 +31,8 @@ Use the Devices module when the case needs a driver stack, a filter, or a device
 3. `take_screenshot` of the desktop, one display, one window, or a region. The MCP image is for the agent and may not appear in chat. Pass `share: true` and give the person the returned URL; it shows the downscaled preview once and then expires. Pass `saveTo` in a write root when the full-resolution PNG must be kept; that result includes a one-time download link when tokens are configured. Do not use `fetch_file` to export the image.
 4. `start_window_event_capture` follows one process or window. Read it with `read_window_event_capture`. A pid filter includes later windows from that process and does not include child processes. Stop it with `stop_window_event_capture`. Closing the chat does not stop it.
 5. To move a test window, set `Desktop:AllowWindowPlacement` and call `set_window_client_rect` with `savePlacement: true`. `achieved` is true only when the measured client rectangle matches. `restore_window_placement` uses the returned token.
-6. To test a display mode, set `Desktop:AllowDisplayLayoutChanges`, call `snapshot_display_layout`, then `start_display_layout_transaction` with `persistent: false`. `observe_display_layout_transaction` waits for stable geometry. `restore_display_layout_transaction` puts the original topology back. Do not disconnect and assume the layout returned; the lease does that. These tools do not create a virtual display. `get_virtual_display_backend` reports `canCreate: false`. `create_virtual_display` returns `virtual_display_backend_unavailable` and leaves the topology alone.
-7. To isolate a test app, set `Desktop:AllowDesktopSessions`, call `create_desktop_session`, then `activate_desktop_session` before `run_process` with that `desktopSessionId` and `context: interactive`. `list_windows` and `inspect_window` can use the id before activation. `take_screenshot` of the desktop, `inspect_input_state`, and `send_input` return `unsupported_on_inactive_desktop` until the session is the input desktop. `send_input` `injection.status` `submitted` means Windows accepted the events. `response.status` `observed` means a later capture changed. `restore_desktop_session` or `close_desktop_session` returns the console user to the desktop recorded at creation. `fail-if-running` refuses to close while a process launched into the session is still alive. Lease expiry, cancellation, and service restart use `terminate-owned`.
+6. To test a display mode, set `Desktop:AllowDisplayLayoutChanges`, call `snapshot_display_layout`, then `start_display_layout_transaction` with `persistent: false`. `observe_display_layout_transaction` waits for stable geometry. `restore_display_layout_transaction` puts the original topology back. Do not disconnect and assume the layout returned; the lease does that. While a managed desktop is active, pass its `desktopSessionId` to `snapshot_display_layout` and `start_display_layout_transaction`; Windows refuses display changes from any other desktop. These tools do not create a virtual display. `get_virtual_display_backend` reports `canCreate: false` and the missing Vestigo backend prerequisite. `create_virtual_display` returns `virtual_display_backend_unavailable` and leaves the topology alone. `set_window_client_rect` and `restore_window_placement` accept `desktopSessionId` for a managed desktop without activating it.
+7. To isolate a test app, set `Desktop:AllowDesktopSessions`, call `create_desktop_session`, then `activate_desktop_session` before `run_process` with that `desktopSessionId` and `context: interactive`. `list_windows` and `inspect_window` can use the id before activation. `take_screenshot` of the desktop, `inspect_input_state`, and `send_input` return `unsupported_on_inactive_desktop` until the session is the input desktop. `send_input` `injection.status` `submitted` means Windows accepted the events. `rejected` and `partial` are strict-focus stops. `injection.timing` is the helper's own submission interval. `response.status` `observed` means a later capture changed. `restore_desktop_session` or `close_desktop_session` returns the console user to the desktop recorded at creation. `fail-if-running` refuses to close while a process launched into the session is still alive. Lease expiry, cancellation, and service restart use `terminate-owned`.
 
 The lock screen and UAC secure desktop fail with `desktop_unavailable`. A console user must be logged on.
 
@@ -53,10 +55,24 @@ The lock screen and UAC secure desktop fail with `desktop_unavailable`. A consol
 
 1. Enable Desktop and Input, then set `Desktop:AllowScreenshots` and `Input:AllowInput` to true. Both are off by default.
 2. `inspect_screen` returns an annotated image, a numbered element list and a `captureId`.
-3. `send_input` with that `captureId` and an `elementId` (or `x`, `y` from the image) clicks that point. A `type` action ignores `elementId` and sends text to the focused field, so click the field first. Set `observe: true` to add the next view to the same call when that capture succeeds. When the actions ran and the capture failed, the result has `performed` and `observeError` and no new view. Read those fields before calling again, because another call repeats the actions.
+3. `send_input` with that `captureId` and an `elementId` (or `x`, `y` from the image) clicks that point. A `type` action ignores `elementId` and sends text to the focused field, so click the field first. Pass `focusWindow` from `list_windows` when the batch should start with that window. `requireFocus: true` refuses the batch unless that window is foreground immediately before each submission, including after a wait. `injection.status` `rejected` means nothing was submitted. `partial` means the batch stopped after some events and released keys or buttons it still held. `focusActual` is the window from that check. Calls on one input desktop do not overlap. `submitted` means `SendInput` accepted the events. Windows can still change focus before the call returns, and a click hits the window under the pointer. `injection.timing` gives UTC plus `QueryPerformanceCounter` ticks, as decimal strings, for the first and last accepted submission on that host. It does not include the later `observe` wait. Set `observe: true` to add the next view to the same call when that capture succeeds and the batch was not rejected. When the actions ran and the capture failed, the result has `performed` and `observeError` and no new view. Read those fields before calling again, because another call repeats the actions. `observeMode: "pixels"` skips OCR and UI Automation and reports only whether pixels changed, and `observeCropX`, `observeCropY`, `observeCropWidth` and `observeCropHeight` with `observeWindowHandle` limit both captures to a window-relative region; the crop never moves the input.
 4. `find_on_screen` locates text or an image template when the element list is not enough.
+5. For a window target, `inspect_screen` accepts `cropX`, `cropY`, `cropWidth` and `cropHeight` together, in physical pixels relative to the window. The result adds `effectiveCrop` and `windowBounds`, and a crop outside the window fails with `empty_region`. `diffAgainst` still compares two captures of the same target, area and preview scale (for example two full-desktop captures), and also accepts the same crop of the same window after it moves. Incompatible captures fail with `capture_mismatch`.
+6. A `type` action can set `inputMode` to `keys` to send virtual keys from the receiving window's keyboard layout. It fails with `unsupported_character`, `modifier_held`, `layout_changed` or `caps_lock_changed` and cannot type dead keys or IME text. Those mid-action failures are tool errors with no `injection` result, and earlier actions in the call may already have been sent.
 
 Input cannot reach a UAC prompt on the secure desktop, the lock screen, or Ctrl+Alt+Del. A prompt on the interactive desktop, used when secure-desktop prompting is off, is reachable. Elevated windows need `elevated: true`.
+
+## Close an application
+
+1. Enable Processes and Jobs, then call `close_app`. It posts `WM_CLOSE` and never kills.
+2. Read each process outcome: `exited`, `stillRunning`, or `unknown`. `unknown` means the check failed and is not success. `verificationError` and `pidReused` mean the pid may now belong to a different process.
+3. Use `kill_process` only when the case needs a forced stop.
+
+## Restart or sign in
+
+1. `reboot_machine` needs `System:AllowReboot`. Use `dryRun` first, `delaySeconds` for a countdown that `cancel_reboot` can abort, and `force` only when losing unsaved work is acceptable. An immediate restart drops your MCP session.
+2. After a restart, `get_interactive_logon_status` shows whether the console is at the logon screen or locked. With `System:AllowInteractiveLogon` and the Credential Provider registered, `request_interactive_logon` (or `request_unlock_workstation` for a locked console) returns a consent URL. Give that URL to a person to open in a desktop browser, then poll `get_logon_request`. On `logonui_not_connected`, wake the lock screen and retry. `lock_workstation` locks the console and needs only the gate.
+3. `request_autologon_enable` works the same way and needs `System:AllowAutoLogonChanges`. `get_autologon_state` reports it and `disable_autologon` removes it.
 
 ## Query event logs
 
@@ -71,6 +87,14 @@ The Security channel follows Windows ACLs for the service account.
 2. `set_default_audio_endpoint` stays off until `Audio:AllowSetDefault` is true. Use it when a case needs a specific headset or HDMI output as the default device.
 
 The service context does not see user-session audio. Per-app overrides in Settings are not changed.
+
+## Diagnose a slow VM or stuttering I/O
+
+1. Enable Performance. It needs Jobs.
+2. `get_vm_environment` and `get_storage_topology` to see hypervisor vendor, paravirt versus emulated disks, and 512e versus 4K native.
+3. `list_filesystem_minifilters` to see AV/EDR/sync filters. `list_network_filters` to see NDIS Lightweight Filters and WFP callouts. `sample_performance_counters` with preset `storage`, `overview`, `network`, or `network_rss` for queue length, disk service times, and NIC RSS imbalance.
+4. `probe_scheduler_jitter` for steal/preemption spikes while utilization looks idle.
+5. `capture_kernel_latency_summary` stays off until `Performance:AllowKernelTrace` is true. Include group `network` for per-process send/receive/retransmit counts. `record_wpr_trace` stays off until `Performance:AllowRawEtlCapture` is true. `probe_storage_latency` stays off until `Performance:AllowStorageProbes` is true and the directory is in a write root. `capture_packet_drops` stays off until `Performance:AllowPacketDropCapture` is true and returns drop-reason counts, not payloads.
 
 ## List kernel dumps
 
@@ -100,13 +124,22 @@ The service context does not see user-session audio. Per-app overrides in Settin
 
 1. Enable Diagnostics and set `Diagnostics:AllowNetworkProbes` to true.
 2. Add the host, or the host and port, to `Diagnostics:AllowedProbeDestinations`. The installer does not write that list.
-3. `test_endpoint` with `dns`, `tcp`, `tls`, or `udp`. A UDP `sent` result does not prove the peer is reachable. `stun: true` sends one STUN binding request; a missing response is not a firewall block. The probe uses Vestigo's own network context and does not capture packets.
+3. `test_endpoint` with `dns`, `tcp`, `tls`, or `udp`. A UDP `sent` result does not prove the peer is reachable. `stun: true` sends one STUN binding request; a missing response is not a firewall block. `probe_network_latency` and `probe_network_path` send ICMP or TCP samples to the same allow-list; hop addresses stay omitted unless requested. The probe uses Vestigo's own network context and does not capture packets.
 
 ## Read a registry value
 
 1. Enable Registry. It is off by default.
 2. `read_registry_value` with a path such as `HKLM\SYSTEM\CurrentControlSet\Services` and `view` `registry64`. `HKCU` means the console user.
 3. A path outside the allow list is `path_not_allowed`. Winlogon, Lsa, SAM, and SECURITY are `path_denied` even if you allow a parent. Add `HKLM\SOFTWARE\<Vendor>\<Product>` to `Registry:AllowedPrefixes` when the built-in locations are not enough. That replaces the built-in list.
+
+## Snapshot configuration files
+
+1. Enable ConfigSnapshots. It is off by default and needs Files. The files must sit in a root with both Read and Write.
+2. `create_config_snapshot` copies them byte for byte, including encoding and line endings, and records attributes and the NTFS SDDL. A missing file is stored as absent. Omit `ttlMinutes` for the 24-hour default. `list_config_snapshots` shows snapshots that have not expired.
+3. After the case changes those files, `diff_config_snapshot` reports drift: unchanged, modified, created, deleted, or metadata changed.
+4. `restore_config_snapshot` rolls the selected paths back. Pass `expectedCurrentHashes` (SHA-256, or `absent`) so an unexpected live file stays untouched unless `force` is true. `verify` re-reads bytes and permissions. `delete_config_snapshot` removes a snapshot you no longer need.
+
+Registry values are included only when Registry snapshot restore and `Registry:WriteAllowedPrefixes` allow the key. A registry symbolic link is refused. Symlinks, junctions, directories, and alternate data streams are refused. Snapshot copies are kept in the protected spool until their TTL.
 
 ## Investigate Windows Update and servicing
 
@@ -167,3 +200,9 @@ concurrency slot stays occupied until that work finishes.
 4. `start_capture` / `read_capture` or `convert_etl` for WPP. `observe_presentation` is a separate bounded read of DXGI, DWM, and DxgKrnl and returns unknown unless an event explicitly identifies the presentation mode. `get_download_url` or the ticket on a conversion result pulls the file back without pasting the API token into the client.
 
 Keep [the intro](index.md) connection steps nearby: the MSI writes the token into ProgramData, and `/` in a browser repeats the same instructions.
+
+## Plugin validation
+
+The server tests publish real plugin fixtures and exercise shared contract identity, private dependency versions, manifest and trust rejection, dependency graphs, HTTP authentication and MCP discovery/echo invocation. Service restart and MSI upgrade preservation need an elevated deployment smoke test. See the [plugin deployment checklist](https://github.com/nefarius/Vestigo/blob/master/docs/plugins.md#msi-updates-and-validation).
+
+API 1.1 tests use a separately published, fake provider plugin to verify schemas and rich content, live catalog changes, disabled modules, prefix conflicts, authenticated owner/session isolation and service disposal over the actual MCP HTTP endpoint. No Playwright backend or browser is needed for these tests. Providers must separately test their own backend leases, concurrency and cleanup.

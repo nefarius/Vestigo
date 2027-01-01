@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace Vestigo.Desktop;
 
 /// <summary>Names and decisions for managed test desktops. Callers never choose a desktop name.</summary>
@@ -16,12 +18,11 @@ public static class DesktopSessionPolicy
     public const string DefaultPath = @"winsta0\default";
 
     /// <summary>The lock screen and the UAC secure desktop both use this name on <c>WinSta0</c>.</summary>
-    public const string SecureDesktop = "Winlogon";
+    public const string SecureDesktop = SecureDesktopName.Winlogon;
 
-    public static bool IsSecure(string? name) =>
-        string.Equals(name, SecureDesktop, StringComparison.OrdinalIgnoreCase);
+    public static bool IsSecure(string? name) => SecureDesktopName.IsSecure(name);
 
-    public static bool IsOwnedName(string? name)
+    public static bool IsOwnedName([NotNullWhen(true)] string? name)
     {
         if (name is null || !name.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase))
         {
@@ -169,7 +170,8 @@ public sealed record ManagedDesktopSession(
     bool HandleHeld,
     bool DesktopRetained,
     IReadOnlyList<OwnedDesktopProcess> Processes,
-    string? LastError);
+    string? LastError,
+    string? DesktopPresence = null);
 
 /// <summary>Held across process creation so a close cannot miss the process id.</summary>
 public sealed class ManagedDesktopLease : IDisposable
@@ -217,6 +219,26 @@ public interface IManagedDesktopDirectory
         Task.FromResult(OperationResult<DesktopHelperTarget>.Fail(
             "desktop_sessions_disabled",
             "Managed desktop sessions require the Desktop module and Vestigo:Desktop:AllowDesktopSessions."));
+
+    /// <summary>
+    ///     Path of the managed desktop that is the input desktop now. A null value means the host confirmed that no managed desktop is
+    ///     the input desktop. A failed lookup is an error, not a confirmation. Never switches.
+    /// </summary>
+    Task<OperationResult<string?>> InputDesktopPathAsync(CancellationToken cancellationToken) =>
+        Task.FromResult(OperationResult<string?>.Ok(null));
+
+    /// <summary>
+    ///     Ids of managed desktops that are open or input-active, in a stable order.
+    ///     Directories that do not track sessions return an empty list.
+    /// </summary>
+    IReadOnlyList<string> ListSessionIds() => [];
+
+    /// <summary>
+    ///     Ids of managed desktops that are open or input-active and were recorded in
+    ///     <paramref name="windowsSessionId" />, in a stable order. A desktop with no recorded Windows session is omitted.
+    ///     Directories that do not track sessions return an empty list.
+    /// </summary>
+    IReadOnlyList<string> ListSessionIds(uint windowsSessionId) => [];
 }
 
 /// <summary>Used when the Desktop module is off. It cannot see or create test desktops.</summary>

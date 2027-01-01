@@ -40,8 +40,51 @@ public class UpdateFeedTests
         JsonElement cancelled = release.GetProperty("exitCode").GetProperty("messages").GetProperty("1602");
         Assert.False(cancelled.TryGetProperty("isSuccess", out JsonElement success) && success.GetBoolean());
         Assert.Equal("2026-10-12T00:00:00Z", release.GetProperty("publishedAt").GetString());
+        string summary = release.GetProperty("summary").GetString();
+        Assert.Equal(
+            UpdateFeed.DefaultSummary("1.2.3.4", "https://github.com/nefarius/Vestigo/releases/tag/v1.2.3"),
+            summary);
+        Assert.Contains("[Release notes](https://github.com/nefarius/Vestigo/releases/tag/v1.2.3)", summary, StringComparison.Ordinal);
         UpdateFeed.RequireBuildbotResources(root);
-        Assert.DoesNotContain("github.com", Encoding.UTF8.GetString(bytes), StringComparison.OrdinalIgnoreCase);
+        string json = Encoding.UTF8.GetString(bytes);
+        Assert.Equal(1, CountOf(json, "github.com"));
+        Assert.Contains("https://github.com/nefarius/Vestigo/releases/tag/v1.2.3", json, StringComparison.Ordinal);
+        Assert.DoesNotContain("github.com/nefarius/Vestigo/releases/download", json, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Manifest_AcceptsAPrereleaseTagAndRejectsOtherReleaseUrls()
+    {
+        const string prerelease = "https://github.com/nefarius/Vestigo/releases/tag/v1.2.3-beta.1";
+        using JsonDocument document = JsonDocument.Parse(UpdateFeed.CreateManifest(Sample(prerelease)));
+        Assert.Contains(
+            "[Release notes](" + prerelease + ")",
+            document.RootElement.GetProperty("releases")[0].GetProperty("summary").GetString(),
+            StringComparison.Ordinal);
+
+        string[] rejected =
+        [
+            "https://github.com/nefarius/Vestigo/releases",
+            "https://github.com/nefarius/Vestigo/releases/tag/v1.2.3/extra",
+            "https://github.com/other/Vestigo/releases/tag/v1.2.3",
+            "http://github.com/nefarius/Vestigo/releases/tag/v1.2.3",
+            "https://github.com/nefarius/Vestigo/releases/tag/v1.2.3?asset=1",
+            "https://user@github.com/nefarius/Vestigo/releases/tag/v1.2.3",
+            "https://github.com.evil/nefarius/Vestigo/releases/tag/v1.2.3",
+            "https://github.com/nefarius/Vestigo/releases/download/v1.2.3/Vestigo.msi",
+            ""
+        ];
+        foreach (string releaseUrl in rejected)
+        {
+            Assert.Throws<ArgumentException>(() => UpdateFeed.CreateManifest(Sample(releaseUrl)));
+        }
+
+        Assert.Throws<InvalidOperationException>(() => UpdateFeed.CreateManifest(Sample(
+            "https://github.com/nefarius/Vestigo/releases/tag/v1.2.3",
+            "Signed release. Also see https://evil.example/update.msi")));
+        using JsonDocument packageUrl = JsonDocument.Parse(
+            """{"downloadUrl":"https://github.com/nefarius/Vestigo/releases/tag/v1.2.3"}""");
+        Assert.Throws<InvalidOperationException>(() => UpdateFeed.RequireBuildbotResources(packageUrl.RootElement));
     }
 
     [Fact]
@@ -54,7 +97,8 @@ public class UpdateFeedTests
             ManifestVersion = 42,
             PublishedAt = DateTimeOffset.Parse("2026-10-12T00:00:00Z"),
             DownloadSize = 3_960_832,
-            Sha256 = digest.ToUpperInvariant()
+            Sha256 = digest.ToUpperInvariant(),
+            ReleaseUrl = "https://github.com/nefarius/Vestigo/releases/tag/v1.2.3"
         };
         using JsonDocument document = JsonDocument.Parse(UpdateFeed.CreateManifest(spec));
         Assert.Equal(digest, document.RootElement.GetProperty("releases")[0].GetProperty("checksum").GetProperty("checksum").GetString());
@@ -118,6 +162,9 @@ public class UpdateFeedTests
         Assert.Contains("feature.Add(updaterFeature)", installer, StringComparison.Ordinal);
         Assert.Contains("new WixSharp.File(updaterFeature, options.UpdaterExe)", installer, StringComparison.Ordinal);
         Assert.Contains("new WixSharp.File(updaterFeature, updaterConfigurationPath)", installer, StringComparison.Ordinal);
+        Assert.Contains("new WixSharp.File(feature, options.CredentialProviderDll)", installer, StringComparison.Ordinal);
+        Assert.DoesNotContain("new WixSharp.File(interactiveLogon,", installer, StringComparison.Ordinal);
+        Assert.DoesNotContain("moduleFeatures[ModuleSelection.SystemInteractiveLogon]", installer, StringComparison.Ordinal);
         Assert.Contains("new RegKey(\n                    updaterFeature,", installer, StringComparison.Ordinal);
         Assert.Contains("UpdaterRegistry.Read", installer, StringComparison.Ordinal);
         Assert.Contains("version.ToString()", installer, StringComparison.Ordinal);
@@ -131,6 +178,7 @@ public class UpdateFeedTests
             StringComparison.Ordinal);
         Assert.Equal(UpdateFeed.ManifestPublicKey, Vestigo.Updates.UpdateEndpoints.ManifestPublicKey);
         Assert.Equal(UpdateFeed.DirectoryUrl, Vestigo.Updates.UpdateEndpoints.DirectoryUrl);
+        Assert.Equal(UpdateFeed.ReleaseNotesUrlPrefix, Vestigo.Updates.UpdateEndpoints.ReleaseNotesUrlPrefix);
         Assert.Equal(UpdateFeed.RegistryKey, Vestigo.Updates.UpdateEndpoints.RegistryKey);
         Assert.Equal(UpdateFeed.UpdaterExecutable, Vestigo.Updates.UpdateEndpoints.UpdaterExecutable);
         Assert.Contains("!Updater=3 AND &Updater=2", installer, StringComparison.Ordinal);
@@ -154,13 +202,18 @@ public class UpdateFeedTests
         Assert.Contains(UpdateFeed.CurrentPackagePointerFileName, installer, StringComparison.Ordinal);
 
         string build = File.ReadAllText(Path.Combine(root, "build", "Build.cs"));
-        Assert.Contains("DependsOn(PublishLocal, PrepareUpdater, PrepareNefcon, PrepareDebugView, PrepareRipgrep)", build, StringComparison.Ordinal);
+        Assert.Contains("DependsOn(PublishLocal, PublishInputHelper, PrepareUpdater, PrepareNefcon, PrepareDebugView, PrepareRipgrep, BuildCredentialProvider)", build, StringComparison.Ordinal);
         Assert.Contains("VESTIGO_INSTALLER_NEFCON", build, StringComparison.Ordinal);
         Assert.Contains("VESTIGO_INSTALLER_NEFCON", installer, StringComparison.Ordinal);
         Assert.Contains("VESTIGO_INSTALLER_DEBUGVIEW", build, StringComparison.Ordinal);
         Assert.Contains("VESTIGO_INSTALLER_DEBUGVIEW", installer, StringComparison.Ordinal);
         Assert.Contains("VESTIGO_INSTALLER_RIPGREP", build, StringComparison.Ordinal);
         Assert.Contains("VESTIGO_INSTALLER_RIPGREP", installer, StringComparison.Ordinal);
+        Assert.Contains("VESTIGO_INSTALLER_CREDPROVIDER", build, StringComparison.Ordinal);
+        Assert.Contains("VESTIGO_INSTALLER_CREDPROVIDER", installer, StringComparison.Ordinal);
+        Assert.Contains("VESTIGO_INSTALLER_INPUTHELPER", build, StringComparison.Ordinal);
+        Assert.Contains("VESTIGO_INSTALLER_INPUTHELPER", installer, StringComparison.Ordinal);
+        Assert.Contains("Vestigo.InputHelper.exe", installer, StringComparison.Ordinal);
         Assert.Contains("ripgrep-LICENSE.txt", installer, StringComparison.Ordinal);
         Assert.Contains("nefcon-LICENSE.txt", installer, StringComparison.Ordinal);
         Assert.Contains("DebugViewPP-LICENSE.txt", installer, StringComparison.Ordinal);
@@ -197,6 +250,16 @@ public class UpdateFeedTests
         Assert.Contains("semgrep/semgrep@sha256:2e45517a85e13a9cca14a2a00df6bb48affd66b8ebfae1b0991cd57578362fb0", workflow, StringComparison.Ordinal);
         Assert.Contains("wix extension add -g WixToolset.Util.wixext/5.0.2", workflow, StringComparison.Ordinal);
         Assert.Contains("Vestigo.Installer.Actions/Vestigo.Installer.Actions.csproj", workflow, StringComparison.Ordinal);
+        Assert.Contains("input-helper/Vestigo.InputHelper.csproj", workflow, StringComparison.Ordinal);
+        Assert.Contains("input-helper/packages.lock.json", workflow, StringComparison.Ordinal);
+        Assert.Contains("client/Vestigo.Connect/Vestigo.Connect.csproj", workflow, StringComparison.Ordinal);
+        Assert.Contains("client/Vestigo.Connect/packages.lock.json", workflow, StringComparison.Ordinal);
+        Assert.Contains("tests/Vestigo.Connect.Tests/packages.lock.json", workflow, StringComparison.Ordinal);
+        Assert.Contains("publish-connect:", workflow, StringComparison.Ordinal);
+        Assert.Contains("needs: [build-installer, publish-connect]", workflow, StringComparison.Ordinal);
+        Assert.Contains("vestigo-connect-win-x64.zip", workflow, StringComparison.Ordinal);
+        Assert.Contains("publish-x64/input-helper/Vestigo.InputHelper.exe", workflow, StringComparison.Ordinal);
+        Assert.Contains("PublishInputHelper", workflow, StringComparison.Ordinal);
         Assert.Contains("installer/Vestigo.Installer.Actions/packages.lock.json", workflow, StringComparison.Ordinal);
         Assert.Contains("ghcr.io/google/osv-scanner-action@sha256:d54770fe0b09493894e76a02aaed9f51a0513fa57c5186452a755d257b0068a6", workflow, StringComparison.Ordinal);
         int verified = workflow.IndexOf("Verify signed MSI", StringComparison.Ordinal);
@@ -206,6 +269,12 @@ public class UpdateFeedTests
         Assert.True(verified >= 0 && verified < signed && signed < uploaded && uploaded < webhook);
         Assert.Contains("updates.json.minisig", workflow, StringComparison.Ordinal);
         Assert.Contains("github.run_id", workflow, StringComparison.Ordinal);
+        Assert.Contains(
+            "VESTIGO_RELEASE_URL: https://github.com/nefarius/Vestigo/releases/tag/",
+            workflow,
+            StringComparison.Ordinal);
+        Assert.Contains("--release-url \"$env:VESTIGO_RELEASE_URL\"", workflow, StringComparison.Ordinal);
+        Assert.Contains("ReleaseUrl = ReleaseUrl", build, StringComparison.Ordinal);
         Assert.Contains("dist/updates.json", workflow, StringComparison.Ordinal);
         Assert.Contains("Vestigo-v*.msi", workflow, StringComparison.Ordinal);
         Assert.Contains("Resolve versioned MSI", workflow, StringComparison.Ordinal);
@@ -214,7 +283,9 @@ public class UpdateFeedTests
         Assert.DoesNotContain("dist/Vestigo.msi", workflow, StringComparison.Ordinal);
     }
 
-    private static UpdateManifestSpec Sample()
+    private static UpdateManifestSpec Sample(
+        string releaseUrl = "https://github.com/nefarius/Vestigo/releases/tag/v1.2.3",
+        string? summary = null)
     {
         return new UpdateManifestSpec
         {
@@ -222,8 +293,23 @@ public class UpdateFeedTests
             ManifestVersion = 42,
             PublishedAt = DateTimeOffset.Parse("2026-10-12T00:00:00Z"),
             DownloadSize = 3_960_832,
-            Sha256 = new string('a', 64)
+            Sha256 = new string('a', 64),
+            Summary = summary,
+            ReleaseUrl = releaseUrl
         };
+    }
+
+    private static int CountOf(string text, string value)
+    {
+        int count = 0;
+        int index = 0;
+        while ((index = text.IndexOf(value, index, StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            count++;
+            index += value.Length;
+        }
+
+        return count;
     }
 
     private static string FindRepositoryRoot()

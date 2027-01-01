@@ -7,29 +7,30 @@ using WixSharp;
 namespace Vestigo.Installer;
 
 /// <summary>
-///     Adds the access, authentication, and file-system roots pages, their managed custom actions, the secure
-///     properties, and the conditional firewall rule to the MSI. The pages are native WiX dialogs; only the token
-///     generator, existing-settings reader, and the elevated settings merge run as managed (net48 DTF) custom actions.
+///     Adds the access, authentication, and file-system roots pages, their managed custom actions, and the secure
+///     properties to the MSI. The inbound firewall rule is reconciled after elevation from the saved listen address
+///     and port. The pages are native WiX dialogs; only the token generator, existing-settings reader, firewall
+///     update, and the elevated settings merge run as managed (net48 DTF) custom actions.
 /// </summary>
 static class ListenPage
 {
     const string WixNamespace = "http://wixtoolset.org/schemas/v4/wxs";
     internal const string BinaryId = "VestigoActionsBin";
-    const string FirewallComponentId = "VestigoFirewallRule";
     const string AccessDialogId = "VestigoAccessDlg";
     const string AuthDialogId = "VestigoAuthDlg";
+    const string TlsDialogId = "VestigoTlsDlg";
+    const string TlsCertDialogId = "VestigoTlsCertDlg";
     const string RootsDialogId = "VestigoRootsDlg";
     const string RootsAccessDialogId = "VestigoRootsAccessDlg";
     const string ErrorDialogId = "VestigoInputErrorDlg";
     const string NotRemoving = "NOT (REMOVE~=\"ALL\")";
+    const string NotUpgrading = "NOT UPGRADINGPRODUCTCODE";
+    const string RemovingProduct = "NOT UPGRADINGPRODUCTCODE AND REMOVE~=\"ALL\"";
 
     static readonly XNamespace Wix = WixNamespace;
-    static readonly XNamespace Fire = WixExtension.FireNamespace;
 
     public static void Apply(Project project, string actionsPackagePath)
     {
-        WixExtension.Fire.PreferredVersion = "5.0.2";
-        project.Include(WixExtension.Fire);
         project.WixSourceGenerated += document => Generate(document, actionsPackagePath);
     }
 
@@ -50,7 +51,13 @@ static class ListenPage
                 new XAttribute("DllEntry", "VestigoWriteSettings"),
                 new XAttribute("Execute", "deferred"),
                 new XAttribute("Impersonate", "no"),
-                new XAttribute("Return", "check")));
+                new XAttribute("Return", "check")),
+            DeferredElevatedAction("VestigoRemoveFirewallRule"),
+            ElevatedScriptAction("VestigoRollbackFirewallRule", "rollback"),
+            ElevatedScriptAction("VestigoCommitFirewallRule", "commit"),
+            ImmediateAction("VestigoPrepareCredentialProvider"),
+            DeferredElevatedAction("VestigoDeployCredentialProvider"),
+            DeferredElevatedAction("VestigoRemoveCredentialProvider"));
 
         // Public, secure properties so silent installs (and the UI-to-server hand-off) can carry the choices.
         // Hidden keeps the token out of the MSI log by adding it to MsiHiddenProperties.
@@ -59,13 +66,35 @@ static class ListenPage
             SecureProperty("VESTIGO_AUTH_MODE", null),
             SecureProperty("VESTIGO_PORT", null),
             SecureProperty("VESTIGO_ROOTS_MODE", null),
-            SecureProperty("VESTIGO_ROOTS_ACCESS", null));
+            SecureProperty("VESTIGO_ROOTS_ACCESS", null),
+            SecureProperty("VESTIGO_SETTINGS_PROTECTED", null),
+            SecureProperty("VESTIGO_AUTH_UI_MODE", null),
+            SecureProperty("VESTIGO_VALIDATE_TOKEN", null),
+            SecureProperty(SettingsHandoff.ValidateTlsProperty, null),
+            SecureProperty("VESTIGO_LISTEN_UI_MODE", null),
+            SecureProperty("VESTIGO_LISTEN_MODE_EXPLICIT", null),
+            SecureProperty("VESTIGO_PORT_EXPLICIT", null),
+            SecureProperty("VESTIGO_LISTEN_MODE_PREFILL", null),
+            SecureProperty("VESTIGO_PORT_PREFILL", null),
+            SecureProperty("VESTIGO_ROOTS_ACCESS_EXPLICIT", null),
+            SecureProperty("VESTIGO_ROOTS_ACCESS_PREFILL", null),
+            SecureProperty("VESTIGO_LOAD_INITIALIZED", null),
+            SecureProperty("VESTIGO_TLS_MODE", null),
+            SecureProperty("VESTIGO_TLS_UI_MODE", null),
+            SecureProperty("VESTIGO_TLS_MODE_EXPLICIT", null),
+            SecureProperty("VESTIGO_TLS_MODE_PREFILL", null),
+            SecureProperty("VESTIGO_TLS_CERT_PATH", null),
+            SecureProperty("VESTIGO_TLS_KEY_PATH", null),
+            SecureProperty("VESTIGO_TLS_CERT_PASSWORD_FILE", null),
+            SecureProperty("VESTIGO_TLS_STORE_THUMBPRINT", null),
+            SecureProperty("VESTIGO_TLS_STORE_LOCATION", null),
+            SecureProperty("VESTIGO_TLS_SANS", null));
         foreach (string name in ModuleSelection.All.Select(m => m.PropertyName))
         {
             package.Add(SecureProperty(name, null));
         }
 
-        foreach (string name in new[] { "VESTIGO_API_TOKEN", "VESTIGO_TOKEN_SUGGESTED" })
+        foreach (string name in new[] { "VESTIGO_API_TOKEN", "VESTIGO_TOKEN_SUGGESTED", "VESTIGO_TLS_CERT_PASSWORD" })
         {
             package.Add(new XElement(
                 Wix + "Property",
@@ -76,17 +105,28 @@ static class ListenPage
 
         // CustomActionData of the deferred action carries the token.
         package.Add(new XElement(Wix + "Property", new XAttribute("Id", "VestigoWriteSettings"), new XAttribute("Hidden", "yes")));
+        package.Add(new XElement(Wix + "Property", new XAttribute("Id", "VestigoDeployCredentialProvider"), new XAttribute("Hidden", "yes")));
+        package.Add(new XElement(Wix + "Property", new XAttribute("Id", "VestigoRemoveCredentialProvider"), new XAttribute("Hidden", "yes")));
+
+        const string installingInteractive = "&SystemInteractiveLogon=3";
+        const string removingInteractive =
+            "NOT UPGRADINGPRODUCTCODE AND (REMOVE~=\"ALL\" OR (!SystemInteractiveLogon=3 AND &SystemInteractiveLogon=2))";
 
         package.Add(new XElement(
             Wix + "InstallExecuteSequence",
             Sequence("VestigoLoadSettings", "After", "AppSearch", NotRemoving),
             Sequence("VestigoPrepareWriteSettings", "Before", "VestigoWriteSettings", NotRemoving),
-            Sequence("VestigoWriteSettings", "Before", "StartServices", NotRemoving)));
+            Sequence("VestigoWriteSettings", "Before", "StartServices", NotRemoving),
+            Sequence("VestigoRollbackFirewallRule", "Before", "VestigoRemoveFirewallRule", NotUpgrading),
+            Sequence("VestigoCommitFirewallRule", "Before", "VestigoRemoveFirewallRule", NotUpgrading),
+            Sequence("VestigoRemoveFirewallRule", "Before", "RemoveFiles", RemovingProduct),
+            Sequence("VestigoPrepareCredentialProvider", "After", "InstallInitialize", installingInteractive + " OR (" + removingInteractive + ")"),
+            Sequence("VestigoRemoveCredentialProvider", "Before", "RemoveFiles", removingInteractive),
+            Sequence("VestigoDeployCredentialProvider", "After", "InstallFiles", installingInteractive)));
         package.Add(new XElement(
             Wix + "InstallUISequence",
             Sequence("VestigoLoadSettings", "After", "AppSearch", NotRemoving)));
 
-        AddFirewallComponent(package);
         ConfigureFeatures(package);
         package.Add(BuildUi());
     }
@@ -100,51 +140,32 @@ static class ListenPage
             new XAttribute("Execute", "immediate"),
             new XAttribute("Return", "check"));
 
+    static XElement DeferredElevatedAction(string name) =>
+        new(
+            Wix + "CustomAction",
+            new XAttribute("Id", name),
+            new XAttribute("BinaryRef", BinaryId),
+            new XAttribute("DllEntry", name),
+            new XAttribute("Execute", "deferred"),
+            new XAttribute("Impersonate", "no"),
+            new XAttribute("Return", "check"));
+
+    static XElement ElevatedScriptAction(string name, string execute) =>
+        new(
+            Wix + "CustomAction",
+            new XAttribute("Id", name),
+            new XAttribute("BinaryRef", BinaryId),
+            new XAttribute("DllEntry", name),
+            new XAttribute("Execute", execute),
+            new XAttribute("Impersonate", "no"),
+            new XAttribute("Return", "check"));
+
     static XElement Sequence(string action, string placement, string anchor, string condition) =>
         new(
             Wix + "Custom",
             new XAttribute("Action", action),
             new XAttribute(placement, anchor),
             new XAttribute("Condition", condition));
-
-    static void AddFirewallComponent(XElement package)
-    {
-        XElement feature = package.Elements(Wix + "Feature")
-                .FirstOrDefault(f => (string?)f.Attribute("Id") == ModuleSelection.ServerFeature)
-            ?? throw new InvalidOperationException("The generated WiX source has no Feature element.");
-
-        // Registry-only component so Windows Installer has a key path. The rule exists only for the "any" modes
-        // and is removed with the component on uninstall, upgrade to localhost, or repair.
-        XElement component = new(
-            Wix + "Component",
-            new XAttribute("Id", FirewallComponentId),
-            new XAttribute("Directory", "TARGETDIR"),
-            new XAttribute("Guid", "5d0f8b3a-2e64-4c19-9a7b-31c8e6f2d405"),
-            new XAttribute("Condition", "VESTIGO_LISTEN_MODE=\"any\""),
-            new XElement(
-                Wix + "RegistryValue",
-                new XAttribute("Root", "HKLM"),
-                new XAttribute("Key", @"SOFTWARE\Nefarius Software Solutions\Vestigo"),
-                new XAttribute("Name", "FirewallPort"),
-                new XAttribute("Type", "string"),
-                new XAttribute("Value", "[VESTIGO_PORT]"),
-                new XAttribute("KeyPath", "yes")),
-            new XElement(
-                Fire + "FirewallException",
-                new XAttribute("Id", "VestigoFirewallException"),
-                new XAttribute("Name", "Vestigo MCP Server"),
-                new XAttribute("Description", "Inbound TCP port for the Vestigo MCP server."),
-                new XAttribute("Port", "[VESTIGO_PORT]"),
-                new XAttribute("Protocol", "tcp"),
-                new XAttribute("Scope", "any"),
-                new XAttribute("Profile", "all"),
-                new XAttribute("IgnoreFailure", "yes")));
-
-        package.Parent!.Add(new XElement(
-            Wix + "Fragment",
-            new XElement(Wix + "ComponentGroup", new XAttribute("Id", "VestigoFirewallGroup"), component)));
-        feature.Add(new XElement(Wix + "ComponentGroupRef", new XAttribute("Id", "VestigoFirewallGroup")));
-    }
 
     /// <summary>
     ///     Titles, descriptions, install levels, and the existing-settings conditions of the optional updater and
@@ -206,14 +227,40 @@ static class ListenPage
         const string noToken = "VESTIGO_AUTH_MODE=\"" + ListenSettings.AuthNone + "\"";
         const string listenAny = "VESTIGO_LISTEN_MODE=\"" + ListenSettings.ListenAny + "\"";
         const string listenLocalhost = "VESTIGO_LISTEN_MODE=\"" + ListenSettings.ListenLocalhost + "\"";
+        const string settingsProtected = "VESTIGO_SETTINGS_PROTECTED=\"1\"";
+        const string notProtected = "NOT (" + settingsProtected + ")";
+        const string uiKeep = "VESTIGO_AUTH_UI_MODE=\"" + ListenSettings.UiAuthKeep + "\"";
+        const string uiReplace = "VESTIGO_AUTH_UI_MODE=\"" + ListenSettings.UiAuthReplace + "\"";
+        const string uiNone = "VESTIGO_AUTH_UI_MODE=\"" + ListenSettings.UiAuthNone + "\"";
+        const string showToken = "(" + notProtected + " AND NOT (" + noToken + ")) OR (" + settingsProtected + " AND " + uiReplace + ")";
+        const string showTokenNote = notProtected + " AND NOT (" + noToken + ")";
+        const string showKeepNote = settingsProtected + " AND " + uiKeep;
+        const string showReplaceNote = settingsProtected + " AND " + uiReplace;
+        const string showingNone = "((" + notProtected + " AND " + noToken + ") OR (" + settingsProtected + " AND " + uiNone + "))";
+        const string uiListenKeep = "VESTIGO_LISTEN_UI_MODE=\"" + ListenSettings.UiListenKeep + "\"";
+        const string uiListenAny = "VESTIGO_LISTEN_UI_MODE=\"" + ListenSettings.UiListenAny + "\"";
+        const string uiListenLocalhost = "VESTIGO_LISTEN_UI_MODE=\"" + ListenSettings.UiListenLocalhost + "\"";
+        const string protectedKeepListen = settingsProtected + " AND " + uiListenKeep;
+        const string openBeyondLoopback = "(" + showingNone + " AND " + listenAny + ") OR (" + showingNone + " AND " + protectedKeepListen + ")";
 
         XElement accessDialog = WizardDialog(
             AccessDialogId,
             "Server access",
             "Choose where the Vestigo MCP server listens.",
-            ListenRadioGroup(),
-            Control("PortLabel", "Text", 20, 110, 40, 12, "Port:", ("Transparent", "yes"), ("NoPrefix", "yes")),
-            Control("PortEdit", "Edit", 62, 107, 50, 15, null, ("Property", "VESTIGO_PORT"), ("Text", "{5}")),
+            WithShow(ListenRadioGroup(), notProtected),
+            WithShow(ProtectedListenRadioGroup(), settingsProtected),
+            WithShow(
+                Control("PortLabel", "Text", 20, 110, 40, 12, "Port:", ("Transparent", "yes"), ("NoPrefix", "yes")),
+                notProtected),
+            WithShow(
+                Control("PortEdit", "Edit", 62, 107, 50, 15, null, ("Property", "VESTIGO_PORT"), ("Text", "{5}")),
+                notProtected),
+            WithShow(
+                Control("ProtectedPortLabel", "Text", 20, 122, 40, 12, "Port:", ("Transparent", "yes"), ("NoPrefix", "yes")),
+                settingsProtected),
+            WithShow(
+                Control("ProtectedPortEdit", "Edit", 62, 119, 50, 15, null, ("Property", "VESTIGO_PORT"), ("Text", "{5}")),
+                settingsProtected),
             WithShow(
                 Control(
                     "AnyNote",
@@ -225,8 +272,7 @@ static class ListenPage
                     "Any network address adds an inbound Windows Firewall rule for this port. The rule is removed on uninstall.",
                     ("Transparent", "yes"),
                     ("NoPrefix", "yes")),
-                listenAny,
-                startHidden: false),
+                notProtected + " AND " + listenAny),
             WithShow(
                 Control(
                     "LocalNote",
@@ -238,53 +284,209 @@ static class ListenPage
                     "The server will only accept connections from this PC. No firewall rule is added.",
                     ("Transparent", "yes"),
                     ("NoPrefix", "yes")),
-                listenLocalhost));
-        WireNavigation(accessDialog, "LicenseAgreementDlg", AuthDialogId);
+                notProtected + " AND " + listenLocalhost),
+            WithShow(
+                Control(
+                    "ProtectedKeepNote",
+                    "Text",
+                    20,
+                    145,
+                    330,
+                    70,
+                    "Machine settings are protected until elevation. The existing listen address is kept. Leave the port blank to keep the existing port.",
+                    ("Transparent", "yes"),
+                    ("NoPrefix", "yes")),
+                settingsProtected + " AND " + uiListenKeep),
+            WithShow(
+                Control(
+                    "ProtectedAnyNote",
+                    "Text",
+                    20,
+                    145,
+                    330,
+                    70,
+                    "Any network address adds an inbound Windows Firewall rule for the port above. Leave the port blank to keep the existing port.",
+                    ("Transparent", "yes"),
+                    ("NoPrefix", "yes")),
+                settingsProtected + " AND " + uiListenAny),
+            WithShow(
+                Control(
+                    "ProtectedLocalNote",
+                    "Text",
+                    20,
+                    145,
+                    330,
+                    70,
+                    "The server will only accept connections from this PC. No firewall rule is added. Leave the port blank to keep the existing port.",
+                    ("Transparent", "yes"),
+                    ("NoPrefix", "yes")),
+                settingsProtected + " AND " + uiListenLocalhost));
+        WireNavigation(accessDialog, "LicenseAgreementDlg", AuthDialogId, validateToken: false, validateTls: false);
 
         XElement authDialog = WizardDialog(
             AuthDialogId,
             "Authentication",
             "Choose whether the server requires an API token.",
-            AuthRadioGroup(),
-            WithHide(Control("TokenLabel", "Text", 20, 110, 40, 12, "Token:", ("Transparent", "yes"), ("NoPrefix", "yes")), noToken),
-            WithHide(Control("TokenEdit", "Edit", 62, 107, 288, 15, null, ("Property", "VESTIGO_API_TOKEN"), ("Text", "{200}")), noToken),
-            WithHide(
+            WithHide(AuthRadioGroup(), settingsProtected),
+            WithShow(ProtectedAuthRadioGroup(), settingsProtected),
+            WithShow(
+                Control("TokenLabel", "Text", 20, 122, 40, 12, "Token:", ("Transparent", "yes"), ("NoPrefix", "yes")),
+                showToken),
+            WithShow(
+                Control("TokenEdit", "Edit", 62, 119, 288, 15, null, ("Property", "VESTIGO_API_TOKEN"), ("Text", "{200}")),
+                showToken),
+            WithShow(
                 Control(
                     "TokenNote",
                     "Text",
                     20,
-                    130,
+                    145,
                     330,
                     70,
                     "A suggested token is filled in; you can replace it. Stored in clear text under %ProgramData%, readable only by SYSTEM and Administrators.",
                     ("Transparent", "yes"),
                     ("NoPrefix", "yes")),
-                noToken),
+                showTokenNote),
+            WithShow(
+                Control(
+                    "ProtectedKeepNote",
+                    "Text",
+                    20,
+                    122,
+                    330,
+                    70,
+                    "Machine settings are protected until elevation. The existing API token is kept; a new one is generated only if none exists.",
+                    ("Transparent", "yes"),
+                    ("NoPrefix", "yes")),
+                showKeepNote),
+            WithShow(
+                Control(
+                    "ReplaceTokenNote",
+                    "Text",
+                    20,
+                    145,
+                    330,
+                    70,
+                    "This token replaces any existing API token. Stored in clear text under %ProgramData%, readable only by SYSTEM and Administrators.",
+                    ("Transparent", "yes"),
+                    ("NoPrefix", "yes")),
+                showReplaceNote),
             WithShow(
                 Control(
                     "OpenWarning",
                     "Text",
                     20,
-                    110,
+                    122,
                     330,
                     70,
                     "No token: anyone who can reach this PC on the network can use the server and every module you enable next.",
                     ("Transparent", "yes"),
                     ("NoPrefix", "yes")),
-                noToken + " AND " + listenAny),
+                openBeyondLoopback),
             WithShow(
                 Control(
                     "LocalOpenNote",
                     "Text",
                     20,
-                    110,
+                    122,
                     330,
                     70,
                     "No token: any program on this PC can use every module you enable next.",
                     ("Transparent", "yes"),
                     ("NoPrefix", "yes")),
-                noToken + " AND " + listenLocalhost));
-        WireNavigation(authDialog, AccessDialogId, RootsDialogId);
+                showingNone + " AND " + listenLocalhost));
+        WireNavigation(authDialog, AccessDialogId, TlsDialogId, validateTls: false);
+
+        const string tlsOff = "VESTIGO_TLS_MODE=\"" + TlsSettings.ModeOff + "\"";
+        const string tlsAuto = "VESTIGO_TLS_MODE=\"" + TlsSettings.ModeAuto + "\"";
+        const string tlsCertificate = "VESTIGO_TLS_MODE=\"" + TlsSettings.ModeCertificate + "\"";
+        const string tlsUiKeep = "VESTIGO_TLS_UI_MODE=\"" + TlsSettings.UiKeep + "\"";
+        const string tlsUiOff = "VESTIGO_TLS_UI_MODE=\"" + TlsSettings.UiOff + "\"";
+        const string tlsUiAuto = "VESTIGO_TLS_UI_MODE=\"" + TlsSettings.UiAuto + "\"";
+        const string tlsUiCertificate = "VESTIGO_TLS_UI_MODE=\"" + TlsSettings.UiCertificate + "\"";
+        const string certificateSelected =
+            "(" + notProtected + " AND " + tlsCertificate + ") OR (" + settingsProtected + " AND " + tlsUiCertificate + ")";
+        const string showAutoFields =
+            "(" + notProtected + " AND " + tlsAuto + ") OR (" + settingsProtected + " AND " + tlsUiAuto + ")";
+        const string showOffNote =
+            "(" + notProtected + " AND " + tlsOff + ") OR (" + settingsProtected + " AND " + tlsUiOff + ")";
+
+        XElement tlsDialog = WizardDialog(
+            TlsDialogId,
+            "HTTPS",
+            "Choose whether the server encrypts MCP and browser traffic.",
+            WithHide(TlsRadioGroup(), settingsProtected),
+            WithShow(ProtectedTlsRadioGroup(), settingsProtected),
+            WithShow(
+                Control("TlsCertNextNote", "Text", 20, 132, 330, 56,
+                    "Enter the certificate file or Windows certificate store details on the next page.",
+                    ("Transparent", "yes"), ("NoPrefix", "yes")),
+                certificateSelected),
+            WithShow(
+                Control("SansLabel", "Text", 20, 132, 50, 12, "SANs:", ("Transparent", "yes"), ("NoPrefix", "yes")),
+                showAutoFields),
+            WithShow(
+                Control("SansEdit", "Edit", 62, 130, 288, 15, null, ("Property", "VESTIGO_TLS_SANS"), ("Text", "{260}")),
+                showAutoFields),
+            WithShow(
+                Control(
+                    "TlsOffNote",
+                    "Text",
+                    20,
+                    132,
+                    330,
+                    70,
+                    "Plain HTTP. Use vestigo-connect with a pin after enabling HTTPS, or keep a TLS-terminating proxy.",
+                    ("Transparent", "yes"),
+                    ("NoPrefix", "yes")),
+                showOffNote),
+            WithShow(
+                Control(
+                    "TlsAutoNote",
+                    "Text",
+                    20,
+                    150,
+                    330,
+                    48,
+                    "A self-signed certificate is stored under ProgramData. Copy the SPKI pin from /config into vestigo-connect. Extra DNS names or IPs are comma-separated.",
+                    ("Transparent", "yes"),
+                    ("NoPrefix", "yes")),
+                showAutoFields),
+            WithShow(
+                Control(
+                    "TlsKeepNote",
+                    "Text",
+                    20,
+                    132,
+                    330,
+                    70,
+                    "Machine settings are protected until elevation. Existing TLS settings are kept.",
+                    ("Transparent", "yes"),
+                    ("NoPrefix", "yes")),
+                settingsProtected + " AND " + tlsUiKeep));
+        WireTlsNavigation(tlsDialog, certificateSelected, showAutoFields);
+
+        XElement tlsCertDialog = WizardDialog(
+            TlsCertDialogId,
+            "HTTPS certificate",
+            "Enter details for an existing certificate file or Windows store certificate.",
+            Control("CertPathLabel", "Text", 20, 56, 70, 12, "Cert:", ("Transparent", "yes"), ("NoPrefix", "yes")),
+            Control("CertPathEdit", "Edit", 90, 54, 260, 15, null, ("Property", SettingsHandoff.TlsCertPathProperty), ("Text", "{260}")),
+            Control("KeyPathLabel", "Text", 20, 74, 70, 12, "Key:", ("Transparent", "yes"), ("NoPrefix", "yes")),
+            Control("KeyPathEdit", "Edit", 90, 72, 260, 15, null, ("Property", SettingsHandoff.TlsKeyPathProperty), ("Text", "{260}")),
+            Control("CertPasswordLabel", "Text", 20, 92, 70, 12, "Password:", ("Transparent", "yes"), ("NoPrefix", "yes")),
+            Control("CertPasswordEdit", "Edit", 90, 90, 260, 15, null,
+                ("Property", SettingsHandoff.TlsCertPasswordProperty), ("Password", "yes"), ("Text", "{200}")),
+            Control("PasswordFileLabel", "Text", 20, 110, 70, 12, "Pw file:", ("Transparent", "yes"), ("NoPrefix", "yes")),
+            Control("PasswordFileEdit", "Edit", 90, 108, 260, 15, null, ("Property", SettingsHandoff.TlsCertPasswordFileProperty), ("Text", "{260}")),
+            Control("StoreThumbLabel", "Text", 20, 128, 70, 12, "Store:", ("Transparent", "yes"), ("NoPrefix", "yes")),
+            Control("StoreThumbEdit", "Edit", 90, 126, 260, 15, null, ("Property", SettingsHandoff.TlsStoreThumbprintProperty), ("Text", "{80}")),
+            Control("StoreLocationLabel", "Text", 20, 146, 70, 12, "Location:", ("Transparent", "yes"), ("NoPrefix", "yes")),
+            Control("StoreLocationEdit", "Edit", 90, 144, 260, 15, null, ("Property", SettingsHandoff.TlsStoreLocationProperty), ("Text", "{40}")),
+            Control("TlsCertNote", "Text", 20, 166, 330, 62,
+                "Absolute PFX or PEM path, or a Windows store thumbprint (LocalMachine or CurrentUser). Leave the password blank to keep a saved password for the same path. Enter - to clear it for an unencrypted PFX.",
+                ("Transparent", "yes"), ("NoPrefix", "yes")));
+        WireNavigation(tlsCertDialog, TlsDialogId, RootsDialogId, validateToken: false);
 
         const string customRoots = "VESTIGO_ROOTS_MODE=\"" + RootSettings.ModeCustom + "\"";
         const string liveRoots = "VESTIGO_ROOTS_MODE=\"" + RootSettings.ModeLive + "\"";
@@ -333,7 +535,7 @@ static class ListenPage
                     ("Transparent", "yes"),
                     ("NoPrefix", "yes")),
                 customRoots));
-        WireRootsNavigation(rootsDialog);
+        WireRootsNavigation(rootsDialog, certificateSelected);
 
         XElement rootsAccessDialog = WizardDialog(
             RootsAccessDialogId,
@@ -377,12 +579,14 @@ static class ListenPage
             Control("Ok", "PushButton", 102, 62, 56, 17, "!(loc.WixUIOK)", ("Default", "yes"), ("Cancel", "yes")));
         errorDialog.Elements(Wix + "Control").First(c => (string?)c.Attribute("Id") == "Ok").Add(Publish("EndDialog", "Return", 1, null));
 
-        // License continues to access, then authentication, then roots (and volume access unless custom), then features.
+        // License continues to access, then authentication, then TLS, then roots (and volume access unless custom), then features.
         // Order 10 overrides the stock WixUI publish events for the same controls.
         return new XElement(
             Wix + "UI",
             accessDialog,
             authDialog,
+            tlsDialog,
+            tlsCertDialog,
             rootsDialog,
             rootsAccessDialog,
             errorDialog,
@@ -429,31 +633,76 @@ static class ListenPage
         return dialog;
     }
 
-    static void WireNavigation(XElement dialog, string backDialog, string nextDialog)
+    static XElement DialogControl(XElement dialog, string id) =>
+        dialog.Elements(Wix + "Control").First(c => (string?)c.Attribute("Id") == id);
+
+    static void WireNavigation(
+        XElement dialog, string backDialog, string nextDialog, bool validateToken = true, bool validateTls = true)
     {
-        dialog.Elements(Wix + "Control").First(c => (string?)c.Attribute("Id") == "Next").Add(
-            Publish("DoAction", "VestigoApplyUiChoice", 1, null),
-            Publish("SpawnDialog", ErrorDialogId, 2, "VESTIGO_INPUT_ERROR <> \"\""),
-            Publish("NewDialog", nextDialog, 3, "VESTIGO_INPUT_ERROR = \"\""));
-        dialog.Elements(Wix + "Control").First(c => (string?)c.Attribute("Id") == "Back").Add(
-            Publish("NewDialog", backDialog, 1, null));
-        dialog.Elements(Wix + "Control").First(c => (string?)c.Attribute("Id") == "Cancel").Add(
+        DialogControl(dialog, "Next").Add(
+            PublishProperty("VESTIGO_VALIDATE_TOKEN", validateToken ? "1" : "0", 1),
+            PublishProperty(SettingsHandoff.ValidateTlsProperty, validateTls ? "1" : "0", 2),
+            Publish("DoAction", "VestigoApplyUiChoice", 3, null),
+            Publish("SpawnDialog", ErrorDialogId, 4, "VESTIGO_INPUT_ERROR <> \"\""),
+            Publish("NewDialog", nextDialog, 5, "VESTIGO_INPUT_ERROR = \"\""));
+        WireBackAndCancel(dialog, backDialog);
+    }
+
+    static void WireBackAndCancel(XElement dialog, string backDialog, string? backCondition = null)
+    {
+        DialogControl(dialog, "Back").Add(
+            Publish("NewDialog", backDialog, 1, backCondition));
+        DialogControl(dialog, "Cancel").Add(
             Publish("SpawnDialog", "CancelDlg", 1, null));
     }
 
-    static void WireRootsNavigation(XElement dialog)
+    static void WireTlsNavigation(XElement dialog, string certificateSelected, string autoSelected)
+    {
+        const string noError = "VESTIGO_INPUT_ERROR = \"\"";
+        string notCertificate = "NOT (" + certificateSelected + ")";
+        XElement next = DialogControl(dialog, "Next");
+        next.Add(
+            PublishProperty("VESTIGO_VALIDATE_TOKEN", "0", 1),
+            PublishProperty(SettingsHandoff.ValidateTlsProperty, "0", 2, certificateSelected),
+            PublishProperty(SettingsHandoff.ValidateTlsProperty, "1", 3, notCertificate),
+            PublishProperty(SettingsHandoff.TlsSansProperty, "{}", 4, "NOT (" + autoSelected + ")"));
+
+        // Clear inputs for modes skipped by this route so they cannot affect validation or persistence.
+        int order = 5;
+        foreach (string property in new[]
+        {
+            SettingsHandoff.TlsCertPathProperty,
+            SettingsHandoff.TlsKeyPathProperty,
+            SettingsHandoff.TlsCertPasswordProperty,
+            SettingsHandoff.TlsCertPasswordFileProperty,
+            SettingsHandoff.TlsStoreThumbprintProperty,
+            SettingsHandoff.TlsStoreLocationProperty
+        })
+        {
+            next.Add(PublishProperty(property, "{}", order++, notCertificate));
+        }
+
+        next.Add(
+            Publish("DoAction", "VestigoApplyUiChoice", order++, null),
+            Publish("SpawnDialog", ErrorDialogId, order++, "VESTIGO_INPUT_ERROR <> \"\""),
+            Publish("NewDialog", TlsCertDialogId, order++, noError + " AND (" + certificateSelected + ")"),
+            Publish("NewDialog", RootsDialogId, order, noError + " AND " + notCertificate));
+        WireBackAndCancel(dialog, AuthDialogId);
+    }
+
+    static void WireRootsNavigation(XElement dialog, string certificateSelected)
     {
         const string noError = "VESTIGO_INPUT_ERROR = \"\"";
         const string custom = "VESTIGO_ROOTS_MODE=\"" + RootSettings.ModeCustom + "\"";
-        dialog.Elements(Wix + "Control").First(c => (string?)c.Attribute("Id") == "Next").Add(
-            Publish("DoAction", "VestigoApplyUiChoice", 1, null),
-            Publish("SpawnDialog", ErrorDialogId, 2, "VESTIGO_INPUT_ERROR <> \"\""),
-            Publish("NewDialog", RootsAccessDialogId, 3, noError + " AND NOT (" + custom + ")"),
-            Publish("NewDialog", "CustomizeDlg", 4, noError + " AND " + custom));
-        dialog.Elements(Wix + "Control").First(c => (string?)c.Attribute("Id") == "Back").Add(
-            Publish("NewDialog", AuthDialogId, 1, null));
-        dialog.Elements(Wix + "Control").First(c => (string?)c.Attribute("Id") == "Cancel").Add(
-            Publish("SpawnDialog", "CancelDlg", 1, null));
+        DialogControl(dialog, "Next").Add(
+            PublishProperty("VESTIGO_VALIDATE_TOKEN", "1", 1),
+            PublishProperty(SettingsHandoff.ValidateTlsProperty, "1", 2),
+            Publish("DoAction", "VestigoApplyUiChoice", 3, null),
+            Publish("SpawnDialog", ErrorDialogId, 4, "VESTIGO_INPUT_ERROR <> \"\""),
+            Publish("NewDialog", RootsAccessDialogId, 5, noError + " AND NOT (" + custom + ")"),
+            Publish("NewDialog", "CustomizeDlg", 6, noError + " AND " + custom));
+        WireBackAndCancel(dialog, TlsDialogId, "NOT (" + certificateSelected + ")");
+        DialogControl(dialog, "Back").Add(Publish("NewDialog", TlsCertDialogId, 2, certificateSelected));
     }
 
     static XElement ListenRadioGroup()
@@ -468,6 +717,19 @@ static class ListenPage
         return control;
     }
 
+    static XElement ProtectedListenRadioGroup()
+    {
+        XElement group = new(
+            Wix + "RadioButtonGroup",
+            new XAttribute("Property", "VESTIGO_LISTEN_UI_MODE"),
+            Radio(ListenSettings.UiListenKeep, 0, "Keep existing listen address (recommended)"),
+            Radio(ListenSettings.UiListenAny, 17, "Any network address"),
+            Radio(ListenSettings.UiListenLocalhost, 34, "Localhost only"));
+        XElement control = Control("ProtectedListenChoice", "RadioButtonGroup", 20, 58, 330, 56, null, ("Property", "VESTIGO_LISTEN_UI_MODE"));
+        control.Add(group);
+        return control;
+    }
+
     static XElement AuthRadioGroup()
     {
         XElement group = new(
@@ -476,6 +738,46 @@ static class ListenPage
             Radio(ListenSettings.AuthToken, 0, "Require an API token (recommended)"),
             Radio(ListenSettings.AuthNone, 17, "No API token"));
         XElement control = Control("AuthChoice", "RadioButtonGroup", 20, 58, 330, 40, null, ("Property", "VESTIGO_AUTH_MODE"));
+        control.Add(group);
+        return control;
+    }
+
+    static XElement ProtectedAuthRadioGroup()
+    {
+        XElement group = new(
+            Wix + "RadioButtonGroup",
+            new XAttribute("Property", "VESTIGO_AUTH_UI_MODE"),
+            Radio(ListenSettings.UiAuthKeep, 0, "Keep existing API token (recommended)"),
+            Radio(ListenSettings.UiAuthReplace, 17, "Set a new API token"),
+            Radio(ListenSettings.UiAuthNone, 34, "No API token"));
+        XElement control = Control("ProtectedAuthChoice", "RadioButtonGroup", 20, 58, 330, 56, null, ("Property", "VESTIGO_AUTH_UI_MODE"));
+        control.Add(group);
+        return control;
+    }
+
+    static XElement TlsRadioGroup()
+    {
+        XElement group = new(
+            Wix + "RadioButtonGroup",
+            new XAttribute("Property", "VESTIGO_TLS_MODE"),
+            Radio(TlsSettings.ModeOff, 0, "Plain HTTP (default)"),
+            Radio(TlsSettings.ModeAuto, 17, "HTTPS with automatic self-signed certificate"),
+            Radio(TlsSettings.ModeCertificate, 34, "HTTPS with existing certificate file"));
+        XElement control = Control("TlsChoice", "RadioButtonGroup", 20, 58, 330, 56, null, ("Property", "VESTIGO_TLS_MODE"));
+        control.Add(group);
+        return control;
+    }
+
+    static XElement ProtectedTlsRadioGroup()
+    {
+        XElement group = new(
+            Wix + "RadioButtonGroup",
+            new XAttribute("Property", "VESTIGO_TLS_UI_MODE"),
+            Radio(TlsSettings.UiKeep, 0, "Keep existing TLS settings (recommended)"),
+            Radio(TlsSettings.UiOff, 17, "Plain HTTP"),
+            Radio(TlsSettings.UiAuto, 34, "HTTPS with automatic self-signed certificate"),
+            Radio(TlsSettings.UiCertificate, 51, "HTTPS with existing certificate file"));
+        XElement control = Control("ProtectedTlsChoice", "RadioButtonGroup", 20, 58, 330, 70, null, ("Property", "VESTIGO_TLS_UI_MODE"));
         control.Add(group);
         return control;
     }
@@ -584,6 +886,21 @@ static class ListenPage
         XElement publish = new(
             Wix + "Publish",
             new XAttribute("Event", eventName),
+            new XAttribute("Value", value),
+            new XAttribute("Order", order));
+        if (condition is not null)
+        {
+            publish.Add(new XAttribute("Condition", condition));
+        }
+
+        return publish;
+    }
+
+    static XElement PublishProperty(string name, string value, int order, string? condition = null)
+    {
+        XElement publish = new(
+            Wix + "Publish",
+            new XAttribute("Property", name),
             new XAttribute("Value", value),
             new XAttribute("Order", order));
         if (condition is not null)

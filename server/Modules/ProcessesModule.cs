@@ -11,7 +11,7 @@ public sealed class ProcessesModule : VestigoModule
 {
     public override string Name => "Processes";
 
-    public override string Description => "Run, list, close, and kill processes as the service or the console user.";
+    public override string Description => "Run processes and PowerShell, and list, close, or kill processes, as the service or the console user.";
 
     /// <summary>Runs arbitrary programs, so it is opt-in and requires API tokens.</summary>
     public override bool EnabledByDefault => false;
@@ -24,6 +24,8 @@ public sealed class ProcessesModule : VestigoModule
     {
         // JobManager comes from the Jobs module (declared in Dependencies). Desktop also registers the launcher.
         services.TryAddSingleton<IProcessLauncher, ProcessLauncher>();
+        services.TryAddSingleton<IPowerShellRuntimeResolver>(sp =>
+            PowerShellRuntimeResolver.CreateDefault(sp.GetRequiredService<ExecutableResolver>()));
         services.TryAddSingleton<SessionHelperClient>();
         services.AddSingleton<ExecutableResolver>();
         services.AddSingleton<AppCloser>();

@@ -20,6 +20,15 @@ Adds an existing driver service to a device class's upper or lower filter list.
 | `serviceName` | `string` | yes |  | Filter driver service name. |
 | `position` | `string` | yes |  | upper or lower. |
 
+## `analyze_etl_performance`
+
+Analyzes an existing .etl file inside a root with Read access using TraceEvent and returns the same structured kernel latency summary as capture_kernel_latency_summary. The file must be no larger than MaxRawEtlBytes.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `path` | `string` | yes |  | Path of a .etl file in a root with Read access. |
+| `groups` | `string[]` | no | `null` | Focus groups: disk_io, file_io, dpc_isr, scheduler, hard_faults, network. Empty selects all. |
+
 ## `attach_etw_session`
 
 Attaches read-only to an existing realtime ETW session (not Vestigo-owned) allowed by Vestigo:AttachableSessions and decodes its events live. Read with read_capture; stop_capture only detaches and never stops the session. See get_trace_settings for allowed roots.
@@ -38,6 +47,43 @@ Requests cancellation of a running job. Process jobs kill their process tree.
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `jobId` | `string` | yes |  | Job identifier. |
+
+## `cancel_logon_request`
+
+Cancels a pending AutoLogon, interactive-logon, or unlock consent request so the URL stops working.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `requestId` | `string` | yes |  | Request id from request_autologon_enable, request_interactive_logon, or request_unlock_workstation. |
+
+## `cancel_reboot`
+
+Aborts a pending reboot countdown started by reboot_machine or another InitiateShutdown caller. Requires Vestigo:System:AllowReboot. Fails with no_reboot_in_progress when nothing is pending. An immediate reboot that has already started cannot be cancelled. Local machine only.
+
+No parameters.
+
+## `cancel_wpr_trace`
+
+Cancels an active Vestigo-owned WPR recording without keeping a usable .etl file.
+
+No parameters.
+
+## `capture_kernel_latency_summary`
+
+Runs a bounded kernel ETW capture in an isolated Vestigo-Perf-* worker and returns structured DiskIO, FileIO, DPC/ISR, scheduler, hard-fault, and per-process network summaries. Requires Vestigo:Performance:AllowKernelTrace. Does not return raw events.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `groups` | `string[]` | no | `null` | Focus groups: disk_io, file_io, dpc_isr, scheduler, hard_faults, network. Empty selects all. |
+| `durationSeconds` | `int` | no | `10` | Capture window in seconds. |
+
+## `capture_packet_drops`
+
+Runs a bounded drop-only pktmon capture (metadata flags, no raw packets) and returns per-component and per-drop-reason counts. TotalDropped is the ETL drop-reason count when format succeeds, including zero when that capture has no drop-reason rows; component counters are a live snapshot immediately before stop. When format fails or the ETL is missing, TotalDropped falls back to that snapshot, Partial is true, and Error identifies the fallback. Requires Vestigo:Performance:AllowPacketDropCapture. durationSeconds is clamped to 1..MaxPacketDropDuration. A machine-global pktmon session is started; Vestigo stops orphan sessions it owns on startup. ETL metadata is parsed and deleted. Packet payloads are never returned or persisted.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `durationSeconds` | `int` | no | `5` | Capture window in seconds. |
 
 ## `capture_process_dump`
 
@@ -59,7 +105,7 @@ No parameters.
 
 ## `close_app`
 
-Politely closes applications by posting WM_CLOSE to their top-level windows. Select by pid, processName and/or titleRegex (filters combine: pid or name, narrowed by title). Waits gracefulTimeoutSeconds, then reports which processes are still alive; it never kills them. context 'interactive' (default) acts on the console user's desktop.
+Politely closes applications by posting WM_CLOSE to their top-level windows. Select by pid, processName and/or titleRegex (filters combine: pid or name, narrowed by title). Waits gracefulTimeoutSeconds, then returns per-process outcomes exited, stillRunning, and unknown, with windowsPosted, postError, verificationError, and pidReused. stillRunning lists only processes confirmed still alive. It never kills them. context 'interactive' (default) acts on the console user's desktop.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -78,6 +124,30 @@ Restores the recorded input desktop when this session switched it, applies the c
 | --- | --- | --- | --- | --- |
 | `id` | `string` | yes |  | Managed desktop session id. |
 | `cleanupPolicy` | `string` | no | `null` | Omit to use the policy from create_desktop_session. terminate-owned or fail-if-running. |
+
+## `collect_diagnostic_bundle`
+
+Writes a zip of selected diagnostic evidence into a root with Write access. Requires Vestigo:Diagnostics:AllowEvidenceBundles. Nothing is collected unless that collector is requested, and at least one collector is required. outputPath must be a .zip file. An existing file is kept unless overwrite is true. The output volume must have Vestigo:Diagnostics:MinBundleFreeBytes free. Uncompressed bytes, including the manifest, stop at Vestigo:Diagnostics:MaxBundleBytes. Text is redacted by default. PNG screenshots and other binary entries are stored unchanged. Files, Software, Services, Processes, EventLog, Desktop, and System collectors are skipped when that module or gate is off. download is returned only when the bundle finishes within wait. It is omitted when wait is 0 or the wait times out, and a later finish does not add a link to that result. When the output root also has Read access, that download URL is included. When no API tokens are configured, the URL has no ticket query parameter. wait is seconds from 0 to 300.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `outputPath` | `string` | yes |  | New or replaced .zip path in a root with Write access. |
+| `includeSystemInfo` | `bool` | no | `false` | Include host identity and capabilities when the System module is enabled. Tokens and secrets are not copied. Default false. |
+| `includeSoftware` | `bool` | no | `false` | Include installed software when the Software module is enabled. Default false. |
+| `includeServices` | `bool` | no | `false` | Include services when the Services module is enabled. Default false. |
+| `includeProcesses` | `bool` | no | `false` | Include processes when the Processes module is enabled. Default false. |
+| `jobIds` | `string[]` | no | `null` | Job ids to export, at most 20. Each contributes jobs/<id>/info.json and output.txt. |
+| `files` | `string[]` | no | `null` | Files inside a root with Read access, at most 50, when the Files module is enabled. Each file is capped by maxFileBytes. |
+| `eventLogs` | `DiagnosticEventLogSpec[]` | no | `null` | Event channels, at most 10. Each needs the EventLog module. |
+| `includeScreenshot` | `bool` | no | `false` | Include a PNG screenshot. Requires the Desktop module and Vestigo:Desktop:AllowScreenshots. Default false. |
+| `display` | `string` | no | `null` | GDI display name or primary, used only when includeScreenshot is true. |
+| `windowHandle` | `string` | no | `null` | Window handle from list_windows, used only when includeScreenshot is true. |
+| `redact` | `bool` | no | `true` | Redact text entries. Default true. Binary entries are never redacted. |
+| `redactPatterns` | `string[]` | no | `null` | Extra case-sensitive literals to redact, at most 32, each at most 256 characters. |
+| `includeHashes` | `bool` | no | `true` | Record SHA-256 for each archived entry. Default true. The zip hash is always returned. |
+| `maxFileBytes` | `int` | no | `4194304` | Maximum bytes read from one requested file. Default 4194304. |
+| `overwrite` | `bool` | no | `false` | Replace an existing zip. Default false. |
+| `wait` | `int` | no | `60` | Seconds to wait (0 to 300) before returning. 0 returns the job immediately. Default 60. |
 
 ## `convert_etl`
 
@@ -101,6 +171,18 @@ Copies a file or directory tree. Source needs Read access, destination needs Wri
 | `source` | `string` | yes |  | Source path. |
 | `destination` | `string` | yes |  | Destination path (the new name, not the parent directory). |
 | `overwrite` | `bool` | no | `false` | Replace existing destination files. |
+
+## `create_config_snapshot`
+
+Copies files inside a root with Read and Write access, and optionally registry values, into a named snapshot. File bytes are copied exactly, including BOM and line endings. A missing file or registry value is stored as absent so a later restore can delete it. Registry capture requires the Registry module, Vestigo:Registry:AllowSnapshotRestore, and a WriteAllowedPrefixes entry; denied prefixes and registry symbolic links are refused. ttlMinutes overrides the 24-hour default and cannot exceed ConfigSnapshots:MaxTtl. overwrite replaces a snapshot of the same name. File symlinks, junctions, directories, and alternate data streams are refused. At least one file or registry value is required.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `name` | `string` | yes |  | Snapshot name: 1-64 characters, starting with a letter or digit, then letters, digits, '.', '_' or '-'. |
+| `files` | `string[]` | no | `null` | Files to capture, as root:relative\path or an absolute path inside a root with Read and Write access. Omit for a registry-only snapshot; supply both files and registryValues for a mixed snapshot. |
+| `ttlMinutes` | `int?` | no | `null` | Lifetime in minutes. Omit to use ConfigSnapshots:DefaultTtl. |
+| `overwrite` | `bool` | no | `false` | Replace an existing snapshot of the same name. |
+| `registryValues` | `RegistrySnapshotTarget[]` | no | `null` | Registry values to capture. View is 64 or 32. ValueName is empty for the key default. Each path must pass AllowSnapshotRestore and WriteAllowedPrefixes. |
 
 ## `create_desktop_session`
 
@@ -145,6 +227,14 @@ Would create a temporary virtual display, arrange it, and restore the original t
 | `y` | `int` | no | `0` | Desktop position Y. |
 | `primary` | `bool` | no | `false` | Rejected with invalid_request. The display-layout request cannot select a primary yet. |
 
+## `delete_config_snapshot`
+
+Deletes one named snapshot and the file bytes it stored.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `name` | `string` | yes |  | Snapshot name returned by create_config_snapshot or list_config_snapshots. |
+
 ## `delete_file_on_reboot`
 
 Schedules a file for deletion at the next reboot (MoveFileEx delay-until-reboot). Needs Write access and administrator rights.
@@ -177,6 +267,22 @@ Deletes a kernel driver service through nefcon. Win32 services are refused. Stop
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `name` | `string` | yes |  | Driver service name (not a path). |
+
+## `diff_config_snapshot`
+
+Compares every snapshot entry with the live file or registry value. File status is unchanged, modified, created, deleted, or metadata_changed. Registry status is unchanged, modified, created, deleted, or type_changed. A short text summary is added for a UTF-8 or UTF-16 file of at most 64 KiB whose bytes changed. File contents, registry values, and security descriptors are not logged.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `name` | `string` | yes |  | Snapshot name. |
+
+## `disable_autologon`
+
+Turns AutoAdminLogon off, deletes the LSA DefaultPassword secret, and removes any legacy plaintext Winlogon DefaultPassword value. Requires Vestigo:System:AllowAutoLogonChanges. clearDefaultUser also removes DefaultUserName and DefaultDomainName.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `clearDefaultUser` | `bool` | no | `false` | Also clear DefaultUserName and DefaultDomainName. |
 
 ## `disable_device`
 
@@ -309,6 +415,12 @@ Finds things on the console user's screen. text matches UI Automation names and 
 | `elevated` | `bool` | no | `false` | Use the elevated token when capturing as the console user. |
 | `desktopSessionId` | `string` | no | `null` | Managed desktop session id. Desktop, display, and region searches need that session to be the input desktop. |
 
+## `get_autologon_state`
+
+Returns whether Windows AutoLogon is enabled, the default user and domain, AutoLogonCount, ForceAutoLogon, whether an LSA DefaultPassword secret is present, and whether a legacy plaintext Winlogon DefaultPassword value exists. The password is never returned.
+
+No parameters.
+
 ## `get_boot_security`
 
 Returns UEFI vs legacy BIOS, Secure Boot, BCD test-signing (configured, takes effect at next boot), the running kernel test-signing state, WHQL developer test mode, and rebootPending when the BCD value and the running state differ. Notes cover Secure Boot, a pending reboot, and that BCD changes apply only to the default boot entry.
@@ -347,7 +459,7 @@ Returns status, counters, and the last error for one debug-output capture.
 
 ## `get_desktop_session`
 
-Returns one managed desktop session by the id from create_desktop_session.
+Returns one managed desktop session by the id from create_desktop_session. A closed session is reconciled with the window station: desktopPresence is close-time-retained, cleanup-pending, confirmed-present, confirmed-absent, or enumeration-unknown. A later confirmed absence clears only the obsolete retention error.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -418,6 +530,12 @@ Reads Windows Firewall profile policy. Requires Vestigo:Diagnostics:AllowFirewal
 
 No parameters.
 
+## `get_host_capabilities`
+
+Returns a compact host briefing: NetBIOS and DNS identity, OS build and architecture, Vestigo version, whether this process is a Windows service, process and session ids, whether API-token authentication is enabled, and TLS mode. Also returns the service account user, SID, elevation, and integrity; console lock state and session counts; which execution contexts are available; enabled and disabled modules; loaded plugin ids, versions, and module names; opt-in action gates for enabled modules; volume-root mode; and named roots as name plus access. Does not return API tokens, token counts, certificate passwords, symbol-server secrets, filesystem paths, plugin paths, or session client names and addresses.
+
+No parameters.
+
 ## `get_installed_software`
 
 Returns one entry by id (from list_installed_software) with the silent uninstall command Vestigo would run, or the reason none is available.
@@ -426,9 +544,15 @@ Returns one entry by id (from list_installed_software) with the silent uninstall
 | --- | --- | --- | --- | --- |
 | `id` | `string` | yes |  | Entry id such as machine-x64:{KeyName}. |
 
+## `get_interactive_logon_status`
+
+Returns whether interactive logon is allowed, whether the Credential Provider DLL is installed and registered, whether LogonUI is connected, and the console lock state (locked, unlocked, logonScreen, or unknown). Passwords are never returned.
+
+No parameters.
+
 ## `get_job`
 
-Returns state, exit code, and output size for one job.
+Returns state, exit code, failure kind, and output size for one job.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -449,14 +573,53 @@ Returns the newest Microsoft-Windows-Power-Troubleshooter event 1 from the Syste
 
 No parameters.
 
+## `get_logon_request`
+
+Returns the status of a request_autologon_enable, request_interactive_logon, or request_unlock_workstation consent request. waitSeconds 0 returns immediately; 1 through 30 waits for the human to finish the consent page. The password is never returned.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `requestId` | `string` | yes |  | Request id from request_autologon_enable, request_interactive_logon, or request_unlock_workstation. |
+| `waitSeconds` | `int` | no | `0` | Seconds to wait for completion, 0 to 30. |
+
 ## `get_logon_session`
 
-Returns one Windows logon session, including token elevation, local Administrators membership, and the logon id when the session token can be opened. Those token fields are null when the token cannot be read. includeClientAddresses adds the client name and address; otherwise those fields are null and are not written to the log.
+Returns one Windows logon session, including token elevation, local Administrators membership, and the logon id when the session token can be opened. Those token fields are null when the token cannot be read. Also returns lockState, hasUserToken, desktopAvailability, and capabilities. canElevate is false when the opened token is a default non-administrator token. includeClientAddresses adds the client name and address; otherwise those fields are null and are not written to the log.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `sessionId` | `int` | yes |  | WTS session id from list_logon_sessions. |
 | `includeClientAddresses` | `bool` | no | `false` | Include client name and address. Default false. These values are not written to the log. |
+
+## `get_memory_pressure`
+
+Returns physical and available RAM, commit charge versus limit, pagefile usage, Memory Compression working set, VM balloon footprint when present, kernel paged/non-paged pool, and optional top kernel pool tags.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `includePoolTags` | `bool` | no | `false` | Include top kernel pool-tag consumers. |
+| `poolTagLimit` | `int` | no | `16` | Maximum pool tags to return (1-64). |
+
+## `get_network_configuration`
+
+Returns the routing table, a bounded ARP/NDP neighbor table, DNS client servers, search suffixes, NRPT rules, and WinHTTP/IE proxy URLs, PAC, and bypass lists. Proxy credentials are never read. partial is true when a source was denied. truncated is true when a table exceeded the bound.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `maxRoutes` | `int` | no | `512` | Maximum route rows to return (1-4096). |
+| `maxNeighbors` | `int` | no | `512` | Maximum neighbor rows to return (1-4096). |
+
+## `get_network_stack_stats`
+
+Returns 64-bit per-interface octet/packet/error/discard counters plus IPv4/IPv6 TCP, UDP, IP, and ICMP MIB statistics, a TCP state histogram, UDP binding count, and ephemeral-port pool utilization. This is a snapshot, not a capture.
+
+No parameters.
+
+## `get_network_topology`
+
+Returns per-adapter interface index, link speed, duplex, media state, MTU, VLAN, MAC, IPv4/IPv6, gateways, DNS, DHCP, driver name/version, 64-bit octet/packet/discard/error counters, RSS/RSC/LSO/checksum offloads, selected advanced properties, and global TCP template tuning. TCP Timestamps is disabled, enabled, or allowed. partial is true when a StandardCimv2 query fails or advanced properties are truncated. Combines System.Net.NetworkInformation with ROOT\StandardCimv2. No packet payloads are captured.
+
+No parameters.
 
 ## `get_power_state`
 
@@ -533,9 +696,15 @@ Returns the active scheme's AC and DC lid-close action (doNothing, sleep, hibern
 
 No parameters.
 
+## `get_storage_topology`
+
+Returns physical disks, bus type, logical versus physical sector size (512e vs 4K native), partition style, health, and reliability counters from ROOT\Microsoft\Windows\Storage, plus CIMV2 adapter/driver names.
+
+No parameters.
+
 ## `get_system_info`
 
-Returns the host Windows name, edition, display version (for example 24H2), version string, major/minor/build/UBR, whether it is Windows 11 or Server, whether the install was in-place upgraded, OS and processor bitness, ARM64, UAC disabled, and the machine name. One failed probe becomes a null field.
+Returns the host Windows name, edition, display version (for example 24H2), version string, major/minor/build/UBR, whether it is Windows 11 or Server, whether the install was in-place upgraded, OS and processor bitness, ARM64, UAC disabled, and the machine name. Also returns the physical NetBIOS name, DNS host name, DNS domain (null when no primary DNS suffix is configured or available), FQDN (falls back to the DNS host name when no suffix is available), OS architecture, process architecture, and .NET version. One failed probe becomes a null field. netBiosName and machineName fall back to the process machine name.
 
 No parameters.
 
@@ -589,7 +758,13 @@ Returns the HTTP PUT URL for uploading a file into a root, with curl and Invoke-
 
 ## `get_virtual_display_backend`
 
-Reports whether Vestigo can create a temporary virtual display. canCreate false and errorCode virtual_display_backend_unavailable mean no released backend is selected. An installed indirect-display driver is not an API. This does not change the display topology.
+Reports whether Vestigo can create a temporary virtual display. canCreate false and errorCode virtual_display_backend_unavailable mean no released Vestigo backend component is selected. prerequisite names that missing component. An installed indirect-display driver is not an API and is not treated as success. This does not change the display topology.
+
+No parameters.
+
+## `get_vm_environment`
+
+Reports hypervisor presence and vendor, vCPU/NUMA topology, paravirt versus emulated storage/NIC/balloon devices, system timer resolution, and VBS/HVCI state.
 
 No parameters.
 
@@ -649,9 +824,18 @@ Reads the foreground window and the cursor position on the input desktop. deskto
 | `desktopSessionId` | `string` | no | `null` | Managed desktop session id. Omit to read the console user's current input desktop from winsta0\default. |
 | `elevated` | `bool` | no | `false` | Use the elevated token. |
 
+## `inspect_process_threads`
+
+Returns per-thread CPU, priority, state, kernel wait reason, and Wait Chain Traversal nodes for one pid. PID 0, PID 4, the Vestigo service, and other protected processes are refused.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `pid` | `int` | yes |  | Target process id. |
+| `expectedStartTime` | `DateTimeOffset?` | no | `null` | Optional process start time used to reject pid reuse. |
+
 ## `inspect_screen`
 
-Looks at the console user's screen and describes it for an agent. Returns an annotated image with numbered boxes plus a JSON element list (id, source uia|ocr|cv, role, name or text, box in image pixels) that works without seeing the image. Elements come from UI Automation, Windows OCR, and OpenCV contour regions where the first two find nothing. The result has a captureId: pass it to send_input to click an elementId, or to use x,y in the returned image's pixels. The id stays valid for about two minutes. diffAgainst compares with an earlier captureId (same target and maxEdge) and lists the regions that changed. imageMode 'annotated' (default), 'raw' or 'none' controls the image. grid:true draws a labelled coordinate grid instead of boxes. The list holds at most 150 elements, shared evenly by UI Automation and OCR, with OpenCV regions filling what remains. uia and ocr report how collection went (ok, skipped, truncated, or a failure). truncated, candidates and omitted report when collected elements were left out. Takes the same targets as take_screenshot. Requires Vestigo:Desktop:AllowScreenshots. desktopSessionId does not activate the desktop. A desktop, display, or region inspection needs that session to be the input desktop. A window inspection is best-effort while inactive. Interactive session only.
+Looks at the console user's screen and describes it for an agent. Returns an annotated image with numbered boxes plus a JSON element list (id, source uia|ocr|cv, role, name or text, box in image pixels) that works without seeing the image. Elements come from UI Automation, Windows OCR, and OpenCV contour regions where the first two find nothing. The result has a captureId: pass it to send_input to click an elementId, or to use x,y in the returned image's pixels. The id stays valid for about two minutes. diffAgainst compares with an earlier captureId of the same target and maxEdge. The same window-relative crop of the same window is accepted after the window moves; a different window, a different crop, a mix of cropped and full window, or a different preview scale is capture_mismatch. imageMode 'annotated' (default), 'raw' or 'none' controls the image. grid:true draws a labelled coordinate grid instead of boxes. The list holds at most 150 elements, shared evenly by UI Automation and OCR, with OpenCV regions filling what remains. uia and ocr report how collection went (ok, skipped, truncated, or a failure). truncated, candidates and omitted report when collected elements were left out. Takes the same targets as take_screenshot. On target window, optional cropX, cropY, cropWidth and cropHeight (all four) are unscaled physical pixels relative to the window. A partial overlap is clipped and returned as effectiveCrop, with windowBounds for the window frame. A crop that misses the window is empty_region. Omitting the crop keeps the full window. Requires Vestigo:Desktop:AllowScreenshots. desktopSessionId does not activate the desktop. A desktop, display, or region inspection needs that session to be the input desktop. A window inspection is best-effort while inactive. Interactive session only.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -665,15 +849,33 @@ Looks at the console user's screen and describes it for an agent. Returns an ann
 | `y` | `int?` | no | `null` | Region top, virtual-screen physical pixels. |
 | `width` | `int?` | no | `null` | Region width in physical pixels. |
 | `height` | `int?` | no | `null` | Region height in physical pixels. |
+| `cropX` | `int?` | no | `null` | Window-relative crop left in unscaled physical pixels. Pass cropY, cropWidth and cropHeight too. Window target only. |
+| `cropY` | `int?` | no | `null` | Window-relative crop top in unscaled physical pixels. |
+| `cropWidth` | `int?` | no | `null` | Window-relative crop width in physical pixels. Must be greater than zero. |
+| `cropHeight` | `int?` | no | `null` | Window-relative crop height in physical pixels. Must be greater than zero. |
 | `imageMode` | `string` | no | `annotated` | 'annotated' (default), 'raw' or 'none'. |
 | `maxEdge` | `int` | no | `1280` | Longest edge of the returned image in pixels, 320 to 3840. Default 1280. |
 | `grid` | `bool` | no | `false` | Draw a coordinate grid instead of numbered boxes. |
 | `uia` | `bool` | no | `true` | Read UI Automation elements (names and roles; edit values are never read). Default true. |
 | `ocr` | `bool` | no | `true` | Recognize text with Windows OCR. Default true. |
 | `includeCursor` | `bool` | no | `false` | Draw the mouse cursor on the capture. |
-| `diffAgainst` | `string` | no | `null` | captureId of an earlier inspection to diff against. |
+| `diffAgainst` | `string` | no | `null` | captureId of an earlier inspection to diff against. Same target, maxEdge, and window crop. |
 | `elevated` | `bool` | no | `false` | Use the elevated token when capturing as the console user. |
 | `desktopSessionId` | `string` | no | `null` | Managed desktop session id. Desktop, display, and region views need that session to be the input desktop. |
+
+## `inspect_tcp_connection_stats`
+
+Reads TCP EStats (smoothed RTT, variance, min/max RTT, cwnd, ssthresh, retransmits, dup-ACKs, SACKs, zero-window, bytes acked) for a selected established connection or the top established connections of a pid. durationMs, 0..5000, enables collection only when it was off and restores the prior state afterwards. limit is clamped to 1..16. No packet payloads are captured.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `localAddress` | `string` | no | `null` | Local address of the connection. |
+| `localPort` | `int?` | no | `null` | Local port. |
+| `remoteAddress` | `string` | no | `null` | Remote address of the connection. |
+| `remotePort` | `int?` | no | `null` | Remote port. |
+| `pid` | `int?` | no | `null` | Owning process id. When set without a 4-tuple, inspects that process's established connections. |
+| `limit` | `int` | no | `4` | Maximum connections to inspect (1-16). |
+| `durationMs` | `int` | no | `0` | Optional observation window in milliseconds (0-5000) during which EStats collection is enabled. |
 
 ## `inspect_window`
 
@@ -762,6 +964,12 @@ Lists captures owned by this Vestigo process.
 
 No parameters.
 
+## `list_config_snapshots`
+
+Lists snapshots that have not expired, newest first. Expired snapshots are removed first.
+
+No parameters.
+
 ## `list_crash_reports`
 
 Lists Windows Error Reporting ReportArchive and ReportQueue metadata from the fixed machine and user stores. Each row has the store, profile label, folder name, event type, event time, application name and path, report id, and signature values. Dump files beside a report are named with their length only. Dump bytes and raw Report.wer text are not returned. scope is machine, user, or all. since drops reports whose event time is missing or earlier. This is a metadata snapshot and does not explain the crash.
@@ -840,13 +1048,26 @@ Lists Windows event log channels with record count and enabled state. Channels t
 | `nameContains` | `string` | no | `null` | Only channels whose name contains this text (case-insensitive). |
 | `includeCounts` | `bool` | no | `true` | Include record counts. Disable for a faster listing. |
 
+## `list_filesystem_minifilters`
+
+Lists attached filesystem minifilters with altitudes, frame IDs, and volume instances. Use this to identify AV, EDR, sync, or cloud-filter drivers such as WdFilter or cldflt.
+
+No parameters.
+
 ## `list_firewall_rules`
 
-Lists stored Windows Firewall rules in collection order. Requires Vestigo:Diagnostics:AllowFirewallInventory. Address, port, ICMP, interface, package, and user fields are the raw Windows expressions, capped at 512 characters. profiles is the stored profile bitmask. action is the stored action and is not a verdict about a connection. limit is clamped to 1..Vestigo:Diagnostics:MaxFirewallRules. Interface SAFEARRAYs are omitted. This does not change rules and does not report whether traffic was blocked.
+Lists stored Windows Firewall rules in collection order. Requires Vestigo:Diagnostics:AllowFirewallInventory. Address, port, ICMP, interface, package, and user fields are the raw Windows expressions, capped at 512 characters. profiles is the stored profile bitmask. action is the stored action and is not a verdict about a connection. limit is clamped to 1..Vestigo:Diagnostics:MaxFirewallRules. Optional filters (enabledOnly, direction, action, profile, nameContains, programContains, port) are applied before the cap. Interface SAFEARRAYs are omitted. This does not change rules and does not report whether traffic was blocked.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `limit` | `int` | no | `50` | Maximum rules. Clamped to 1..Vestigo:Diagnostics:MaxFirewallRules. |
+| `enabledOnly` | `bool` | no | `false` | Return only enabled rules. |
+| `direction` | `string` | no | `null` | in or out. |
+| `action` | `string` | no | `null` | allow or block. |
+| `profile` | `string` | no | `null` | domain, private, or public. |
+| `nameContains` | `string` | no | `null` | Case-insensitive substring of the rule name, description, or group. |
+| `programContains` | `string` | no | `null` | Case-insensitive substring of the application, service, or package. |
+| `port` | `string` | no | `null` | Match a local or remote port expression. |
 
 ## `list_graphics_adapters`
 
@@ -891,13 +1112,34 @@ Lists MEMORY.DMP, the dedicated CrashControl dump file, and Minidump *.dmp files
 
 ## `list_logon_sessions`
 
-Lists Windows logon sessions. isCurrentInput marks the session interactive tools would use. includeClientAddresses adds the client name and address; otherwise those fields are null and are not written to the log. Station names are displayed, not interpreted. There is no logoff or connect tool.
+Lists Windows logon sessions. isCurrentInput marks the session interactive tools would use. Each row includes lockState (locked, unlocked, logonScreen, no_token, not_applicable, or unknown), hasUserToken, desktopAvailability (interactive_ready, locked_secure_desktop, disconnected_no_display, non_console_active, no_user_token, session_0, listener, or unavailable), and capabilities (canLaunchUserProcess, canElevate, canRunGuiCapture, canInjectInput, canReadUserHive). canLaunchUserProcess is true for a console session with a user token, and for another session only when Processes:AllowSessionTargeting is enabled. canElevate follows that rule, then is false when the opened token is a default non-administrator token. managedDesktopIds lists open or active managed desktops whose recorded Windows session id matches this logon session and is empty when none belong to it. includeClientAddresses adds the client name and address; otherwise those fields are null and are not written to the log. Station names are displayed, not interpreted. There is no logoff or connect tool.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `includeDisconnected` | `bool` | no | `true` | Include disconnected sessions. Default true. |
 | `includeListeners` | `bool` | no | `false` | Include listener rows such as RDP-Tcp. Default false. |
 | `includeClientAddresses` | `bool` | no | `false` | Include client name and address. Default false. These values are not written to the log. |
+
+## `list_network_connections`
+
+Lists TCP endpoints and UDP bindings for the whole machine. Filter by protocol, family, TCP state, local or remote port, or owning pid. includeRemoteAddresses adds remote address and port; otherwise those fields are null. limit is clamped to 1..Vestigo:Diagnostics:MaxNetworkConnections. The result always includes a TCP state histogram and the total UDP binding count so TIME_WAIT, CLOSE_WAIT, and ephemeral-port pressure can be diagnosed in one call. No packet payloads, headers, or credentials are read.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `limit` | `int` | no | `200` | Maximum rows. Clamped to 1..Vestigo:Diagnostics:MaxNetworkConnections. |
+| `protocol` | `string` | no | `null` | tcp or udp. Empty returns both. |
+| `family` | `string` | no | `null` | ipv4 or ipv6. Empty returns both. |
+| `state` | `string` | no | `null` | TCP state name such as established, timeWait, or closeWait. |
+| `localPort` | `int?` | no | `null` | Match this local port. |
+| `remotePort` | `int?` | no | `null` | Match this remote port. |
+| `pid` | `int?` | no | `null` | Owning process id. |
+| `includeRemoteAddresses` | `bool` | no | `false` | Include remote address and port. |
+
+## `list_network_filters`
+
+Lists NDIS Lightweight Filter bindings per adapter and WFP callouts, sublayers, and providers. Use this to identify AV, EDR, or VPN drivers in the network path, parallel to list_filesystem_minifilters. partial is true when WFP returns ACCESS_DENIED. No filter configuration is changed.
+
+No parameters.
 
 ## `list_pending_file_operations`
 
@@ -1038,6 +1280,14 @@ Starts an offline-only WUA applicability inventory job. Returns a Jobs id; read_
 | `includeHidden` | `bool` | no | `false` | Include hidden updates. |
 | `limit` | `int` | no | `100` | Maximum returned updates; clamped to WindowsServicing:MaxResults. |
 
+## `lock_workstation`
+
+Locks the active console session through LockWorkStation in that session. Requires Vestigo:System:AllowInteractiveLogon. waitSeconds 0 returns after the lock call; 1 through 15 waits for the console to report locked and, when the Credential Provider is registered, for LogonUI to connect. Idempotent when already locked. Does not lock the logon screen.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `waitSeconds` | `int` | no | `5` | Seconds to wait for the lock screen and LogonUI, 0 to 15. |
+
 ## `make_directory`
 
 Creates a directory, including missing parents, inside a root with Write access.
@@ -1116,6 +1366,48 @@ Observes whether frames arrive for one display in the console user's session. ba
 | `backend` | `string` | no | `dxgi` | 'dxgi' or 'wgc'. Only dxgi is implemented. |
 | `durationMs` | `int` | no | `1000` | How long to wait for frames, in milliseconds. Capped by Vestigo:Diagnostics:MaxProbeDuration. |
 
+## `probe_network_latency`
+
+Sends a bounded number of icmp echo or tcp connect samples to one allow-listed destination and returns RTT percentiles, RFC 3550 jitter, sent/received/loss percent, and per-sample status. samples is clamped to 1..Vestigo:Diagnostics:MaxNetworkProbeSamples. The call is capped by MaxLatencyProbeDuration. Requires Vestigo:Diagnostics:AllowNetworkProbes and AllowedProbeDestinations. No packet payloads are captured.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `host` | `string` | yes |  | Host name or IP address. Not a URL. |
+| `port` | `int` | no | `443` | Port for tcp probes, 1-65535. Ignored for icmp except allow-list matching. |
+| `protocol` | `string` | no | `icmp` | icmp or tcp. |
+| `samples` | `int` | no | `10` | Number of samples. Clamped to 1..MaxNetworkProbeSamples. |
+| `includeResolvedAddress` | `bool` | no | `false` | Include the destination in sample errors. Addresses are still omitted unless this is true. |
+
+## `probe_network_path`
+
+Sends ICMP TTL probes from 1 to maxHops and returns per-hop RTT percentiles and loss. Hop addresses are omitted unless includeHopAddresses is true. discoverPmtu performs a bounded don't-fragment binary search for the effective Path MTU and reports a blackhole when timed-out DF probes are seen. maxHops is clamped to 1..Vestigo:Diagnostics:MaxPathProbeHops. Requires Vestigo:Diagnostics:AllowNetworkProbes and AllowedProbeDestinations. No packet payloads are captured.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `host` | `string` | yes |  | Host name or IP address. Not a URL. |
+| `maxHops` | `int` | no | `30` | Maximum hops. Clamped to 1..MaxPathProbeHops. |
+| `samplesPerHop` | `int` | no | `3` | Samples per hop (1-5). |
+| `includeHopAddresses` | `bool` | no | `false` | Include hop IP addresses. |
+| `discoverPmtu` | `bool` | no | `false` | Also search for the effective Path MTU. |
+
+## `probe_scheduler_jitter`
+
+Measures timer wake-drift and tight-spin preemption gaps with QueryPerformanceCounter. Returns latency percentiles and spike counts over 2 ms, 10 ms, and 50 ms. Duration is clamped by MaxSampleDuration.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `durationSeconds` | `int` | no | `5` | Probe window in seconds. |
+
+## `probe_storage_latency`
+
+Creates a temporary probe file in a directory with Write access and compares buffered, unbuffered write-through, FlushFileBuffers, and create/close metadata latency. Requires Vestigo:Performance:AllowStorageProbes. The probe file is deleted afterwards.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `directory` | `string` | yes |  | Existing directory in a root with Write access. |
+| `fileBytes` | `long` | no | `4194304` | Temporary file size in bytes. |
+| `durationSeconds` | `int` | no | `3` | Per-mode window in seconds. |
+
 ## `query_event_log`
 
 Queries a Windows event log channel or an .evtx file under a root with Read access. Use the structured filters or a raw XPath, not both. Results are capped by Vestigo:EventLog:MaxEvents. Messages come from the installed publisher and are null when it is missing.
@@ -1162,13 +1454,18 @@ Reads a page of NDJSON OutputDebugString events from a capture spool. Each line 
 
 ## `read_job_output`
 
-Reads a page of text output from a job. Pass the returned NextOffset to continue.
+Reads a page of job output. Pass the returned NextOffset to continue. stream is combined, stdout, or stderr.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `jobId` | `string` | yes |  | Job identifier. |
-| `offset` | `long` | no | `0` | Byte offset to read from. Use 0 for the beginning. |
+| `offset` | `long` | no | `0` | Byte offset to read from. Use 0 for the beginning. Ignored when fromEnd or startLine is set. |
 | `limit` | `int?` | no | `null` | Maximum bytes to return. Clamped to MaxJobReadBytes. |
+| `stream` | `string` | no | `combined` | combined, stdout, or stderr. |
+| `fromEnd` | `bool` | no | `false` | Return the last limit bytes instead of reading from offset. |
+| `startLine` | `int?` | no | `null` | 1-based line number to start from. Cannot be combined with fromEnd. |
+| `lineCount` | `int?` | no | `null` | Number of lines to return from startLine. |
+| `waitSeconds` | `int` | no | `0` | When a running read made no progress, wait this many seconds for new output. Clamped to MaxReadWait. |
 
 ## `read_json_path`
 
@@ -1215,6 +1512,29 @@ Reads window-event records after afterSequence. waitSeconds long-polls for new r
 | `limit` | `int?` | no | `null` | Maximum records, clamped to Vestigo:MaxReadBatch. |
 | `waitSeconds` | `double` | no | `0` | Seconds to wait for new records, up to Vestigo:MaxReadWait. |
 
+## `reboot_machine`
+
+Restarts this machine with InitiateShutdown SHUTDOWN_RESTART. Requires Vestigo:System:AllowReboot. delaySeconds 0 is immediate (MCP clients drop); 1..315360000 is a cancellable countdown and includes SHUTDOWN_FORCE_SELF because Windows requires it. force adds SHUTDOWN_FORCE_OTHERS so other sessions close without prompting and unsaved work is lost. planned marks the shutdown reason. message is shown during a countdown, at most 512 characters, no control characters. dryRun returns the plan without calling Windows. Local machine only. Never logs the message.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `delaySeconds` | `int` | no | `0` | Seconds to wait. 0 restarts immediately. Maximum 315360000 (ten years). |
+| `force` | `bool` | no | `false` | Close applications without prompting. Unsaved work is lost. |
+| `message` | `string` | no | `null` | Countdown text shown to logged-on users. At most 512 characters. No control characters. |
+| `planned` | `bool` | no | `true` | Mark the shutdown reason as planned. Default true. |
+| `dryRun` | `bool` | no | `false` | Return the planned reboot without calling Windows. |
+
+## `record_wpr_trace`
+
+Starts a bounded WPR recording job that writes a .etl file into a root with Write access. Requires Vestigo:Performance:AllowRawEtlCapture. Profiles are GeneralProfile, CPU, DiskIO, FileIO, Minifilter, Network, or Heap. When the job has finished, the result includes size, SHA-256, and a download link (a one-time ticket when ApiTokens is set) when the output root also has Read access. wait > 0 waits that many seconds.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `output` | `string` | yes |  | New .etl path in a root with Write access. |
+| `profile` | `string` | no | `GeneralProfile` | Allow-listed WPR profile. |
+| `durationSeconds` | `int` | no | `15` | Recording window in seconds. |
+| `wait` | `int` | no | `0` | Seconds to wait (0 to 300) before returning. 0 returns the job immediately. |
+
 ## `remove_class_filter`
 
 Removes a driver service from a device class's upper or lower filter list.
@@ -1243,6 +1563,35 @@ Removes driver store packages by original INF file name (for example mydriver.in
 | `infName` | `string` | yes |  | Original INF base name, no directory, for example mydriver.inf. |
 | `classGuid` | `string` | no | `null` | Optional device class GUID to narrow the match. |
 | `serviceName` | `string` | no | `null` | Optional driver service name to narrow the match. |
+
+## `request_autologon_enable`
+
+Starts a one-time consent request to enable Windows AutoLogon for userName (optional domain, optional logonCount, optional forceAutoLogon). Returns a URL. Display that full URL as a clickable link so a human can open it in their visible desktop browser, or launch that OS browser; do not fetch or open it in a headless, embedded, IDE, or automated browser, and do not ask for the password in chat. After they submit, call get_logon_request. Requires Vestigo:System:AllowAutoLogonChanges. The password is stored as an LSA private secret, never in appsettings.json, MCP results, or logs.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `userName` | `string` | yes |  | Account name, or DOMAIN\user. |
+| `domain` | `string` | no | `null` | Domain or computer name. Omit for a local account. |
+| `logonCount` | `int?` | no | `null` | Optional remaining automatic logons. Omit for persistent AutoLogon. |
+| `forceAutoLogon` | `bool` | no | `false` | Ignore the Shift key that would skip AutoLogon. |
+
+## `request_interactive_logon`
+
+Starts a one-time consent request to sign in or unlock the console as userName from the Windows logon or lock screen. Returns a URL. Display that full URL as a clickable link so a human can open it in their visible desktop browser, or launch that OS browser; do not fetch or open it in a headless, embedded, IDE, or automated browser, and do not ask for the password in chat. After they submit, call get_logon_request. Requires Vestigo:System:AllowInteractiveLogon, the MSI Interactive logon feature, and a locked or logon-screen console. The password is sent only to LogonUI over a SYSTEM-only named pipe.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `userName` | `string` | yes |  | Account name, or DOMAIN\user. |
+| `domain` | `string` | no | `null` | Domain or computer name. Omit for a local account. |
+
+## `request_unlock_workstation`
+
+Starts a one-time consent request to unlock the locked console. Omitting userName uses the locked console user. Returns a URL. Display that full URL as a clickable link so a human can open it in their visible desktop browser, or launch that OS browser; do not fetch or open it in a headless, embedded, IDE, or automated browser, and do not ask for the password in chat. After they submit, call get_logon_request. Requires Vestigo:System:AllowInteractiveLogon, the MSI Interactive logon feature, a locked console, and a connected LogonUI. The password is sent only to LogonUI over a SYSTEM-only named pipe.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `userName` | `string` | no | `null` | Account name, or DOMAIN\user. Omit to use the locked console user. |
+| `domain` | `string` | no | `null` | Domain or computer name. Omit for a local account or when userName is omitted. |
 
 ## `reset_driver_verifier`
 
@@ -1276,6 +1625,19 @@ Stops a service (waiting for Stopped) and starts it again (waiting for Running).
 | `stopDependents` | `bool` | no | `false` | Also stop running dependent services first. |
 | `timeoutSeconds` | `int` | no | `30` | Seconds to wait for each phase, 1 to 300. |
 
+## `restore_config_snapshot`
+
+Writes snapshot bytes back through the file deployer and registry values back through the registry writer. An entry that was absent is deleted when the live file or value exists. A non-empty expectedCurrentHashes map (SHA-256 or absent), keyed by the requested or full file path or by registry keyPath::valueName (optional ::32 or ::64), leaves an entry untouched when the live hash does not match unless force is true. A view-qualified registry hash wins over an unqualified one. A legacy keyPath\valueName key is used only when it matches one value in one view. A legacy key ending in \32 or \64 does not also match a different value whose name ends in \32 or \64. A selected entry omitted from that map conflicts. An omitted or empty map is a normal rollback. The registry hash check is a pre-write read: RegSetValueExW and RegDeleteValueW have no compare-and-swap. Registry writes re-check AllowSnapshotRestore, WriteAllowedPrefixes, and the deny list, and refuse symbolic links. restorePermissions reapplies a captured file security descriptor. verify re-reads file bytes and permissions, or registry existence, type, and SHA-256. Inspect each item status: an earlier entry may already be restored when a later one conflicts or fails.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `name` | `string` | yes |  | Snapshot name. |
+| `paths` | `string[]` | no | `null` | Requested or full paths to roll back. A registry value is keyPath::valueName, with optional ::32 or ::64. An empty value name (keyPath:: or keyPath::::32) is the default value. A legacy keyPath\valueName selector is accepted only when it matches one value in one view. Omit to roll back every entry. An empty list is rejected. |
+| `expectedCurrentHashes` | `Dictionary<string, string>` | no | `null` | Expected live SHA-256, or absent when the target should be missing, keyed by requested or full file path or by registry keyPath::valueName. An empty value name (keyPath:: or keyPath::::32) is the default value. A legacy key matches one value in one view. |
+| `force` | `bool` | no | `false` | Restore even when the live hash does not match expectedCurrentHashes. |
+| `restorePermissions` | `bool` | no | `false` | Reapply the security descriptor captured with the snapshot. |
+| `verify` | `bool` | no | `true` | Re-read the live file and report whether bytes and permissions match the snapshot. |
+
 ## `restore_desktop_session`
 
 Switches the input desktop back to the one recorded before this session was activated, when this session is still the input desktop. If the user or another session has since changed the input desktop, the call returns input_desktop_changed and does not switch. Refuses while a secure desktop is active. Requires Vestigo:Desktop:AllowDesktopSessions.
@@ -1294,17 +1656,40 @@ Applies the snapshot taken before the transaction and reads the topology again. 
 
 ## `restore_window_placement`
 
-Restores a placement saved by set_window_client_rect. The window and process identity are checked again. SetWindowPlacement can let Windows activate the window; Vestigo does not call SetForegroundWindow. Achieved is true only when the measured normal rectangle matches the saved one. Requires Vestigo:Desktop:AllowWindowPlacement.
+Restores a placement saved by set_window_client_rect. The window and process identity are checked again. SetWindowPlacement can let Windows activate the window; Vestigo does not call SetForegroundWindow. Achieved is true only when the measured normal rectangle matches the saved one. The token is rejected when the desktop session, process, or window identity does not match the saved placement. Requires Vestigo:Desktop:AllowWindowPlacement.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `token` | `string` | yes |  | Token returned by set_window_client_rect. |
 | `context` | `string` | no | `interactive` | 'interactive' (default) or 'service'. |
 | `elevated` | `bool` | no | `false` | Interactive only: use the elevated token. |
+| `desktopSessionId` | `string` | no | `null` | Managed desktop session id used when the placement was saved. Omit for the default desktop. |
+
+## `run_powershell`
+
+Runs PowerShell as a job in the Processes module. script is inline text (at most 512 KiB) or scriptPath is a file under a root with Execute access; the two are mutually exclusive. parameters are a JSON object passed on stdin and splatted for a script file, or exposed as $VestigoParams for inline script. Stdin keeps submitted payloads out of the PowerShell command line, disk, and Vestigo's launch log, though PowerShell logging policies can still record scripts and parameters and job spools retain anything the script emits. runtime is auto (pwsh, then Windows PowerShell 5.1), pwsh, or windowsPowerShell. outputMode text formats the success pipeline to stdout; json returns those objects as Data (parsed JSON, not a string) and leaves Write-Host on stdout. errorAction is continue or stop. context, elevated, desktopSessionId, and sessionId match run_process, including Vestigo:Processes:AllowSessionTargeting. timeoutSeconds is the execution limit (clamped to 1..600, default 60). wait is seconds to wait (clamped to 0..300, default 30); 0 returns after launch is observed.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `script` | `string` | no | `null` | Inline PowerShell script. Mutually exclusive with scriptPath. At most 512 KiB of UTF-8. |
+| `scriptPath` | `string` | no | `null` | Script file under a root with Execute access (name:relative\path or absolute). Mutually exclusive with script. |
+| `parameters` | `Dictionary<string, JsonElement>` | no | `null` | JSON object passed on stdin. Script files receive it as splatted parameters. Inline scripts read $VestigoParams. Never interpolated into the command line. |
+| `runtime` | `string` | no | `auto` | auto (default: pwsh, then Windows PowerShell 5.1), pwsh, or windowsPowerShell. |
+| `outputMode` | `string` | no | `text` | text (default) formats pipeline output to stdout. json returns it as Data and leaves Write-Host on stdout. |
+| `jsonDepth` | `int` | no | `4` | ConvertTo-Json depth for outputMode json. Clamped to 1..16. |
+| `errorAction` | `string` | no | `continue` | continue (default) or stop. Sets $ErrorActionPreference. |
+| `context` | `string` | no | `service` | 'service' (default) or 'interactive'. |
+| `sessionId` | `int?` | no | `null` | Interactive only: target an explicit WTS session id. Requires Vestigo:Processes:AllowSessionTargeting. Refused together with desktopSessionId before that gate is checked. |
+| `elevated` | `bool` | no | `false` | Interactive only: run with the elevated linked token. |
+| `desktopSessionId` | `string` | no | `null` | Managed desktop session id from create_desktop_session. Requires context interactive. Cannot be combined with sessionId. |
+| `workingDirectory` | `string` | no | `null` | Working directory under a root with Read access. Defaults to the PowerShell executable's directory. |
+| `env` | `Dictionary<string, string>` | no | `null` | Environment variable overrides. |
+| `timeoutSeconds` | `int` | no | `60` | Execution limit in seconds. Clamped to 1..600. The process tree is killed and the job fails with execution_timed_out. |
+| `wait` | `int` | no | `30` | Seconds to wait (clamped to 0..300) before returning. 0 returns after launch is observed. |
 
 ## `run_process`
 
-Starts a process as a job. path is a file under a root with Execute access (name:relative\path or absolute), or a bare name such as cmd.exe when AllowPathLookup is enabled. .ps1 files run through pwsh.exe, else powershell.exe. context 'service' runs as the Vestigo service account; 'interactive' runs as the console user on winsta0\default unless desktopSessionId selects a managed test desktop. elevated: true uses the linked administrator token. The result reports the process id, Windows session, window station, desktop, and elevation actually used. stdout and stderr go to the job output. wait > 0 waits that many seconds and returns the output tail; wait 0 returns the job id immediately.
+Starts a process as a job. path is a file under a root with Execute access (name:relative\path or absolute), or a bare name such as cmd.exe when AllowPathLookup is enabled. .ps1 files run through pwsh.exe, else powershell.exe. context 'service' runs as the Vestigo service account; 'interactive' runs as the console user on winsta0\default unless desktopSessionId selects a managed test desktop or sessionId targets an explicit Windows session (requires Vestigo:Processes:AllowSessionTargeting). elevated: true uses the linked administrator token. The result reports the process id, Windows session, window station, desktop, and elevation actually used. stdout and stderr go to separate job spools. outputStream selects the tail returned when wait > 0. timeoutSeconds is an execution limit. wait > 0 waits that many seconds and returns the output tail; wait 0 returns after launch is observed, including an immediate launch failure.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1315,7 +1700,10 @@ Starts a process as a job. path is a file under a root with Execute access (name
 | `context` | `string` | no | `service` | 'service' (default) or 'interactive'. |
 | `elevated` | `bool` | no | `false` | Interactive only: run with the elevated linked token. |
 | `desktopSessionId` | `string` | no | `null` | Managed desktop session id from create_desktop_session. Requires context interactive. Omit to keep winsta0\default. |
-| `wait` | `int` | no | `0` | Seconds to wait (0 to 300) before returning. 0 returns the job id immediately. |
+| `sessionId` | `int?` | no | `null` | Interactive only: target an explicit WTS session id from list_logon_sessions (including active RDP or disconnected user sessions). Requires Vestigo:Processes:AllowSessionTargeting. Never reconnects, unlocks, or elevates silently. |
+| `wait` | `int` | no | `0` | Seconds to wait (0 to 300) before returning. 0 returns after launch is observed. |
+| `timeoutSeconds` | `int?` | no | `null` | Execution limit in seconds, from 1 to 3600. The process tree is killed and the job fails with execution_timed_out. |
+| `outputStream` | `string` | no | `combined` | Stream returned when wait > 0: combined, stdout, or stderr. |
 
 ## `run_scheduled_task`
 
@@ -1326,6 +1714,28 @@ Starts a task now. It runs as the task's own principal (often SYSTEM), not as th
 | `path` | `string` | yes |  | Task path such as \Vendor\Nightly. |
 | `arguments` | `string[]` | no | `null` | Optional parameters passed to the task's actions (replace $(Arg0), $(Arg1), ...). |
 | `wait` | `int` | no | `0` | Seconds to wait (0 to 300) before returning. 0 returns immediately. |
+
+## `sample_performance_counters`
+
+Samples English PDH counters over a bounded window and returns min/avg/p50/p95/p99/max per counter. preset is overview, storage, cpu, memory, network, network_rss, or hypervisor. paths may add extra English PDH paths. Duration is clamped by Vestigo:Performance:MaxSampleDuration. Interval is at least MinSampleIntervalMilliseconds.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `preset` | `string` | no | `overview` | Curated preset: overview, storage, cpu, memory, network, network_rss, or hypervisor. |
+| `paths` | `string[]` | no | `null` | Optional extra English PDH paths, for example \\Processor(_Total)\\% DPC Time. |
+| `durationSeconds` | `int` | no | `5` | Sampling window in seconds. |
+| `intervalMs` | `int` | no | `1000` | Sampling interval in milliseconds. |
+
+## `sample_process_metrics`
+
+Takes a bounded delta snapshot of process CPU, disk/I/O bytes and ops, page faults, working set, private bytes, handle/thread/GDI/USER counts, priority class, and EcoQoS/Efficiency Mode. PID 0 and 4 are omitted.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `durationSeconds` | `int` | no | `2` | Sampling window in seconds. |
+| `pid` | `int?` | no | `null` | Optional process id. Omit to rank the busiest processes. |
+| `name` | `string` | no | `null` | Optional case-insensitive process-name substring. |
+| `limit` | `int` | no | `20` | Maximum processes to return. |
 
 ## `scan_etl_metadata`
 
@@ -1353,18 +1763,24 @@ Searches a text file, or every file under a directory, inside a root with Read a
 
 ## `send_input`
 
-Injects mouse and keyboard input as the console user. actions run in order: move, click (button, count), down, up, scroll (deltaY notches down, deltaX right), drag (x,y to toX,toY), type (text as Unicode characters), key (a key or chord such as enter, ctrl+c, alt+f4, win+r) and wait (milliseconds). A point is elementId from inspect_screen or find_on_screen, or x and y: in the pixels of the returned image when captureId is set, otherwise absolute virtual-screen physical pixels. focusWindow (hex handle from list_windows) is brought to the foreground first. click and key accept holdMilliseconds. Any action accepts delayAfterMilliseconds. observe:true waits observeDelayMs, then compares a fresh inspect_screen result with one taken before the input. injection.status submitted means SendInput accepted the events. response.status observed means the screen, window, or elements changed. A submitted injection is not an observed application response. observe needs Vestigo:Desktop:AllowScreenshots. desktopSessionId sends input to that managed desktop only when it is already the input desktop and does not activate it. Cannot reach the secure desktop (UAC prompt, lock screen, Ctrl+Alt+Del) and cannot reach elevated windows unless elevated=true. Requires Vestigo:Input:AllowInput. Interactive session only.
+Injects mouse and keyboard input as the console user. actions run in order: move, click (button, count), down, up, scroll (deltaY notches down, deltaX right), drag (x,y to toX,toY), type (text as Unicode characters by default; inputMode "keys" types virtual keys from the keyboard layout of the window that receives them; an unsupported character returns its position and sends nothing for that action; a different receiving-window layout during the action is layout_changed, and a Caps Lock change is caps_lock_changed; either sends no further characters), key (a key or chord such as enter, ctrl+c, alt+f4, win+r) and wait (milliseconds). A point is elementId from inspect_screen or find_on_screen, or x and y: in the pixels of the returned image when captureId is set, otherwise absolute virtual-screen physical pixels. focusWindow (hex handle from list_windows) is brought to the foreground first. requireFocus defaults to false. When true, focusWindow is required and must be the foreground window in that session immediately before the first input submission and before every later submission, including after waits. A mismatch or a closed window before any event is submitted returns injection.status rejected, the requested and actual HWNDs, and submittedEvents 0. If focus is lost after events were submitted, the batch stops, injection.status is partial, and keys or buttons this batch still holds are released. focusActual is the foreground window from the check that stopped the batch. Cleanup retries a release SendInput did not fully accept. If a held input remains down, stopReason reports the accepted release count. Calls that target the same input desktop run one at a time until the helper exits, including those releases. Windows can change the foreground between that check and SendInput, and a mouse click still goes to the window under the pointer. injection.status submitted means SendInput accepted the events into the input stream. injection.timing is captured in the helper around the first and last native submission that accepted events: utc, qpcTicks and qpcFrequency for the same host. Tick values are decimal strings so they stay exact. The interval excludes helper startup, RPC, trailing waits and observe delays. Cleanup releases are inside the interval when includesCleanupReleases is true. A rejection before any submission omits timing. click and key accept holdMilliseconds. Any action accepts delayAfterMilliseconds. observe:true waits observeDelayMs, then compares a fresh inspect_screen result with one taken before the input, except when injection.status is rejected. response.status observed means the screen, window, or elements changed. A submitted injection is not an observed application response. observe needs Vestigo:Desktop:AllowScreenshots. observeMode 'full' (default) compares pixels, window bounds and title, and UI Automation and OCR elements. 'pixels' skips UI Automation and OCR in both inspections and compares pixels only: observed when they changed, no-response when they did not, inconclusive when the comparison failed. observeCropX, observeCropY, observeCropWidth and observeCropHeight (all four, unscaled physical pixels relative to the window, observeWindowHandle required) crop both inspections the same way as inspect_screen, clip a partial overlap, and the returned captureId and image coordinates match the effective crop. The crop never changes where input goes. desktopSessionId sends input to that managed desktop only when it is already the input desktop and does not activate it. Cannot reach the secure desktop (UAC prompt, lock screen, Ctrl+Alt+Del) and cannot reach elevated windows unless elevated=true. Requires Vestigo:Input:AllowInput. Interactive session only.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `actions` | `List<InputActionSpec>` | yes |  | Actions to perform in order. |
 | `captureId` | `string` | no | `null` | captureId that element ids and x,y refer to. |
 | `focusWindow` | `string` | no | `null` | Hex window handle from list_windows to focus first. |
+| `requireFocus` | `bool` | no | `false` | When true, focusWindow must be the foreground window immediately before every submission. Default false. |
 | `observe` | `bool` | no | `false` | Return a fresh inspect_screen result after the actions. |
 | `observeDelayMs` | `int` | no | `300` | Milliseconds to wait before observing, 0 to 5000. Default 300. |
 | `observeWindowHandle` | `string` | no | `null` | Observe only: window handle to inspect instead of the whole desktop. |
 | `imageMode` | `string` | no | `annotated` | Observe only: 'annotated' (default), 'raw' or 'none'. |
 | `maxEdge` | `int` | no | `1280` | Observe only: longest edge of the returned image, 320 to 3840. |
+| `observeMode` | `string` | no | `full` | Observe only: 'full' (default) keeps OCR, UI Automation and window comparison. 'pixels' compares pixels only and skips OCR and UI Automation. |
+| `observeCropX` | `int?` | no | `null` | Observe only: window-relative crop left in unscaled physical pixels. Pass the other three crop fields and observeWindowHandle too. Does not affect input. |
+| `observeCropY` | `int?` | no | `null` | Observe only: window-relative crop top in unscaled physical pixels. |
+| `observeCropWidth` | `int?` | no | `null` | Observe only: window-relative crop width in physical pixels. Must be greater than zero. |
+| `observeCropHeight` | `int?` | no | `null` | Observe only: window-relative crop height in physical pixels. Must be greater than zero. |
 | `elevated` | `bool` | no | `false` | Use the elevated token, needed to reach elevated windows. |
 | `desktopSessionId` | `string` | no | `null` | Managed desktop session id. The session must already be the input desktop. |
 
@@ -1435,7 +1851,7 @@ Sets the kernel WHQL developer test mode policy that allows traditional cross-si
 
 ## `set_window_client_rect`
 
-Moves and sizes a window so its client area matches x,y,width,height in physical virtual-screen pixels. The call accounts for the window's current decorations and DPI, then measures the result. Achieved is true only when the measured client rectangle matches. Windows or the application may alter the request; that is reported instead of being treated as success. Activation and Z-order are preserved by SetWindowPos flags. savePlacement stores the previous placement for restore_window_placement. The token does not survive a service restart. Requires Vestigo:Desktop:AllowWindowPlacement. context service changes a window in the service session; interactive changes the console user's window and needs an elevated helper for an elevated window.
+Moves and sizes a window so its client area matches x,y,width,height in physical virtual-screen pixels. The call accounts for the window's current decorations and DPI, then measures the result. Achieved is true only when the measured client rectangle matches. Windows or the application may alter the request; that is reported instead of being treated as success. Activation and Z-order are preserved by SetWindowPos flags. savePlacement stores the previous placement for restore_window_placement. The token does not survive a service restart and is bound to the desktop session that saved it. Requires Vestigo:Desktop:AllowWindowPlacement. desktopSessionId targets a managed desktop without activating it. context service changes a window in the service session; interactive changes the console user's window and needs an elevated helper for an elevated window.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1450,6 +1866,7 @@ Moves and sizes a window so its client area matches x,y,width,height in physical
 | `savePlacement` | `bool` | no | `false` | Save the current placement and return a restore token. |
 | `context` | `string` | no | `interactive` | 'interactive' (default) or 'service'. |
 | `elevated` | `bool` | no | `false` | Interactive only: use the elevated token. |
+| `desktopSessionId` | `string` | no | `null` | Managed desktop session id. Omit for the console user's default desktop. The desktop is not activated. |
 
 ## `snapshot_display_layout`
 
@@ -1458,6 +1875,7 @@ Captures every CCD path, including inactive ones. topology is single, clone, ext
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `elevated` | `bool` | no | `false` | Use the elevated token. |
+| `desktopSessionId` | `string` | no | `null` | Managed desktop session id the helper runs on. Omit for winsta0\default. The desktop is not activated. |
 
 ## `stage_kernel_dump`
 
@@ -1498,13 +1916,14 @@ Starts the single DebugViewConsole capture of OutputDebugString messages. Events
 
 ## `start_display_layout_transaction`
 
-Validates and applies a layout for targets that are already active. The original topology is saved before the change. persistent defaults to false and is the only way the change is also written to the display database. Only one transaction can be open. Cancellation of this call attempts to restore the original layout. A later client disconnect does not, because MCP is stateless; the lease restores it. Service shutdown and the next service start also attempt restore. External display changes are reported and cannot be blocked. This tool does not create or remove virtual displays. Requires Vestigo:Desktop:AllowDisplayLayoutChanges.
+Validates and applies a layout for targets that are already active. The original topology is saved before the change. persistent defaults to false and is the only way the change is also written to the display database. Only one transaction can be open. Cancellation of this call attempts to restore the original layout. A later client disconnect does not, because MCP is stateless; the lease restores it. Service shutdown and the next service start also attempt restore. External display changes are reported and cannot be blocked. Windows lets only the input desktop change the display configuration (otherwise SetDisplayConfig fails with access denied, native error 5). While a managed desktop is active, pass its desktopSessionId so the change runs there; an inactive session is refused with unsupported_on_inactive_desktop and nothing is switched. The transaction remembers the desktop; observe and restore run on whichever desktop is the input desktop when they start (observe looks again after a failed sample), the default desktop when no managed one is. This tool does not create or remove virtual displays. Requires Vestigo:Desktop:AllowDisplayLayoutChanges.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `targets` | `List<DisplayTargetChange>` | yes |  | Active targets to reposition or change mode. Identity must match snapshot_display_layout. |
 | `persistent` | `bool` | no | `false` | Write the change to the display database. Leave false for a temporary test layout. |
 | `elevated` | `bool` | no | `false` | Use the elevated token. |
+| `desktopSessionId` | `string` | no | `null` | Managed desktop session id that is the input desktop. Omit for winsta0\default, which Windows refuses while a managed desktop is active. Nothing is switched. |
 
 ## `start_remote_debugger`
 
@@ -1614,6 +2033,12 @@ Stops a window-event capture and unhooks its helper. Already-stopped captures re
 | --- | --- | --- | --- | --- |
 | `id` | `string` | yes |  | Capture id. |
 
+## `stop_wpr_trace`
+
+Stops an active Vestigo-owned WPR recording and flushes the .etl file.
+
+No parameters.
+
 ## `tail_text_file`
 
 Returns the last lines of a text file under a root with Read access. The file is opened with shared access so active logs can be read. Encoding is detected from a UTF-8 or UTF-16 byte order mark, otherwise UTF-8. Returns a cursor for read_text_file_since.
@@ -1650,7 +2075,7 @@ Captures a PNG of the console user's desktop. target 'desktop' (default) is the 
 
 ## `test_endpoint`
 
-Observes one destination from Vestigo's own network context, which can differ from an application's routing, proxy, or credentials. protocol 'dns' resolves the host, 'tcp' also connects, 'tls' also performs a TLS handshake with certificate name and chain validation, and 'udp' sends one datagram. udp outcome 'sent' does not prove the peer is reachable: a blocked UDP port can fail silently. stun true, only with udp, sends one STUN binding request and waits for a matching response. A missing response is not a firewall block. The mapped address is unauthenticated. quic returns protocol_unsupported. The direct probe contacts only the host and port given here, and only when that host, or that host and port, is listed in Vestigo:Diagnostics:AllowedProbeDestinations. TLS chain building may also contact Authority Information Access issuer servers. Revocation checks may contact revocation servers when Vestigo:Diagnostics:AllowOnlineRevocation is enabled. timeoutMs is capped by Vestigo:Diagnostics:MaxEndpointProbeDuration, and a udp call is also capped by Vestigo:Diagnostics:MaxUdpProbeDuration. A udp datagram is at most Vestigo:Diagnostics:MaxUdpPayloadBytes. includeResolvedAddress reports the addresses used. A TCP result is not a measure of media quality, jitter, or loss. No payloads, headers, or credentials are read. Requires Vestigo:Diagnostics:AllowNetworkProbes.
+Observes one destination from Vestigo's own network context, which can differ from an application's routing, proxy, or credentials. protocol 'dns' resolves the host, 'tcp' also connects, 'tls' also performs a TLS handshake with certificate name and chain validation, and 'udp' sends one datagram. udp outcome 'sent' does not prove the peer is reachable: a blocked UDP port can fail silently. stun true, only with udp, sends one STUN binding request and waits for a matching response. A missing response is not a firewall block. The mapped address is unauthenticated. quic returns protocol_unsupported. The direct probe contacts only the host and port given here, and only when that host, or that host and port, is listed in Vestigo:Diagnostics:AllowedProbeDestinations. TLS chain building may also contact Authority Information Access issuer servers. Revocation checks may contact revocation servers when Vestigo:Diagnostics:AllowOnlineRevocation is enabled. timeoutMs is capped by Vestigo:Diagnostics:MaxEndpointProbeDuration, and a udp call is also capped by Vestigo:Diagnostics:MaxUdpProbeDuration. A udp datagram is at most Vestigo:Diagnostics:MaxUdpPayloadBytes. includeResolvedAddress reports the addresses used. A TCP result is not a measure of media quality, jitter, or loss. No payloads, headers, or credentials are read. Optional timing fields report DNS, TCP connect, TLS handshake, and STUN RTT in milliseconds when those stages ran. Requires Vestigo:Diagnostics:AllowNetworkProbes.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -1709,12 +2134,47 @@ Checks the embedded Authenticode signature and, when the file has none, the Wind
 | `revocation` | `string` | no | `cacheOnly` | none, cacheOnly (default), or online. |
 | `includeSigner` | `bool` | no | `false` | Include signer subject, issuer, and thumbprint. |
 
+## `wait_for_condition`
+
+Waits until a condition stays true, or until the timeout elapses. kind is process_started, process_exited, service_state, path_exists, path_absent, file_content_match, tcp_endpoint_ready, window_present, window_absent, or job_terminal. A disabled owning module fails with module_disabled and does not poll. timeoutSeconds is clamped to 1..300, pollIntervalMs to 100..5000 (at least 500 for window kinds), and stabilityMs to 0..30000. The condition must remain true for stabilityMs; a false check restarts that clock. Timeout returns success with Satisfied false and TimedOut true. file_content_match returns only a short snippet and does not log file contents. Loopback tcp_endpoint_ready is allowed directly. Any other destination requires Diagnostics, AllowNetworkProbes, and AllowedProbeDestinations. job_terminal waits on the job instead of polling.
+
+| Parameter | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `kind` | `string` | yes |  | process_started, process_exited, service_state, path_exists, path_absent, file_content_match, tcp_endpoint_ready, window_present, window_absent, or job_terminal. |
+| `pid` | `int?` | no | `null` | Process id. For process_exited, a later start time means the original process exited. |
+| `processName` | `string` | no | `null` | Process name, with or without .exe. Case-insensitive. |
+| `sessionId` | `int?` | no | `null` | Windows session id. For windows, this filters the enumerated session and does not retarget the helper. |
+| `expectedStartTimeUtc` | `DateTimeOffset?` | no | `null` | Process start time. For process_exited this requires pid. A different start time on that pid means the original process exited. An unreadable start time does not. |
+| `serviceName` | `string` | no | `null` | Windows service name. |
+| `expectedState` | `string` | no | `null` | stopped, start_pending, stop_pending, running, continue_pending, pause_pending, or paused. |
+| `path` | `string` | no | `null` | root:relative\path or an absolute path inside a root with Read access. |
+| `entryType` | `string` | no | `null` | any (default), file, or directory. |
+| `pattern` | `string` | no | `null` | Literal text, or a regular expression when isRegex is true. Required for file_content_match. |
+| `isRegex` | `bool` | no | `false` | When true, pattern is a regular expression with a one-second timeout. Default is an ordinal literal. |
+| `fromOffset` | `long?` | no | `null` | Byte offset to start reading. Cannot be combined with tailBytes. The read is at most 1 MiB. |
+| `tailBytes` | `int?` | no | `null` | Read only the last N bytes, clamped to 1 MiB. Cannot be combined with fromOffset. |
+| `host` | `string` | no | `null` | Host name or IP address. Loopback and localhost skip the Diagnostics probe gate. |
+| `port` | `int?` | no | `null` | TCP port, 1-65535. |
+| `titleRegex` | `string` | no | `null` | Case-insensitive regular expression matched against window titles, with a one-second timeout. |
+| `className` | `string` | no | `null` | Window class name, case-insensitive. |
+| `context` | `string` | no | `null` | interactive (default) or service. |
+| `jobId` | `string` | no | `null` | Job id for job_terminal. |
+| `expectedStates` | `string[]` | no | `null` | Terminal states to accept: succeeded, failed, or cancelled. Omit to accept any finished job. |
+| `timeoutSeconds` | `int` | no | `30` | Maximum seconds to wait. Clamped to 1..300. |
+| `pollIntervalMs` | `int` | no | `500` | Milliseconds between checks. Clamped to 100..5000, and at least 500 for window kinds. |
+| `stabilityMs` | `int` | no | `0` | Milliseconds the condition must stay true. A false check resets the clock. Clamped to 0..30000. Ignored for job_terminal. |
+
 ## `wait_job`
 
-Waits up to the given number of seconds for a job to finish and returns its state.
+Waits up to the given number of seconds for a job to finish and returns its state. includeOutput attaches one output page.
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `jobId` | `string` | yes |  | Job identifier. |
 | `timeoutSeconds` | `int` | no | `30` | Maximum seconds to wait, 0 to 300. |
+| `includeOutput` | `bool` | no | `false` | When true, attach one page of output. |
+| `stream` | `string` | no | `combined` | combined, stdout, or stderr. Used when includeOutput is true. |
+| `outputOffset` | `long` | no | `0` | Byte offset used when tail is false. |
+| `outputLimit` | `int?` | no | `null` | Maximum bytes of output to attach. Clamped to MaxJobReadBytes. |
+| `tail` | `bool` | no | `true` | When true, attach the end of the stream instead of reading from outputOffset. |
 

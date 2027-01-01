@@ -21,6 +21,10 @@ static class Program
     internal const string EnvNefcon = "VESTIGO_INSTALLER_NEFCON";
     internal const string EnvDebugView = "VESTIGO_INSTALLER_DEBUGVIEW";
     internal const string EnvRipgrep = "VESTIGO_INSTALLER_RIPGREP";
+    internal const string EnvCredentialProvider = "VESTIGO_INSTALLER_CREDPROVIDER";
+    internal const string EnvInputHelper = "VESTIGO_INSTALLER_INPUTHELPER";
+    const string InputHelperExecutableName = "Vestigo.InputHelper.exe";
+    const string CredentialProviderFileName = "Vestigo.CredentialProvider.dll";
     const string NefconExecutableName = "nefconc.exe";
     const string NefconLicenseName = "nefcon-LICENSE.txt";
     const string DebugViewExecutableName = "DebugViewConsole.exe";
@@ -32,6 +36,10 @@ static class Program
     const string UpdaterConfigurationName = "Nefarius_Vestigo_Updater.json";
     const string NoticesName = "THIRD-PARTY-NOTICES.txt";
     const string ActionsPackageName = "Vestigo.Installer.Actions.CA.dll";
+    const string AssetsDirectoryName = "Assets";
+    const string BannerImageName = "banner.bmp";
+    const string DialogImageName = "dialog.bmp";
+    const string ProductIconName = "vestigo.ico";
 
     static int Main(string[] args)
     {
@@ -43,9 +51,27 @@ static class Program
             string licensePath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "License.rtf"));
             string updaterConfigurationPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, UpdaterConfigurationName));
             string noticesPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, NoticesName));
+            string bannerPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, AssetsDirectoryName, BannerImageName));
+            string dialogPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, AssetsDirectoryName, DialogImageName));
+            string productIconPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, AssetsDirectoryName, ProductIconName));
             if (!System.IO.File.Exists(licensePath))
             {
                 throw new FileNotFoundException($"License file not found: {licensePath}");
+            }
+
+            if (!System.IO.File.Exists(bannerPath))
+            {
+                throw new FileNotFoundException($"Installer banner bitmap not found: {bannerPath}");
+            }
+
+            if (!System.IO.File.Exists(dialogPath))
+            {
+                throw new FileNotFoundException($"Installer dialog bitmap not found: {dialogPath}");
+            }
+
+            if (!System.IO.File.Exists(productIconPath))
+            {
+                throw new FileNotFoundException($"Installer product icon not found: {productIconPath}");
             }
 
             if (!System.IO.File.Exists(updaterConfigurationPath))
@@ -91,6 +117,16 @@ static class Program
                 throw new ArgumentException($"The ripgrep executable must be named {RipgrepExecutableName}.");
             }
 
+            if (!string.Equals(Path.GetFileName(options.CredentialProviderDll), CredentialProviderFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException($"The Credential Provider DLL must be named {CredentialProviderFileName}.");
+            }
+
+            if (!string.Equals(Path.GetFileName(options.InputHelperExe), InputHelperExecutableName, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException($"The input helper executable must be named {InputHelperExecutableName}.");
+            }
+
             if (!string.Equals(Path.GetFileName(options.UpdaterExe), UpdaterExecutableName, StringComparison.OrdinalIgnoreCase))
             {
                 throw new ArgumentException(
@@ -111,6 +147,7 @@ static class Program
 
             // One child feature per module; nesting follows the module dependencies. Each owns only a registry marker
             // so Windows Installer tracks its state; the binaries all live in the Server feature.
+            // External plugins are independently deployed in protected ProgramData storage, never MSI features.
             Dictionary<string, Feature> moduleFeatures = new(StringComparer.OrdinalIgnoreCase);
             List<RegKey> moduleRegistry = [];
             foreach (ModuleDefinition module in ModuleSelection.All)
@@ -128,6 +165,7 @@ static class Program
                 });
             }
 
+            WixSharp.File inputHelper = new(feature, options.InputHelperExe);
             Files files = new(feature, Path.Combine(options.ServerPublishDir, "*.*"), IncludeInPublishedFile)
             {
                 OnProcess = file =>
@@ -161,6 +199,7 @@ static class Program
                 new Dir(
                     @"%ProgramFiles64Folder%\Nefarius Software Solutions\Vestigo",
                     files,
+                    inputHelper,
                     new WixSharp.File(updaterFeature, options.UpdaterExe),
                     new WixSharp.File(updaterFeature, updaterConfigurationPath),
                     new WixSharp.File(feature, noticesPath),
@@ -171,12 +210,29 @@ static class Program
                         new WixSharp.File(feature, options.DebugViewExe),
                         new WixSharp.File(feature, debugViewLicensePath),
                         new WixSharp.File(feature, options.RipgrepExe),
-                        new WixSharp.File(feature, ripgrepLicensePath))),
+                        new WixSharp.File(feature, ripgrepLicensePath)),
+                    // Stage the Credential Provider DLL with the Server feature (inert until registered by
+                    // VestigoDeployCredentialProvider when &SystemInteractiveLogon=3) so every module feature
+                    // stays registry-only and Modify never requires the original MSI CAB.
+                    new Dir(
+                        feature,
+                        "credential-provider",
+                        new WixSharp.File(feature, options.CredentialProviderDll))),
                 new RegKey(
                     updaterFeature,
                     RegistryHive.LocalMachine,
                     registry.Key,
                     new RegValue(registry.Value, version.ToString()) { Win64 = true })
+                {
+                    Win64 = true
+                },
+                // Windows Installer keeps ARPPRODUCTICON under Installer\Products only; Settings > Apps and
+                // third-party inventories read DisplayIcon, so point it at the installed executable's icon.
+                new RegKey(
+                    feature,
+                    RegistryHive.LocalMachine,
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\[ProductCode]",
+                    new RegValue("DisplayIcon", "[INSTALLDIR]Vestigo.exe,0") { Win64 = true })
                 {
                     Win64 = true
                 },
@@ -191,11 +247,14 @@ static class Program
                 Scope = InstallScope.perMachine,
                 UI = WUI.WixUI_FeatureTree,
                 LicenceFile = licensePath,
+                BannerImage = bannerPath,
+                BackgroundImage = dialogPath,
                 Version = version,
                 OutDir = options.OutputDir,
                 OutFileName = "Vestigo-v" + version
             };
             project.ControlPanelInfo.Manufacturer = Manufacturer;
+            project.ControlPanelInfo.ProductIcon = productIconPath;
             project.MajorUpgrade = MajorUpgrade.Default;
             WixExtension.UI.PreferredVersion = "5.0.2";
             AspNetRuntimeCheck.Apply(project);
@@ -335,6 +394,10 @@ static class Program
 
         public required string RipgrepExe { get; init; }
 
+        public required string CredentialProviderDll { get; init; }
+
+        public required string InputHelperExe { get; init; }
+
         public static Options Parse(string[] args)
         {
             string cwd = Directory.GetCurrentDirectory();
@@ -344,7 +407,9 @@ static class Program
             string nefcon = "";
             string debugView = "";
             string ripgrep = "";
-            ApplyEnvironmentOverrides(ref server, ref output, ref updater, ref nefcon, ref debugView, ref ripgrep);
+            string credprovider = "";
+            string inputHelper = "";
+            ApplyEnvironmentOverrides(ref server, ref output, ref updater, ref nefcon, ref debugView, ref ripgrep, ref credprovider, ref inputHelper);
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -373,6 +438,14 @@ static class Program
                 {
                     ripgrep = RequirePath(args, ref i, "ripgrep");
                 }
+                else if (argument is "--credprovider")
+                {
+                    credprovider = RequirePath(args, ref i, "credprovider");
+                }
+                else if (argument is "--inputhelper")
+                {
+                    inputHelper = RequirePath(args, ref i, "inputhelper");
+                }
                 else if (argument is "--help" or "-h")
                 {
                     Console.WriteLine("""
@@ -384,8 +457,10 @@ static class Program
                           --nefcon,    -n <file>  Staged nefconc.exe (installed under tools\)
                           --debugview     <file>  Staged DebugViewConsole.exe (installed under tools\)
                           --ripgrep       <file>  Staged rg.exe (installed under tools\)
+                          --credprovider  <file>  Staged Vestigo.CredentialProvider.dll (installed under credential-provider\)
+                          --inputhelper   <file>  Staged Vestigo.InputHelper.exe (installed next to Vestigo.exe)
 
-                        Environment: VESTIGO_INSTALLER_SERVER, VESTIGO_INSTALLER_OUT, VESTIGO_INSTALLER_UPDATER, VESTIGO_INSTALLER_NEFCON, VESTIGO_INSTALLER_DEBUGVIEW, VESTIGO_INSTALLER_RIPGREP
+                        Environment: VESTIGO_INSTALLER_SERVER, VESTIGO_INSTALLER_OUT, VESTIGO_INSTALLER_UPDATER, VESTIGO_INSTALLER_NEFCON, VESTIGO_INSTALLER_DEBUGVIEW, VESTIGO_INSTALLER_RIPGREP, VESTIGO_INSTALLER_CREDPROVIDER, VESTIGO_INSTALLER_INPUTHELPER
                         """);
                     Environment.Exit(0);
                 }
@@ -402,7 +477,9 @@ static class Program
                 UpdaterExe = updater,
                 NefconExe = nefcon,
                 DebugViewExe = debugView,
-                RipgrepExe = ripgrep
+                RipgrepExe = ripgrep,
+                CredentialProviderDll = credprovider,
+                InputHelperExe = inputHelper
             };
         }
 
@@ -445,6 +522,26 @@ static class Program
                 throw new FileNotFoundException($"ripgrep executable not found: {RipgrepExe}");
             }
 
+            if (!string.Equals(Path.GetFileName(CredentialProviderDll), CredentialProviderFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException($"The Credential Provider DLL must be named {CredentialProviderFileName}.");
+            }
+
+            if (!System.IO.File.Exists(CredentialProviderDll))
+            {
+                throw new FileNotFoundException($"Credential Provider DLL not found: {CredentialProviderDll}");
+            }
+
+            if (!string.Equals(Path.GetFileName(InputHelperExe), InputHelperExecutableName, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException($"The input helper executable must be named {InputHelperExecutableName}.");
+            }
+
+            if (!System.IO.File.Exists(InputHelperExe))
+            {
+                throw new FileNotFoundException($"Input helper executable not found: {InputHelperExe}");
+            }
+
             Directory.CreateDirectory(OutputDir);
         }
 
@@ -454,7 +551,9 @@ static class Program
             ref string updater,
             ref string nefcon,
             ref string debugView,
-            ref string ripgrep)
+            ref string ripgrep,
+            ref string credprovider,
+            ref string inputHelper)
         {
             string? ripgrepOverride = Environment.GetEnvironmentVariable(EnvRipgrep);
             if (!string.IsNullOrWhiteSpace(ripgrepOverride))
@@ -490,6 +589,18 @@ static class Program
             if (!string.IsNullOrWhiteSpace(updaterOverride))
             {
                 updater = Path.GetFullPath(updaterOverride);
+            }
+
+            string? credproviderOverride = Environment.GetEnvironmentVariable(EnvCredentialProvider);
+            if (!string.IsNullOrWhiteSpace(credproviderOverride))
+            {
+                credprovider = Path.GetFullPath(credproviderOverride);
+            }
+
+            string? inputHelperOverride = Environment.GetEnvironmentVariable(EnvInputHelper);
+            if (!string.IsNullOrWhiteSpace(inputHelperOverride))
+            {
+                inputHelper = Path.GetFullPath(inputHelperOverride);
             }
         }
 

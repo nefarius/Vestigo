@@ -40,7 +40,7 @@ if ($null -ne (Get-Command "dotnet" -ErrorAction SilentlyContinue)) {
         $ErrorActionPreference = "SilentlyContinue"
         $InstalledVersion = "$(dotnet --version 2>$null)"
         $InstalledExitCode = $LASTEXITCODE
-        $InstalledRuntimes = "$(dotnet --list-runtimes 2>$null)"
+        $InstalledRuntimes = (dotnet --list-runtimes 2>$null) -join "`n"
         $RuntimesExitCode = $LASTEXITCODE
     }
     finally {

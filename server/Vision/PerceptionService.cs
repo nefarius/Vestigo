@@ -43,14 +43,41 @@ public sealed class PerceptionService(
 
     public CaptureCache Cache { get; } = cache;
 
+    /// <summary>Test seam for <see cref="ScreenAnalyzer.Analyze" />. Null uses OpenCV.</summary>
+    internal Func<byte[], DesktopRect, IReadOnlyList<ScreenElement>, IReadOnlyList<ScreenElement>, int, bool, bool, Func<ScreenElement, bool>?, AnalysisResult>? Analyzer { get; set; }
+
+    /// <summary>Test seam for <see cref="ScreenAnalyzer.Diff" />. Null uses OpenCV.</summary>
+    internal Func<byte[], byte[], DiffResult>? Differ { get; set; }
+
+    /// <summary>
+    ///     When set, replaces <see cref="SessionHelper.ParallelRecognitionVariable"/> for one-shot inspection.
+    ///     A null result means the variable is unset.
+    /// </summary>
+    internal Func<string?>? ParallelRecognitionVariableOverride { get; set; }
+
     /// <summary>Captures the screen, merges UI Automation and OCR, and caches the numbered elements.</summary>
     /// <param name="extraElements">
     ///     Optional extra elements (for example template matches) computed from the analyzed image. They are added
     ///     after merging, so they get ids that follow the merged list. Boxes are physical pixels.
     /// </param>
-    public async Task<OperationResult<PerceptionOutcome>> InspectAsync(
+    public Task<OperationResult<PerceptionOutcome>> InspectAsync(
         PerceptionRequest request,
         Func<AnalysisResult, DesktopRect, IReadOnlyList<ScreenElement>>? extraElements,
+        CancellationToken cancellationToken) =>
+        InspectCoreAsync(request, extraElements, null, cancellationToken);
+
+    /// <summary>Same inspection as <see cref="InspectAsync" />, reading the capture from a helper that is already running.</summary>
+    internal Task<OperationResult<PerceptionOutcome>> InspectAsync(
+        PerceptionRequest request,
+        Func<AnalysisResult, DesktopRect, IReadOnlyList<ScreenElement>>? extraElements,
+        IInspectCaptureSession session,
+        CancellationToken cancellationToken) =>
+        InspectCoreAsync(request, extraElements, session, cancellationToken);
+
+    private async Task<OperationResult<PerceptionOutcome>> InspectCoreAsync(
+        PerceptionRequest request,
+        Func<AnalysisResult, DesktopRect, IReadOnlyList<ScreenElement>>? extraElements,
+        IInspectCaptureSession? session,
         CancellationToken cancellationToken)
     {
         CaptureRecord? previous = null;
@@ -68,13 +95,16 @@ public sealed class PerceptionService(
         long maxBytes = options.Desktop.MaxScreenshotBytes;
         ScreenCaptureRequest capture = request.Capture with { MaxBytes = maxBytes, IncludeFullImage = true, MaxEdge = 0 };
         Stopwatch clock = Stopwatch.StartNew();
-        OperationResult<InspectCaptureResult> helperResult = await helper.RunAsync<InspectCaptureResult>(
-            SessionHelper.BuildInspectArguments(capture, request.Uia, request.Ocr),
-            request.Elevated,
-            HelperTimeout,
-            maxBytes,
-            cancellationToken,
-            request.Desktop).ConfigureAwait(false);
+        OperationResult<InspectCaptureResult> helperResult = session is null
+            ? await helper.RunAsync<InspectCaptureResult>(
+                SessionHelper.BuildInspectArguments(capture, request.Uia, request.Ocr),
+                request.Elevated,
+                HelperTimeout,
+                maxBytes,
+                cancellationToken,
+                request.Desktop,
+                environment: RecognitionEnvironment()).ConfigureAwait(false)
+            : await session.InspectAsync(capture, request.Uia, request.Ocr, HelperTimeout, maxBytes, cancellationToken).ConfigureAwait(false);
         if (!helperResult.Success)
         {
             return helperResult.FailAs<PerceptionOutcome>();
@@ -101,7 +131,7 @@ public sealed class PerceptionService(
         try
         {
             analysis = await Task.Run(
-                () => ScreenAnalyzer.Analyze(
+                () => (Analyzer ?? ScreenAnalyzer.Analyze)(
                     fullPng,
                     value.Capture.Bounds,
                     value.Elements.Where(item => item.Source == ElementSource.Uia).ToList(),
@@ -113,14 +143,13 @@ public sealed class PerceptionService(
                 cancellationToken).ConfigureAwait(false);
             if (previous is not null)
             {
-                if (previous.ImageSize != analysis.ImageSize || previous.Bounds != value.Capture.Bounds)
+                string? mismatch = CaptureCompatibility.DescribeMismatch(previous, analysis.ImageSize, value.Capture);
+                if (mismatch is not null)
                 {
-                    return OperationResult<PerceptionOutcome>.Fail(
-                        "capture_mismatch",
-                        "diffAgainst needs the same target, area and maxEdge as the earlier capture.");
+                    return OperationResult<PerceptionOutcome>.Fail("capture_mismatch", mismatch);
                 }
 
-                diff = await Task.Run(() => ScreenAnalyzer.Diff(previous.WorkingPng, analysis.WorkingPng), cancellationToken).ConfigureAwait(false);
+                diff = await Task.Run(() => (Differ ?? ScreenAnalyzer.Diff)(previous.WorkingPng, analysis.WorkingPng), cancellationToken).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (ex is ArgumentException or OpenCvSharp.OpenCVException or DllNotFoundException or BadImageFormatException)
@@ -144,7 +173,15 @@ public sealed class PerceptionService(
             elements = combined;
         }
 
-        CaptureRecord record = Cache.Add(value.Capture.Bounds, analysis.ImageSize, elements, analysis.WorkingPng);
+        CaptureRecord record = Cache.Add(
+            value.Capture.Bounds,
+            analysis.ImageSize,
+            elements,
+            analysis.WorkingPng,
+            value.Capture.Target,
+            value.Capture.WindowHandle,
+            value.Capture.WindowBounds,
+            value.Capture.EffectiveCrop);
         logger?.LogInformation(
             "Inspect target={Target} image={Width}x{Height} elements={Elements} uia={Uia} ocr={Ocr} omittedUia={OmittedUia} omittedOcr={OmittedOcr} omittedCv={OmittedCv} durationMs={Ms}",
             value.Capture.Target,
@@ -169,5 +206,13 @@ public sealed class PerceptionService(
             analysis.Candidates,
             analysis.Omitted,
             analysis.PriorityOmitted));
+    }
+
+    private IReadOnlyDictionary<string, string> RecognitionEnvironment()
+    {
+        string? value = ParallelRecognitionVariableOverride is not null
+            ? ParallelRecognitionVariableOverride()
+            : Environment.GetEnvironmentVariable(SessionHelper.ParallelRecognitionVariable);
+        return SessionHelper.ParallelRecognitionEnvironment(value);
     }
 }
