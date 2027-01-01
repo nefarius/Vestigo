@@ -318,6 +318,9 @@ public class UpdateFeedTests
         Assert.Contains("is_stable: ${{ steps.release_tag.outputs.is_stable }}", workflow, StringComparison.Ordinal);
         Assert.Contains("is_prerelease: ${{ steps.release_tag.outputs.is_prerelease }}", workflow, StringComparison.Ordinal);
         Assert.Contains(UpdateFeed.ReleaseTagPatternText, workflow, StringComparison.Ordinal);
+        Assert.Contains("RELEASE_TAG: ${{ github.ref_name }}", workflow, StringComparison.Ordinal);
+        Assert.Contains("$tag = $env:RELEASE_TAG", workflow, StringComparison.Ordinal);
+        Assert.DoesNotContain("$tag = '${{ github.ref_name }}'", workflow, StringComparison.Ordinal);
         Assert.Contains(
             "if: success() && startsWith(github.ref, 'refs/tags/v') && steps.release_tag.outputs.is_stable == 'true'",
             workflow,

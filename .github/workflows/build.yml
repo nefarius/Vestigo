@@ -236,9 +236,11 @@ jobs:
         if: success() && startsWith(github.ref, 'refs/tags/v')
         id: release_tag
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = '${{ github.ref_name }}'
+          $tag = $env:RELEASE_TAG
           $pattern = '^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))?(?:-(?<prerelease>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$'
           if ($tag -cnotmatch $pattern) {
             throw "Release tag '$tag' is not a SemVer v* tag."
