@@ -193,7 +193,8 @@ public class UpdateFeedTests
         Assert.Contains("Step.RemoveExistingProducts", installer, StringComparison.Ordinal);
 
         string listenPage = File.ReadAllText(Path.Combine(root, "installer", "ListenPage.cs"));
-        Assert.Contains("Program.UpdaterFeature", listenPage, StringComparison.Ordinal);
+        Assert.Contains("ListenPage.Generate(document, actionsPackagePath, UpdaterFeature)", installer, StringComparison.Ordinal);
+        Assert.Contains("ConfigureFeatures(package, updaterFeature)", listenPage, StringComparison.Ordinal);
         Assert.Contains("\"Automatic updates\"", listenPage, StringComparison.Ordinal);
         Assert.Contains("updater.SetAttributeValue(\"Level\", \"1\")", listenPage, StringComparison.Ordinal);
         Assert.Contains("updater.SetAttributeValue(\"Display\", \"collapse\")", listenPage, StringComparison.Ordinal);
