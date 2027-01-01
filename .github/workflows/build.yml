@@ -210,6 +210,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      is_stable: ${{ steps.release_tag.outputs.is_stable }}
+      is_prerelease: ${{ steps.release_tag.outputs.is_prerelease }}
     env:
       SIGN_RELAY_SERVER: ${{ vars.SIGN_RELAY_SERVER }}
     steps:
@@ -229,6 +232,24 @@ jobs:
           wix extension add -g WixToolset.Netfx.wixext/5.0.2
           wix extension add -g WixToolset.Util.wixext/5.0.2
 
+      - name: Classify release tag
+        if: success() && startsWith(github.ref, 'refs/tags/v')
+        id: release_tag
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $pattern = '^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))?(?:-(?<prerelease>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$'
+          if ($tag -cnotmatch $pattern) {
+            throw "Release tag '$tag' is not a SemVer v* tag."
+          }
+          $isPrerelease = $Matches.ContainsKey('prerelease') -and -not [string]::IsNullOrEmpty($Matches['prerelease'])
+          $isStable = -not $isPrerelease
+          "is_stable=$($isStable.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "is_prerelease=$($isPrerelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
       - name: Require signing configuration
         if: success() && startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
@@ -236,11 +257,14 @@ jobs:
           SIGN_RELAY_CI_TOKEN: ${{ secrets.SIGN_RELAY_CI_TOKEN }}
           MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          IS_STABLE: ${{ steps.release_tag.outputs.is_stable }}
         run: |
           if (-not $env:SIGN_RELAY_SERVER) { throw 'Repository variable SIGN_RELAY_SERVER is not set.' }
           if (-not $env:SIGN_RELAY_CI_TOKEN) { throw 'Repository secret SIGN_RELAY_CI_TOKEN is not set.' }
-          if (-not $env:MINISIGN_PRIVATE_KEY) { throw 'Repository secret MINISIGN_PRIVATE_KEY is not set.' }
-          if (-not $env:MINISIGN_PASSWORD) { throw 'Repository secret MINISIGN_PASSWORD is not set.' }
+          if ($env:IS_STABLE -eq 'true') {
+            if (-not $env:MINISIGN_PRIVATE_KEY) { throw 'Repository secret MINISIGN_PRIVATE_KEY is not set.' }
+            if (-not $env:MINISIGN_PASSWORD) { throw 'Repository secret MINISIGN_PASSWORD is not set.' }
+          }
 
       - name: Download publish payload
         uses: actions/download-artifact@v8
@@ -377,7 +401,7 @@ jobs:
           }
 
       - name: Sign update manifest
-        if: success() && startsWith(github.ref, 'refs/tags/v')
+        if: success() && startsWith(github.ref, 'refs/tags/v') && steps.release_tag.outputs.is_stable == 'true'
         shell: pwsh
         env:
           MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
@@ -403,19 +427,31 @@ jobs:
       - name: Assert update feed files
         if: success() && startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
+        env:
+          IS_STABLE: ${{ steps.release_tag.outputs.is_stable }}
+          IS_PRERELEASE: ${{ steps.release_tag.outputs.is_prerelease }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $files = @(
-            '${{ steps.msi.outputs.path }}'
-            'publish-x64\installer\updates.json'
-            'publish-x64\installer\updates.json.minisig'
-          )
-          foreach ($file in $files) {
-            if (-not (Test-Path -LiteralPath $file)) { throw "File not found: $file" }
+          $msi = '${{ steps.msi.outputs.path }}'
+          if (-not (Test-Path -LiteralPath $msi)) { throw "File not found: $msi" }
+          $manifest = 'publish-x64\installer\updates.json'
+          $sidecar = 'publish-x64\installer\updates.json.minisig'
+          if ($env:IS_STABLE -eq 'true') {
+            foreach ($file in @($manifest, $sidecar)) {
+              if (-not (Test-Path -LiteralPath $file)) { throw "File not found: $file" }
+            }
+          }
+          elseif ($env:IS_PRERELEASE -eq 'true') {
+            foreach ($file in @($manifest, $sidecar)) {
+              if (Test-Path -LiteralPath $file) { throw "Pre-release builds must not produce $file" }
+            }
+          }
+          else {
+            throw 'Release tag classification is missing.'
           }
 
       - name: Upload MSI artifact
-        if: success() && startsWith(github.ref, 'refs/tags/v')
+        if: success() && startsWith(github.ref, 'refs/tags/v') && steps.release_tag.outputs.is_stable == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: ${{ github.event.repository.name }}-msi
@@ -425,9 +461,17 @@ jobs:
             publish-x64/installer/updates.json.minisig
           if-no-files-found: error
 
+      - name: Upload prerelease MSI artifact
+        if: success() && startsWith(github.ref, 'refs/tags/v') && steps.release_tag.outputs.is_prerelease == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ github.event.repository.name }}-msi
+          path: publish-x64/installer/Vestigo-v*.msi
+          if-no-files-found: error
+
   notify-buildbot:
     needs: build-installer
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && needs.build-installer.outputs.is_stable == 'true'
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -479,7 +523,26 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Assert release classification
+        env:
+          IS_STABLE: ${{ needs.build-installer.outputs.is_stable }}
+          IS_PRERELEASE: ${{ needs.build-installer.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_STABLE" = "true" ] && [ "$IS_PRERELEASE" = "false" ]; then
+            :
+          elif [ "$IS_STABLE" = "false" ] && [ "$IS_PRERELEASE" = "true" ]; then
+            if [ -e dist/updates.json ] || [ -e dist/updates.json.minisig ]; then
+              echo "::error::Pre-release artifacts must not include updates.json or updates.json.minisig."
+              exit 1
+            fi
+          else
+            echo "::error::Release tag classification must set exactly one of is_stable or is_prerelease."
+            exit 1
+          fi
+
       - name: Publish GitHub Release
+        if: needs.build-installer.outputs.is_stable == 'true'
         uses: softprops/action-gh-release@v3
         with:
           files: |
@@ -491,3 +554,18 @@ jobs:
             dist/vestigo-connect-osx-arm64.tar.gz
           fail_on_unmatched_files: true
           generate_release_notes: true
+          prerelease: false
+
+      - name: Publish GitHub Pre-release
+        if: needs.build-installer.outputs.is_prerelease == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/Vestigo-v*.msi
+            dist/vestigo-connect-win-x64.zip
+            dist/vestigo-connect-linux-x64.tar.gz
+            dist/vestigo-connect-osx-arm64.tar.gz
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          prerelease: true
+          make_latest: false

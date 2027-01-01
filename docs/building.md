@@ -52,7 +52,7 @@ It verifies each archive or asset hash, and the Vicius and nefcon Authenticode s
 
 The MSI is `publish-x64\installer\Vestigo-v<version>.msi`. Its access and authentication pages choose localhost or any address and whether to require an API token. Any address with a token is the default. Those choices are written to the ProgramData `appsettings.json`. File-system pages then choose `VolumeRoots` and `VolumeRootAccess` (fixed volumes with Read, Write, and Execute by default). A feature tree selects automatic updates (installed and registered for the installing user by default; deselect to skip) and the modules to enable, independent of the listen mode. A no-token server with powerful modules is allowed and logs a startup warning.
 
-A local build is unsigned. Tagging `v*` signs `Vestigo.exe`, `Vestigo.dll`, `Vestigo.CredentialProvider.dll`, `Vestigo.InputHelper.exe`, and the MSI through SignRelay, then publishes `updates.json` and `updates.json.minisig` beside the MSI on Buildbot. See [release](release.md).
+A local build is unsigned. Tagging a stable `v*` signs `Vestigo.exe`, `Vestigo.dll`, `Vestigo.CredentialProvider.dll`, `Vestigo.InputHelper.exe`, and the MSI through SignRelay, then publishes `updates.json` and `updates.json.minisig` beside the MSI on Buildbot. A pre-release tag such as `v2.5.0-beta.1` still signs those files and publishes a GitHub Pre-release, and it does not update the Buildbot feed. See [release](release.md).
 
 If `LICENSE` changes, update `installer\License.rtf` as well. Third-party terms for the updater, nefcon, DebugView++, ripgrep, and the bundled NuGet packages (including MudBlazor) are in [installer/THIRD-PARTY-NOTICES.txt](../installer/THIRD-PARTY-NOTICES.txt).
 
