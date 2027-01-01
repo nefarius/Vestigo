@@ -91,9 +91,31 @@ All deployment-time settings are passed as public `msiexec` properties. Invalid 
 | `VESTIGO_TLS_STORE_THUMBPRINT` | Hexadecimal SHA-1 thumbprint in Windows `My` store (`certificate` mode; mutually exclusive with file paths) | empty | Kept when TLS is kept |
 | `VESTIGO_TLS_STORE_LOCATION` | `LocalMachine`, `CurrentUser` (`certificate` mode with store thumbprint) | `LocalMachine` | Kept when TLS is kept |
 
+### Remote tunnel properties
+
+For off-site hosts using the [outbound tunnel](remote-tunnel.md), select `VESTIGO_LISTEN_MODE=localhost` and `VESTIGO_AUTH_MODE=token`. Keep `VESTIGO_TLS_MODE=off` if the direct loopback listener should stay HTTP; this does not disable tunnel TLS. Issue separate relay credentials and an API token for each host. Set the relay up before enrolling the fleet.
+
+| Property | Behavior |
+| --- | --- |
+| `VESTIGO_TUNNEL_MODE` | `off`, `e2ee`, `direct`, or `keep`; fresh setup defaults to `off` and unmodified repair/upgrade keeps the saved tunnel. |
+| `VESTIGO_TUNNEL_PAIRING_CODE`, `VESTIGO_TUNNEL_PAIRING_CODE_FILE` | Use one source: the code itself or an absolute path to a protected file containing it. Do not combine with the explicit mode or individual tunnel settings. |
+| `VESTIGO_TUNNEL_RELAY_URL`, `VESTIGO_TUNNEL_NODE_ID` | HTTPS relay origin and lowercase node ID for manual configuration. |
+| `VESTIGO_TUNNEL_SECRET`, `VESTIGO_TUNNEL_SECRET_FILE` | Set an inline relay agent secret or an absolute path readable by the service account, not both. `-` clears the corresponding saved value. An enabled tunnel still needs a valid secret source. |
+| `VESTIGO_TUNNEL_RELAY_PIN`, `VESTIGO_TUNNEL_RELAY_CA_CERT_PATH` | Optional pin or absolute custom CA path for the outer relay connection. |
+| `VESTIGO_TUNNEL_PUBLIC_ORIGIN` | Optional HTTPS origin override for Direct HTTPS links. |
+| `VESTIGO_TUNNEL_RECONNECT_MIN_DELAY`, `VESTIGO_TUNNEL_RECONNECT_MAX_DELAY`, `VESTIGO_TUNNEL_HEARTBEAT_INTERVAL`, `VESTIGO_TUNNEL_CONNECT_TIMEOUT`, `VESTIGO_TUNNEL_MAX_CONCURRENT_STREAMS` | Optional connection tuning: duration values in `[d.]hh:mm:ss` or an integer for the stream limit. |
+
+Example (protect the staged code file and remove it after setup):
+
+```powershell
+msiexec.exe /i ".\Vestigo.msi" /qn VESTIGO_LISTEN_MODE=localhost VESTIGO_AUTH_MODE=token VESTIGO_TUNNEL_PAIRING_CODE_FILE="C:\Secure\vestigo-pairing.txt"
+```
+
 ### Secret handling on command lines
 
 `VESTIGO_API_TOKEN` and `VESTIGO_TLS_CERT_PASSWORD` are marked `Hidden` (`MsiHiddenProperties`), so Windows Installer omits them from MSI logs. However, **process-creation auditing (Security Event ID 4688 with command-line logging), PowerShell Script Block Logging (Event ID 4104), EDR telemetry, and deployment-tool job logs can still record the `msiexec` command line.**
+
+`VESTIGO_TUNNEL_PAIRING_CODE` and `VESTIGO_TUNNEL_SECRET` are also marked `Hidden` and have the same command-line exposure. Prefer their protected file-based alternatives for unattended enrollment. Store the pairing code in a protected UTF-8 file; it is setup input, while an agent-secret file configured as the runtime source must remain accessible to Vestigo.
 
 To avoid putting secrets on command lines across a fleet:
 

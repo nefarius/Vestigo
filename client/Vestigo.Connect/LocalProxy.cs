@@ -1,23 +1,29 @@
 using System.Net;
-using System.Net.Sockets;
+using System.Net.Http.Headers;
 
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
+using Vestigo.Tunnel;
+
 namespace Vestigo.Connect;
 
 internal sealed class LocalProxy : IAsyncDisposable
 {
     private readonly WebApplication _app;
+    private readonly HttpClient _upstream;
 
-    private LocalProxy(WebApplication app, Uri origin)
+    private LocalProxy(WebApplication app, HttpClient upstream, Uri origin)
     {
         _app = app;
+        _upstream = upstream;
         Origin = origin;
     }
 
@@ -33,14 +39,20 @@ internal sealed class LocalProxy : IAsyncDisposable
             throw new InvalidOperationException("LocalProxy requires an https:// upstream URL.");
         }
 
-        int port = options.LocalProxyPort == 0 ? ReserveLoopbackPort() : options.LocalProxyPort;
-        string origin = $"http://127.0.0.1:{port}/";
+        IPEndPoint endpoint = options.Listen ?? new IPEndPoint(IPAddress.Loopback, options.LocalProxyPort);
+        if (!IPAddress.IsLoopback(endpoint.Address))
+        {
+            throw new InvalidOperationException("The listener must bind to loopback.");
+        }
+
         WebApplicationBuilder builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
         builder.Logging.ClearProviders();
+        builder.WebHost.PreferHostingUrls(false);
         builder.WebHost.UseKestrel(kestrel =>
         {
-            kestrel.Limits.MaxRequestBodySize = 4L * 1024 * 1024 * 1024;
-            kestrel.Listen(IPAddress.Loopback, port);
+            kestrel.Limits.MaxRequestBodySize = options.Relay is not null || options.Listen is not null
+                ? null : 4L * 1024 * 1024 * 1024;
+            kestrel.Listen(endpoint);
         });
         builder.Services.Configure<FormOptions>(form =>
         {
@@ -54,47 +66,96 @@ internal sealed class LocalProxy : IAsyncDisposable
             DefaultRequestHeaders = { ExpectContinue = false }
         };
 
-        app.Run(context => Forward(context, options, upstream));
-        await app.StartAsync(cancellation).ConfigureAwait(false);
-        return new LocalProxy(app, new Uri(origin, UriKind.Absolute));
+        app.Run(context => Forward(context, options, upstream, LocalOrigin(endpoint.Address, context.Connection.LocalPort)));
+        try
+        {
+            await app.StartAsync(cancellation).ConfigureAwait(false);
+            string origin = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+            return new LocalProxy(app, upstream, new Uri(origin, UriKind.Absolute));
+        }
+        catch
+        {
+            upstream.Dispose();
+            await app.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
+
+    public Task WaitForShutdownAsync(CancellationToken cancellation) => _app.WaitForShutdownAsync(cancellation);
 
     public async ValueTask DisposeAsync()
     {
-        await _app.StopAsync().ConfigureAwait(false);
-        await _app.DisposeAsync().ConfigureAwait(false);
+        try
+        {
+            await _app.StopAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _upstream.Dispose();
+            await _app.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
-    internal static async Task Forward(HttpContext context, ConnectOptions options, HttpClient upstream)
+    private static async Task Forward(HttpContext context, ConnectOptions options, HttpClient upstream, Uri origin)
     {
         string path = context.Request.Path.HasValue ? context.Request.Path.Value! : "/";
-        if (UrlRewriter.IsForbiddenProxyPath(path))
+        bool strict = options.Listen is not null || options.Relay is not null;
+        bool isMcp = path.Equals("/mcp", StringComparison.OrdinalIgnoreCase);
+        if (strict && !HasLocalHostAndOrigin(context.Request, origin))
         {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            context.Response.Headers.CacheControl = "no-store";
-            await context.Response.WriteAsync("Forbidden").ConfigureAwait(false);
+            Reject(context, StatusCodes.Status403Forbidden);
             return;
         }
 
-        UriBuilder target = new(options.Url)
+        if (!Allowed(path, options, strict))
         {
-            Path = path,
-            Query = context.Request.QueryString.HasValue ? context.Request.QueryString.Value : ""
-        };
-        if (UrlRewriter.IsForbiddenProxyPath(target.Uri.AbsolutePath))
-        {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            context.Response.Headers.CacheControl = "no-store";
-            await context.Response.WriteAsync("Forbidden").ConfigureAwait(false);
+            Reject(context, StatusCodes.Status403Forbidden);
             return;
         }
 
-        using HttpRequestMessage request = new(new HttpMethod(context.Request.Method), target.Uri)
+        AuthenticationHeaderValue? authorization = null;
+        if (isMcp)
+        {
+            if (context.Request.Headers.Authorization.Count != 1 ||
+                !AuthenticationHeaderValue.TryParse(context.Request.Headers.Authorization[0], out authorization) ||
+                !authorization.Scheme.Equals("Bearer", StringComparison.OrdinalIgnoreCase) ||
+                authorization.Parameter is null || options.Token is null ||
+                !TlsPinning.EqualsFixed(options.Token, authorization.Parameter))
+            {
+                context.Response.Headers.WWWAuthenticate = "Bearer";
+                Reject(context, StatusCodes.Status401Unauthorized);
+                return;
+            }
+        }
+
+        UriBuilder target = new(options.Url);
+        if (!isMcp)
+        {
+            target.Path = path;
+            target.Query = context.Request.QueryString.Value;
+        }
+        else if (context.Request.QueryString.HasValue)
+        {
+            // Preserve a configured MCP query as well as parameters supplied by the local client.
+            target.Query = target.Query.Length > 0
+                ? target.Query + "&" + context.Request.QueryString.Value![1..]
+                : context.Request.QueryString.Value;
+        }
+
+        Uri targetUri = target.Uri;
+        if (!isMcp && (!Allowed(targetUri.AbsolutePath, options, strict) ||
+            strict && targetUri.AbsolutePath.Equals("/mcp", StringComparison.OrdinalIgnoreCase)))
+        {
+            Reject(context, StatusCodes.Status403Forbidden);
+            return;
+        }
+
+        using HttpRequestMessage request = new(new HttpMethod(context.Request.Method), targetUri)
         {
             Version = HttpVersion.Version11,
             VersionPolicy = HttpVersionPolicy.RequestVersionOrLower
         };
-        if (HasBody(context.Request.Method))
+        if (strict ? context.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody == true : HasBody(context.Request.Method))
         {
             request.Content = new StreamContent(context.Request.Body);
             if (context.Request.ContentType is { } type)
@@ -108,12 +169,15 @@ internal sealed class LocalProxy : IAsyncDisposable
             }
         }
 
+        string[] connectionHeaders = strict ? context.Request.Headers.GetCommaSeparatedValues("Connection") : [];
         foreach (KeyValuePair<string, Microsoft.Extensions.Primitives.StringValues> header in context.Request.Headers)
         {
             if (IsHopByHop(header.Key) ||
                 header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
                 header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ||
-                header.Key.StartsWith("Content-", StringComparison.OrdinalIgnoreCase))
+                header.Key.StartsWith("Content-", StringComparison.OrdinalIgnoreCase) ||
+                (strict && (connectionHeaders.Contains(header.Key, StringComparer.OrdinalIgnoreCase) ||
+                            IsLocalOnlyHeader(header.Key, isMcp))))
             {
                 continue;
             }
@@ -121,37 +185,122 @@ internal sealed class LocalProxy : IAsyncDisposable
             request.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray());
         }
 
-        using HttpResponseMessage response = await upstream.SendAsync(
-            request,
-            HttpCompletionOption.ResponseHeadersRead,
-            context.RequestAborted).ConfigureAwait(false);
+        if (isMcp)
+        {
+            request.Headers.Authorization = authorization;
+            if (options.SessionId is not null && !request.Headers.Contains("X-Vestigo-Session-Id"))
+            {
+                request.Headers.TryAddWithoutValidation("X-Vestigo-Session-Id", options.SessionId);
+            }
+        }
+
+        try
+        {
+            using HttpResponseMessage response = await upstream.SendAsync(
+                request,
+                HttpCompletionOption.ResponseHeadersRead,
+                context.RequestAborted).ConfigureAwait(false);
+            await CopyResponse(context, response, options, origin, isMcp, strict).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (strict && ex is HttpRequestException or IOException)
+        {
+            if (context.Response.HasStarted)
+            {
+                context.Abort();
+            }
+            else
+            {
+                context.Response.Clear();
+                Reject(context, StatusCodes.Status502BadGateway);
+            }
+        }
+    }
+
+    private static async Task CopyResponse(HttpContext context, HttpResponseMessage response,
+        ConnectOptions options, Uri origin, bool isMcp, bool strict)
+    {
+        string? mediaType = response.Content.Headers.ContentType?.MediaType;
+        bool sse = string.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase);
+        bool rewriteBody = isMcp && !HttpMethods.IsHead(context.Request.Method) &&
+            response.Content.Headers.ContentEncoding.All(encoding =>
+                encoding.Equals("identity", StringComparison.OrdinalIgnoreCase)) &&
+            (sse || string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase));
+        string[] connectionHeaders = strict ? [.. response.Headers.Connection] : [];
+        bool Skip(string name) =>
+            IsHopByHop(name) || connectionHeaders.Contains(name, StringComparer.OrdinalIgnoreCase) ||
+            (isMcp && name.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase)) ||
+            (rewriteBody && (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                             name.Equals("ETag", StringComparison.OrdinalIgnoreCase)));
 
         context.Response.StatusCode = (int)response.StatusCode;
         foreach (KeyValuePair<string, IEnumerable<string>> header in response.Headers)
         {
-            if (!IsHopByHop(header.Key))
+            if (!Skip(header.Key))
             {
-                context.Response.Headers[header.Key] = header.Value.ToArray();
+                context.Response.Headers[header.Key] = strict && header.Key.Equals("Location", StringComparison.OrdinalIgnoreCase)
+                    ? header.Value.Select(value => UrlRewriter.RewriteText(value, options.Url, origin, strict: true)).ToArray()
+                    : header.Value.ToArray();
             }
         }
 
         foreach (KeyValuePair<string, IEnumerable<string>> header in response.Content.Headers)
         {
-            if (!IsHopByHop(header.Key))
+            if (!Skip(header.Key))
             {
                 context.Response.Headers[header.Key] = header.Value.ToArray();
             }
         }
 
         context.Response.Headers.Remove("transfer-encoding");
-        await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted).ConfigureAwait(false);
+        if (rewriteBody)
+        {
+            if (sse)
+            {
+                await context.Response.StartAsync(context.RequestAborted).ConfigureAwait(false);
+            }
+
+            await LocalMcpResponse.CopyAsync(response.Content, context.Response, options.Url, origin,
+                sse, context.RequestAborted).ConfigureAwait(false);
+        }
+        else
+        {
+            await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted).ConfigureAwait(false);
+        }
     }
 
-    private static int ReserveLoopbackPort()
+    private static bool Allowed(string path, ConnectOptions options, bool strict) =>
+        strict
+            ? TunnelPathGuard.IsAllowed(path) && (options.Listen is not null || !path.Equals("/mcp", StringComparison.OrdinalIgnoreCase))
+            : !UrlRewriter.IsForbiddenProxyPath(path);
+
+    private static Uri LocalOrigin(IPAddress address, int port) => new UriBuilder("http", address.ToString(), port).Uri;
+
+    private static bool HasLocalHostAndOrigin(HttpRequest request, Uri expected)
     {
-        using TcpListener listener = new(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
+        if (!string.Equals(request.Host.Value, expected.Authority, StringComparison.OrdinalIgnoreCase) &&
+            !(expected.IsDefaultPort && string.Equals(request.Host.Value, $"{expected.Host}:{expected.Port}", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        var origins = request.Headers.Origin;
+        return origins.Count == 0 || (origins.Count == 1 &&
+            string.Equals(origins[0], expected.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsLocalOnlyHeader(string name, bool isMcp) =>
+        name.Equals("Origin", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("Forwarded", StringComparison.OrdinalIgnoreCase) ||
+        name.StartsWith("X-Forwarded-", StringComparison.OrdinalIgnoreCase) ||
+        name.StartsWith("X-Vestigo-Tunnel-", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("X-Vestigo-Public-Origin", StringComparison.OrdinalIgnoreCase) ||
+        (isMcp && (name.Equals("Cookie", StringComparison.OrdinalIgnoreCase) ||
+                   name.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase)));
+
+    private static void Reject(HttpContext context, int statusCode)
+    {
+        context.Response.StatusCode = statusCode;
+        context.Response.Headers.CacheControl = "no-store";
     }
 
     private static bool HasBody(string method) =>

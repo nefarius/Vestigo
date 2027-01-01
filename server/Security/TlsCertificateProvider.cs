@@ -62,6 +62,18 @@ public static class TlsCertificateProvider
         return new TlsCertificateLoad(certificate, TlsRuntimeInfo.From(tls.Mode, certificate));
     }
 
+    /// <summary>Reuses local TLS material or provisions the same persisted automatic certificate when local TLS is off.</summary>
+    internal static TlsCertificateLoad LoadTunnel(VestigoOptions options, TlsCertificateLoad local)
+    {
+        if (options.Tunnel.Mode != TunnelMode.EndToEndTls)
+            return new TlsCertificateLoad(null, TlsRuntimeInfo.Disabled);
+        if (local.Certificate is not null)
+            return local;
+
+        X509Certificate2 certificate = LoadOrCreateAuto(options);
+        return new TlsCertificateLoad(certificate, TlsRuntimeInfo.From(TlsMode.AutoSelfSigned, certificate));
+    }
+
     private static X509Certificate2 LoadConfigured(TlsOptions tls)
     {
         try

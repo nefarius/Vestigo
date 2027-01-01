@@ -1,0 +1,119 @@
+@using Vestigo.Tunnel
+@inject ITunnelRuntimeStatus Runtime
+@inject VestigoOptions Options
+@implements IAsyncDisposable
+
+<MudPaper Class="pa-4 mb-4" Outlined="true">
+    <MudText Typo="Typo.h6">Remote tunnel</MudText>
+    <MudText Typo="Typo.body2">Running mode: @Options.Tunnel.Mode. Status: @_status.State. Active streams: @_status.ActiveStreamCount.</MudText>
+    <MudText Typo="Typo.body2">Last transition: @_status.LastTransitionUtc.ToString("u")</MudText>
+    @if (_status.LastError is { Length: > 0 } error)
+    {
+        <MudAlert Severity="Severity.Warning" Class="my-2">@error</MudAlert>
+    }
+    @if (_status.HostSpkiPin is { Length: > 0 } pin)
+    {
+        <MudTextField T="string" Value="@pin" Label="Tunnel host SPKI SHA-256 pin" ReadOnly="true" Variant="Variant.Outlined" Class="my-3" />
+    }
+    @if (Options.Tunnel.Mode == TunnelMode.DirectHttps)
+    {
+        <MudAlert Severity="Severity.Warning" Class="my-2">Direct HTTPS lets the relay see plaintext requests. Use it only with a trusted self-hosted relay.</MudAlert>
+        @if (DirectEndpoint is { } endpoint)
+        {
+            <MudTextField T="string" Value="@endpoint" Label="Direct HTTPS path-based MCP endpoint" ReadOnly="true" Variant="Variant.Outlined" Class="my-3"
+                          HelperText="For wildcard routing, use the relay's node subdomain instead. Configure the Vestigo bearer token separately." />
+        }
+    }
+    @if (ConnectSnippet is { } snippet)
+    {
+        <MudTextField T="string" Value="@snippet" Label="Tunnel vestigo-connect mcp.json snippet" Lines="13" ReadOnly="true" Variant="Variant.Outlined" Class="my-3"
+                      HelperText="Set VESTIGO_TOKEN and VESTIGO_RELAY_TOKEN_FILE (or VESTIGO_RELAY_TOKEN) in the client process environment. For a private relay CA, set VESTIGO_RELAY_CA_CERT on the client. The relay client token is not the pairing agent secret." />
+    }
+    @if (ApplyPairing.HasDelegate)
+    {
+        <MudTextField T="string" @bind-Value="_pairingCode" Immediate="true" InputType="InputType.Password"
+                      Label="Tunnel pairing code" Variant="Variant.Outlined" Class="my-3"
+                      HelperText="Paste the code from your relay to fill the pending Tunnel fields. Save and restart to apply them." />
+        <MudButton Variant="Variant.Outlined" Disabled="@(Disabled || string.IsNullOrWhiteSpace(_pairingCode))" OnClick="UsePairingCode">Use pairing code</MudButton>
+    }
+</MudPaper>
+
+@code {
+    [Parameter] public EventCallback<string> ApplyPairing { get; set; }
+    [Parameter] public bool Disabled { get; set; }
+
+    private TunnelStatusSnapshot _status = null!;
+    private string? _pairingCode;
+    private PeriodicTimer? _timer;
+    private Task? _poll;
+
+    protected override void OnInitialized() => _status = Runtime.Current;
+
+    protected override void OnAfterRender(bool firstRender)
+    {
+        if (!firstRender) return;
+        _timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
+        _poll = RefreshAsync(_timer);
+    }
+
+    private async Task RefreshAsync(PeriodicTimer timer)
+    {
+        while (await timer.WaitForNextTickAsync())
+        {
+            await InvokeAsync(() =>
+            {
+                TunnelStatusSnapshot next = Runtime.Current;
+                if (next == _status) return;
+                _status = next;
+                StateHasChanged();
+            });
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _timer?.Dispose();
+        if (_poll is not null) await _poll;
+    }
+
+    private async Task UsePairingCode()
+    {
+        string code = _pairingCode?.Trim() ?? "";
+        _pairingCode = null;
+        await ApplyPairing.InvokeAsync(code);
+    }
+
+    private string? DirectEndpoint =>
+        TunnelPublicOrigin.TryNormalize(Options.Tunnel.RelayUrl, out string origin) &&
+        TunnelPairingCode.IsNodeId(Options.Tunnel.NodeId)
+            ? $"{origin}/n/{Options.Tunnel.NodeId}/mcp"
+            : null;
+
+    private string? ConnectSnippet
+    {
+        get
+        {
+            TunnelOptions tunnel = Options.Tunnel;
+            if (tunnel.Mode != TunnelMode.EndToEndTls || _status.HostSpkiPin is not { Length: > 0 } pin ||
+                !TunnelPairingCode.IsNodeId(tunnel.NodeId) ||
+                !TunnelPublicOrigin.TryNormalize(tunnel.RelayUrl, out string relay))
+                return null;
+
+            List<string> args = ["--url", "https://vestigo/mcp", "--relay", relay, "--node", tunnel.NodeId!, "--pin", pin];
+            if (TunnelPairingCode.IsPin(tunnel.RelaySpkiPin))
+                args.AddRange(["--relay-pin", tunnel.RelaySpkiPin!]);
+            // Relay CA paths are host-local; VESTIGO_RELAY_CA_CERT on the client can point at its own copy.
+            return new JsonObject
+            {
+                ["mcpServers"] = new JsonObject
+                {
+                    ["vestigo"] = new JsonObject
+                    {
+                        ["command"] = "vestigo-connect",
+                        ["args"] = new JsonArray(args.Select(arg => (JsonNode?)JsonValue.Create(arg)).ToArray())
+                    }
+                }
+            }.ToJsonString(ConfigurationEditor.JsonOptions);
+        }
+    }
+}

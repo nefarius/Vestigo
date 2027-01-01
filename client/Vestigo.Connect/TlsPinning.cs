@@ -43,6 +43,7 @@ internal static class TlsPinning
         {
             AllowAutoRedirect = false,
             AutomaticDecompression = System.Net.DecompressionMethods.None,
+            UseCookies = options.Listen is null && options.Relay is null,
             SslOptions =
             {
                 EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls12 |
@@ -51,11 +52,27 @@ internal static class TlsPinning
                     Validate(options, probe, ca, certificate, chain, errors)
             }
         };
+        if (options.Relay is not null)
+        {
+            // Only the outer WSS connection uses system proxy settings, never the inner TLS connection.
+            handler.UseProxy = false;
+            handler.ConnectTimeout = TimeSpan.FromSeconds(30);
+            handler.ConnectCallback = (context, cancellation) => RelayTransport.ConnectAsync(options, context, cancellation);
+        }
+
         return handler;
     }
 
     internal static bool Validate(
         ConnectOptions options,
+        PinProbe probe,
+        X509Certificate2? ca,
+        X509Certificate? certificate,
+        X509Chain? chain,
+        SslPolicyErrors errors) => Validate(options.Pins, probe, ca, certificate, chain, errors);
+
+    internal static bool Validate(
+        IReadOnlyList<string> pins,
         PinProbe probe,
         X509Certificate2? ca,
         X509Certificate? certificate,
@@ -72,9 +89,9 @@ internal static class TlsPinning
         string pin = SpkiSha256(certificate);
         probe.ObservedPin = pin;
 
-        if (options.Pins.Count > 0)
+        if (pins.Count > 0)
         {
-            foreach (string expected in options.Pins)
+            foreach (string expected in pins)
             {
                 if (EqualsFixed(expected, pin))
                 {
@@ -113,6 +130,7 @@ internal static class TlsPinning
         {
             using X509Chain custom = new();
             custom.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+            custom.ChainPolicy.DisableCertificateDownloads = true;
             custom.ChainPolicy.CustomTrustStore.Add(ca);
             custom.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
             custom.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));

@@ -19,6 +19,7 @@
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../../tunnel/Vestigo.Tunnel/Vestigo.Tunnel.csproj" />
   </ItemGroup>
 
   <ItemGroup>

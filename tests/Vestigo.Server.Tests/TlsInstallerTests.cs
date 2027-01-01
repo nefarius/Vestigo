@@ -317,7 +317,7 @@ public class TlsInstallerTests
         Assert.Contains("VestigoTlsCertDlg", listen, StringComparison.Ordinal);
         Assert.Contains("SecureProperty(SettingsHandoff.ValidateTlsProperty, null)", listen, StringComparison.Ordinal);
         Assert.Contains("WireTlsNavigation(tlsDialog, certificateSelected, showAutoFields)", listen, StringComparison.Ordinal);
-        Assert.Contains("WireNavigation(tlsCertDialog, TlsDialogId, RootsDialogId", listen, StringComparison.Ordinal);
+        Assert.Contains("WireNavigation(tlsCertDialog, TlsDialogId, TunnelDialogId", listen, StringComparison.Ordinal);
         Assert.Contains("Publish(\"NewDialog\", TlsCertDialogId, 2, certificateSelected)", listen, StringComparison.Ordinal);
         Assert.Contains("PublishProperty(property, \"{}\", order++, notCertificate)", listen, StringComparison.Ordinal);
         Assert.Contains("new XAttribute(\"Height\", \"270\")", listen, StringComparison.Ordinal);

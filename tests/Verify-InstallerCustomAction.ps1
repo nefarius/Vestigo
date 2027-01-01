@@ -101,6 +101,36 @@ try {
     $keptMerged = [Vestigo.Installer.Actions.Logic.ListenSettings]::Merge($keptJson, $keptResolved)
     $keptRead = [Vestigo.Installer.Actions.Logic.ListenSettings]::ReadExisting($keptMerged)
     if ($keptRead.Address -ne '192.168.1.5' -or $keptRead.Port -ne 6000) { throw 'Protected upgrade did not keep the saved listen address and port.' }
+
+    $tunnelSecret = 'net48_fixture_agent_secret_0123456789'
+    $pairingJson = '{"relayUrl":"https://relay.example.test","nodeId":"offsite-pc","agentSecret":"' + $tunnelSecret + '","mode":"e2ee"}'
+    $pairingCode = 'vestigo-tunnel://v1#' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pairingJson)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    $tunnelProps = New-Object Vestigo.Installer.Actions.Logic.DictionaryInstallerProperties
+    $tunnelProps.Set('VESTIGO_LISTEN_MODE', 'localhost')
+    $tunnelProps.Set('VESTIGO_AUTH_MODE', 'token')
+    $tunnelProps.Set('VESTIGO_TUNNEL_PAIRING_CODE', $pairingCode)
+    [Vestigo.Installer.Actions.Logic.SettingsHandoff]::Load($tunnelProps, $null, $false, $false, $false, $writeLog)
+    $tunnelData = [Vestigo.Installer.Actions.Logic.SettingsHandoff]::Prepare($tunnelProps, $false, $false, '')
+    $tunnelListen = [Vestigo.Installer.Actions.Logic.SettingsHandoff]::ResolveWrite($tunnelData, $null)
+    $tunnelPatch = [Vestigo.Installer.Actions.Logic.SettingsHandoff]::ResolveTunnelWrite($tunnelData, $null, $tunnelListen, $null)
+    $tunnelMerged = [Vestigo.Installer.Actions.Logic.ListenSettings]::Merge($null, $tunnelListen, $null, $null, $null, $tunnelPatch)
+    $tunnelSaved = $tunnelMerged | ConvertFrom-Json
+    if ($tunnelSaved.Vestigo.ListenAddress -ne '127.0.0.1' -or -not $tunnelSaved.Vestigo.ApiTokens[0] -or
+        $tunnelSaved.Vestigo.Tunnel.Mode -ne 'EndToEndTls' -or $tunnelSaved.Vestigo.Tunnel.AgentSecret -ne $tunnelSecret) {
+        throw 'Packaged installer did not save authenticated loopback tunnel settings from the pairing code.'
+    }
+
+    $repairProps = New-Object Vestigo.Installer.Actions.Logic.DictionaryInstallerProperties
+    [Vestigo.Installer.Actions.Logic.SettingsHandoff]::Load($repairProps, $null, $true, $false, $true, $writeLog)
+    $repairData = [Vestigo.Installer.Actions.Logic.SettingsHandoff]::Prepare($repairProps, $false, $true, '')
+    $repairListen = [Vestigo.Installer.Actions.Logic.SettingsHandoff]::ResolveWrite($repairData, [Vestigo.Installer.Actions.Logic.ListenSettings]::ReadExisting($tunnelMerged))
+    $existingTunnel = [Vestigo.Installer.Actions.Logic.TunnelSettings]::ReadExisting($tunnelMerged)
+    $repairPatch = [Vestigo.Installer.Actions.Logic.SettingsHandoff]::ResolveTunnelWrite($repairData, $existingTunnel, $repairListen, $null)
+    $repairMerged = [Vestigo.Installer.Actions.Logic.ListenSettings]::Merge($tunnelMerged, $repairListen, $null, $null, $null, $repairPatch)
+    if ([Vestigo.Installer.Actions.Logic.TunnelSettings]::ReadExisting($repairMerged).ToJsonString() -ne $existingTunnel.ToJsonString()) {
+        throw 'Packaged installer repair changed the saved tunnel settings.'
+    }
+
     $ruleSync = [Vestigo.Installer.Actions.Logic.FirewallRuleSync]
     $ruleName = $ruleSync::RuleName
     $firewall = New-Object Vestigo.Installer.Actions.Logic.MemoryFirewallRuleStore
@@ -134,7 +164,9 @@ try {
     }
 
     foreach ($line in $handoffLog) {
-        if ($line.Contains('existing-test-token')) { throw 'Installer log contains an API token.' }
+        if ($line.Contains('existing-test-token') -or $line.Contains($tunnelSecret) -or $line.Contains($pairingCode)) {
+            throw 'Installer log contains credential material.'
+        }
     }
 
     foreach ($invalid in @('{"\uDC00":1}', '{"\uD800":1}', '{"x":"\uDC00"}', '{"x":"\uD800"}', '{"x":["\uD800"]}')) {

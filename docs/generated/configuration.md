@@ -170,6 +170,19 @@ Generated from `VestigoOptions` property defaults. Do not edit by hand.
 | `Tls:PrivateKeyPath` | `null` |
 | `Tls:StoreLocation` | `LocalMachine` |
 | `Tls:StoreThumbprint` | `null` |
+| `Tunnel:AgentSecret` | `null` |
+| `Tunnel:AgentSecretFile` | `null` |
+| `Tunnel:ConnectTimeout` | `00:00:15` |
+| `Tunnel:HeartbeatInterval` | `00:00:20` |
+| `Tunnel:MaxConcurrentStreams` | `32` |
+| `Tunnel:Mode` | `Off` |
+| `Tunnel:NodeId` | `null` |
+| `Tunnel:PublicOrigin` | `null` |
+| `Tunnel:ReconnectMaxDelay` | `00:01:00` |
+| `Tunnel:ReconnectMinDelay` | `00:00:02` |
+| `Tunnel:RelayCaCertPath` | `null` |
+| `Tunnel:RelaySpkiPin` | `null` |
+| `Tunnel:RelayUrl` | `null` |
 | `Updates:AllowSelfUpdate` | `false` |
 | `VolumeRootAccess` | `Read, Write, Execute` |
 | `VolumeRoots` | `None` |

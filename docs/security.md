@@ -22,6 +22,15 @@ File, log, event-log, process, and device paths, and `take_screenshot`'s `saveTo
 
 `Kestrel:Endpoints` is rejected at startup. The process binds only `Vestigo:ListenAddress` and `Vestigo:ListenPort`. IPv6 addresses are formatted with brackets.
 
+## Remote tunnel
+
+The [outbound tunnel](remote-tunnel.md) is off by default. Both modes require a loopback listener on the Windows host and a Vestigo API token. The relay agent secret, blind-mode relay client credential and Vestigo API token serve different purposes and should stay separate. Protect pairing codes, invite tokens, issuance output and token files as credentials.
+
+- **End-to-end TLS:** authenticate the Vestigo endpoint using a pin obtained independently of the relay, or with an independently trusted CA and the correct endpoint name. The relay terminates the outer WSS connection; it can see node and connection identifiers, source addresses, relay credentials, timing and traffic sizes. It can delay, drop or correlate streams. It cannot read inner TLS payloads or undetectably impersonate the independently authenticated Vestigo endpoint. A relay-provided endpoint pin alone does not establish that independence.
+- **Direct HTTPS:** opt in on the relay, per node and on Vestigo. The relay (and any TLS terminator in front of it) can read or alter requests and replies, including Vestigo bearer tokens, file contents, screenshots, one-time links and submitted Windows passwords. Use only a self-hosted relay you can trust with that data.
+- **Route isolation:** tunneled requests are marked at the host's transport boundary. Setting `Host: localhost` or spoofing forwarding headers does not make them local. An explicit allowlist admits `/mcp`, `/files/…`, `/desktop/shares/…`, `/system/logon/consent/…` and the MudBlazor CSS and fonts needed by the consent page. `/config`, `/_blazor`, `/_framework`, script assets, `/health`, `/` and plugin HTTP routes are not tunneled. Enabled plugin MCP tools remain available through authenticated `/mcp`. The Direct HTTPS relay and `vestigo-connect --listen` enforce route restrictions at their own HTTP boundaries as well.
+- **Local HTTP is still authenticated:** callers to `/mcp` on `vestigo-connect --listen` must send the Vestigo bearer. The relay does not replace Vestigo authorization, action gates or file roots. File transfers, screenshot shares and consent links keep their existing authorization or ticket checks.
+
 ## Network exposure
 
 The preferred setup for most users is **any network interface (`::`), plain HTTP (`Vestigo:Tls:Mode` = `Off`, no TLS), and an API token (`ApiTokens`)**. Vestigo assumes most users operate on their own internal networks or (V)LANs and already know when to layer a VPN or similar tunnel; full HTTPS/TLS (`Vestigo:Tls` with `AutoSelfSigned` + `vestigo-connect`, `Certificate`, or a TLS-terminating proxy) is optional and reserved for power users or untrusted/shared networks that explicitly require transport encryption.

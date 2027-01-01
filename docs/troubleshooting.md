@@ -7,6 +7,14 @@
 - File, share, or consent links still use `https://` on a host the browser does not trust: run `vestigo-connect --local-proxy`. Only `/files`, `/desktop/shares`, `/system/logon/consent`, and non-script MudBlazor static assets are forwarded. `/config` returns 403.
 - `/config` over HTTPS still requires a direct loopback Host. The pin card is not shown on the anonymous `/` page.
 
+## Remote tunnel
+
+- **The service does not start after enabling the tunnel:** verify that the TCP listener is loopback-only, a Vestigo API token is configured, and the tunnel has one usable agent-secret source. In End-to-end TLS mode, also check whether the service can load its Vestigo certificate.
+- **The tunnel does not connect:** open `/config` directly on the Windows host to check the running status. Check the relay origin, node ID, relay agent credential, TLS trust and outbound WebSocket support for the service account. If the relay uses Direct HTTPS, check all three opt-ins (relay, node and Vestigo).
+- **`vestigo-connect` fails TLS verification:** distinguish the outer relay certificate from the inner Vestigo certificate. Verify the inner pin through a trusted channel independent of the relay before updating it. For CA validation, use the correct endpoint DNS name in `--url`. Do not bypass either TLS check.
+- **Local MCP returns 401 in `--listen` mode:** configure the MCP client to send the same Vestigo API token configured for the bridge. The relay client credential is not accepted at local `/mcp`.
+- **A remote route is forbidden or a link points to the wrong origin:** use only the [allowed routes](security.md#remote-tunnel). `/config` over a tunnel is intentionally denied. In Direct HTTPS path mode, use the entire `/n/<node-id>/mcp` route and check the relay's public origin and forwarding setup. In blind mode, use the local link proxy for browser or transfer links.
+
 ## Local configuration page
 
 - HTTP 403 at `/config`: open a direct loopback URL on the service machine with the correct port, without a proxy. Remote peers, forwarded headers, cross-origin requests and non-local Host names are rejected. A listener bound only to a LAN IP does not accept loopback; update the JSON binding first.

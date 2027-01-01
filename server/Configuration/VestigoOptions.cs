@@ -32,6 +32,8 @@ public sealed class VestigoOptions
 
     public TlsOptions Tls { get; set; } = new();
 
+    public TunnelOptions Tunnel { get; set; } = new();
+
     public List<string> ApiTokens { get; set; } = [];
 
     public List<string> AllowedInputRoots { get; set; } = [];
@@ -227,7 +229,11 @@ public sealed class VestigoOptions
     ///     The message never contains token values.
     /// </summary>
     public string? GetExposureWarning() =>
-        IsBoundBeyondLoopback && !AuthenticationEnabled
+        Tunnel.IsEnabled && !AuthenticationEnabled
+            ? "SECURITY WARNING: Vestigo:Tunnel requires Vestigo:ApiTokens. The tunnel will not start without host authentication."
+        : Tunnel.Mode == TunnelMode.DirectHttps
+            ? "SECURITY WARNING: Vestigo:Tunnel DirectHttps terminates public TLS at the relay. The relay can read and modify MCP traffic, bearer tokens, files, and logon consent submissions."
+        : IsBoundBeyondLoopback && !AuthenticationEnabled
             ? $"SECURITY WARNING: Vestigo is listening on non-loopback address {FormattedListenEndpoint} and no Vestigo:ApiTokens are configured. " +
               "Anyone who can reach this port can use /mcp to capture traces and read files within the allowed roots. " +
               "Configure Vestigo:ApiTokens or bind to a loopback address."
@@ -268,6 +274,15 @@ public sealed class VestigoOptions
         if (ApiTokens.Any(string.IsNullOrWhiteSpace))
         {
             throw new InvalidOperationException("Vestigo:ApiTokens cannot contain blank tokens.");
+        }
+
+        Tunnel.Validate();
+        if (Tunnel.IsEnabled)
+        {
+            if (!AuthenticationEnabled)
+                throw new InvalidOperationException("Vestigo:Tunnel requires host authentication through Vestigo:ApiTokens.");
+            if (!IPAddress.IsLoopback(address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address))
+                throw new InvalidOperationException("Vestigo:Tunnel requires a loopback Vestigo:ListenAddress.");
         }
 
         if (MaxInputBytes < 1 || MaxEvents < 1 || MaxOutputBytes < 1 || MaxReadBatch < 1 || MaxConcurrentCaptures < 1 ||

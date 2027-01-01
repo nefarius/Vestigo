@@ -290,7 +290,7 @@ internal sealed class McpStdioBridge(
     {
         if (rewriteOrigin is not null)
         {
-            payload = UrlRewriter.RewriteJson(payload, options.Url, rewriteOrigin);
+            payload = UrlRewriter.RewriteJson(payload, options.Url, rewriteOrigin, strict: options.Relay is not null);
         }
 
         await output.WriteLineAsync(payload).ConfigureAwait(false);

@@ -22,13 +22,13 @@ public class ConnectOptionsTests
             [
                 "--url", "https://lab:5098/mcp",
                 "--pin", "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                "--pin", "sha256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+                "--pin", "sha256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=",
                 "--local-proxy", "--session-id", "s1"
             ],
             new Dictionary<string, string?> { ["VESTIGO_TOKEN"] = "tok" });
         Assert.Equal("https://lab:5098/mcp", options.Url.ToString());
         Assert.Equal(
-            ["sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "sha256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="],
+            ["sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "sha256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="],
             options.Pins);
         Assert.Equal("tok", options.Token);
         Assert.Equal("s1", options.SessionId);

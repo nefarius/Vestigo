@@ -1,0 +1,43 @@
+services:
+  relay:
+    build:
+      context: ../..
+      dockerfile: relay/Vestigo.Relay/Dockerfile
+    environment:
+      Relay__PublicOrigin: https://${RELAY_DOMAIN:-relay.example.com}
+      Relay__AllowEnrollment: ${RELAY_ALLOW_ENROLLMENT:-false}
+      Relay__AllowDirectHttp: ${RELAY_ALLOW_DIRECT_HTTP:-false}
+      Relay__TrustedProxyAddress: 172.30.58.2
+    volumes:
+      - relay-data:/data
+    networks:
+      - relay-ingress
+    restart: unless-stopped
+
+  caddy:
+    profiles: [https]
+    image: caddy:2-alpine
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:-relay.example.com}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      relay-ingress:
+        ipv4_address: 172.30.58.2
+    restart: unless-stopped
+
+networks:
+  relay-ingress:
+    ipam:
+      config:
+        - subnet: 172.30.58.0/28
+
+volumes:
+  relay-data:
+  caddy-data:
+  caddy-config:

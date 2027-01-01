@@ -6,8 +6,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="robots" content="noindex, nofollow" />
     <title>@Model.Title</title>
-    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
-    <link rel="stylesheet" href="/_content/MudBlazor/MudBlazor.min.css" />
+    @if (!Tunneled)
+    {
+        <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+    }
+    <link rel="stylesheet" href="@(AssetBase + "/_content/MudBlazor/MudBlazor.min.css")" />
     <style>
         body { margin: 0; background: #f6f4ef; color: #1c1b18; font-family: "Roboto", system-ui, sans-serif; }
         .consent { max-width: 40rem; margin: 2.5rem auto; padding: 0 1.25rem 3rem; }
@@ -63,7 +66,11 @@
             }
             @if (Model.ShowForm)
             {
-                <form method="post" autocomplete="off">
+                @if (FormAction is not null)
+                {
+                    <p class="warn">The HTTPS relay can see the Windows password you submit here. Continue only if you trust the relay.</p>
+                }
+                <form method="post" action="@FormAction" autocomplete="off">
                     <input type="hidden" name="ticket" value="@Model.Ticket" />
                     @if (!string.IsNullOrEmpty(Model.AntiforgeryField) && !string.IsNullOrEmpty(Model.AntiforgeryValue))
                     {
@@ -90,4 +97,13 @@
 @code {
     [Parameter, EditorRequired]
     public LogonConsentPageModel Model { get; set; } = new();
+
+    [Parameter]
+    public bool Tunneled { get; set; }
+
+    [Parameter]
+    public string AssetBase { get; set; } = "";
+
+    [Parameter]
+    public string? FormAction { get; set; }
 }

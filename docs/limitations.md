@@ -12,6 +12,13 @@ Vestigo is a Windows lab server. The notes below are the bounds of each tool and
 - `vestigo-connect` is a Native AOT stdio client, not part of the MSI. HTTP upstream URLs are refused when a pin, custom CA, `--local-proxy`, or bearer token is set. `--local-proxy` requires an `https://` upstream URL and forwards only `/files`, `/desktop/shares`, `/system/logon/consent`, and non-script MudBlazor static assets on `127.0.0.1`. It returns 403 for `/config`, `/mcp`, `/health`, `/`, `/_blazor`, `/_framework`, and other `/_content`. A pin mismatch fails closed. The proxy never injects the API token into browser or transfer requests.
 - File-transfer tools return short-lived, single-use `/files` URLs. `take_screenshot` with `share: true` returns a separate 10-minute, single-use `/desktop/shares` URL for the downscaled preview. That URL is the credential, and an API token does not replace it. The MCP image block is for the model and may not appear in chat, so give the share URL to the person who needs to open or copy the image.
 
+## Remote tunnel
+
+- The Windows host and blind-mode `vestigo-connect` both need to reach the relay over HTTPS/WSS. An outbound-only deployment still needs working DNS, TLS trust and WebSocket upgrades. Corporate proxies, TLS inspection, and gateway idle policies vary; HTTPS reachability alone does not establish tunnel compatibility.
+- Only the documented [application routes](security.md#remote-tunnel) pass through. This is not a VPN, arbitrary TCP/HTTP forwarding, or a way to expose remote debugger listeners or independent plugin HTTP routes. `/health` and the landing page are not tunneled; use the local status and authenticated MCP to check a connection.
+- Host and relay stream limits, Vestigo's application limits, and any gateway body or idle limits still apply. Verify streaming replies, long polls and representative transfers through the exact network and ingress in use. Reconnect restores transport for new work; it does not make an interrupted operation safe to replay. Use newly minted one-time links when retrying a transfer.
+- A local test cannot validate a live Windows service, an MSI repair/upgrade, an organization's proxy, or wildcard DNS and public certificate provisioning. Verify the paths you deploy on the target network and Windows build.
+
 ## Local configuration
 
 `/config` edits settings and can restart the installed service, and only for a direct loopback client. Local users can read credentials and change privileged settings without an API token. Never proxy the configuration page or its Blazor transport. See [configuration](configuration.md#local-configuration-page).

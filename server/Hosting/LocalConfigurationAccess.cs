@@ -1,5 +1,7 @@
 using System.Net;
 
+using Vestigo.Tunnel;
+
 namespace Vestigo.Hosting;
 
 /// <summary>Gate both the page and its interactive transport; forwarded addresses are never trusted.</summary>
@@ -23,6 +25,9 @@ internal sealed class LocalConfigurationAccess(RequestDelegate next)
 
     internal static bool IsAllowed(HttpContext context)
     {
+        if (context.Features.Get<ITunnelConnectionFeature>() is not null)
+            return false;
+
         HttpRequest request = context.Request;
         IPAddress? remote = context.Connection.RemoteIpAddress;
         if (remote is null || !IPAddress.IsLoopback(remote.IsIPv4MappedToIPv6 ? remote.MapToIPv4() : remote))
@@ -34,7 +39,9 @@ internal sealed class LocalConfigurationAccess(RequestDelegate next)
         int port = request.Host.Port ?? (request.IsHttps ? 443 : 80);
         if (port != context.Connection.LocalPort) return false;
         if (request.Headers.ContainsKey("Forwarded") || request.Headers.ContainsKey("X-Forwarded-For") ||
-            request.Headers.ContainsKey("X-Forwarded-Host")) return false;
+            request.Headers.ContainsKey("X-Forwarded-Host") ||
+            request.Headers.ContainsKey(TunnelPublicOrigin.OriginHeader) ||
+            request.Headers.ContainsKey(TunnelPublicOrigin.PathBaseHeader)) return false;
         if (request.Headers["Sec-Fetch-Site"] == "cross-site") return false;
         if (request.Headers.TryGetValue("Origin", out var origin) &&
             !string.Equals(origin.ToString(), $"{request.Scheme}://{request.Host}", StringComparison.OrdinalIgnoreCase))

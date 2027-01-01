@@ -1,5 +1,6 @@
 using Vestigo.Configuration;
 using Vestigo.Security;
+using Vestigo.Tunnel;
 
 namespace Vestigo.Files;
 
@@ -101,14 +102,5 @@ public sealed class FileLinkIssuer(
         return new FileLink(url, expires, expires is not null, curl, powershell);
     }
 
-    private string BaseUrl()
-    {
-        HttpRequest? request = httpContext?.HttpContext?.Request;
-        if (request is not null && request.Host.HasValue)
-        {
-            return $"{request.Scheme}://{request.Host.Value}";
-        }
-
-        return options.PublicOrigin;
-    }
+    private string BaseUrl() => RequestOriginResolver.Resolve(httpContext?.HttpContext?.Request, options);
 }

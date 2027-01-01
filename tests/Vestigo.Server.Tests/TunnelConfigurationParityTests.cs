@@ -1,0 +1,287 @@
+using System.Text;
+using System.Text.Json.Nodes;
+using Bunit;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using MudBlazor.Services;
+using Vestigo.Configuration;
+using Vestigo.Hosting;
+using Vestigo.Hosting.Components;
+using Vestigo.Installer.Actions.Logic;
+using Vestigo.Modules;
+using Vestigo.Security;
+using Vestigo.Tunnel;
+
+namespace Vestigo.Server.Tests;
+
+[Collection("VestigoHost")]
+public sealed class TunnelConfigurationParityTests : IDisposable
+{
+    private const string AgentSecret = "agent_TestSecret_0123456789abcdefghijk";
+    private const string ApiToken = "vestigo_api_token_0123456789";
+    private const string RelayUrl = "https://relay.example.test";
+    private const string Node = "test-node";
+    private static readonly string Pin = "sha256:" + Convert.ToBase64String(new byte[32]);
+    private readonly string _directory = Directory.CreateTempSubdirectory("vestigo-tunnel-config-").FullName;
+    private readonly string? _previous = Environment.GetEnvironmentVariable("VESTIGO_SETTINGS_DIR");
+
+    public TunnelConfigurationParityTests() => Environment.SetEnvironmentVariable("VESTIGO_SETTINGS_DIR", _directory);
+
+    [Fact]
+    public void FreshInstallerDefaultsOff()
+    {
+        string json = Write(Properties(), null);
+        Assert.Equal("Off", TunnelSettings.ReadExisting(json)!["Mode"]!.GetValue<string>());
+        Assert.Equal(TunnelMode.Off, Bind(json).Tunnel.Mode);
+    }
+
+    [Fact]
+    public void SilentOptionsBindAllHostFieldsAndPreserveUnknownSettings()
+    {
+        string agentFile = Path.Combine(_directory, "agent.txt");
+        string caFile = Path.Combine(_directory, "relay-ca.pem");
+        // The installer validates Windows paths even when these pure logic tests run on Linux.
+        string installerAgentFile = OperatingSystem.IsWindows() ? agentFile : @"C:\certs\agent.txt";
+        string installerCaFile = OperatingSystem.IsWindows() ? caFile : @"C:\certs\relay-ca.pem";
+        const string existing = """{"Vestigo":{"Tunnel":{"FutureOption":true},"ThirdParty":{"PluginValue":17}},"Other":{"Keep":5}}""";
+        string json = Write(Properties(
+            (TunnelSettings.Mode, TunnelSettings.Direct),
+            (TunnelSettings.RelayUrl, RelayUrl),
+            (TunnelSettings.NodeId, Node),
+            (TunnelSettings.SecretFile, installerAgentFile),
+            (TunnelSettings.RelayPin, Pin),
+            (TunnelSettings.RelayCaCertPath, installerCaFile),
+            (TunnelSettings.PublicOrigin, "https://public.example.test"),
+            (TunnelSettings.ReconnectMinDelay, "00:00:03"),
+            (TunnelSettings.ReconnectMaxDelay, "00:00:45"),
+            (TunnelSettings.HeartbeatInterval, "00:00:25"),
+            (TunnelSettings.MaxConcurrentStreams, "24"),
+            (TunnelSettings.ConnectTimeout, "00:00:12")), existing, upgrade: true);
+
+        JsonObject document = JsonNode.Parse(json)!.AsObject();
+        Assert.True(document["Vestigo"]!["Tunnel"]!["FutureOption"]!.GetValue<bool>());
+        Assert.Equal(17, document["Vestigo"]!["ThirdParty"]!["PluginValue"]!.GetValue<int>());
+        Assert.Equal(5, document["Other"]!["Keep"]!.GetValue<int>());
+        TunnelOptions options = Bind(json).Tunnel;
+        Assert.Equal(TunnelMode.DirectHttps, options.Mode);
+        Assert.Equal(RelayUrl, options.RelayUrl);
+        Assert.Equal(Node, options.NodeId);
+        Assert.Null(options.AgentSecret);
+        Assert.Equal(installerAgentFile, options.AgentSecretFile);
+        Assert.Equal(Pin, options.RelaySpkiPin);
+        Assert.Equal(installerCaFile, options.RelayCaCertPath);
+        Assert.Equal("https://public.example.test", options.PublicOrigin);
+        Assert.Equal(TimeSpan.FromSeconds(3), options.ReconnectMinDelay);
+        Assert.Equal(TimeSpan.FromSeconds(45), options.ReconnectMaxDelay);
+        Assert.Equal(TimeSpan.FromSeconds(25), options.HeartbeatInterval);
+        Assert.Equal(24, options.MaxConcurrentStreams);
+        Assert.Equal(TimeSpan.FromSeconds(12), options.ConnectTimeout);
+        // Host validation uses the executing OS's own absolute-path recognition.
+        options.AgentSecretFile = agentFile;
+        options.RelayCaCertPath = caFile;
+        options.Validate();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PairingCodeMatchesSharedCodecAndDoesNotExposeSecretInDiagnostics(bool useFile)
+    {
+        string code = new TunnelPairingCode(RelayUrl, Node, AgentSecret, "e2ee", Pin).Encode();
+        DictionaryInstallerProperties properties = useFile
+            ? Properties((TunnelSettings.PairingCodeFile, @"C:\protected\pairing.txt"))
+            : Properties((TunnelSettings.PairingCode, code));
+        string json = Write(properties, null, readFile: _ => code);
+        VestigoOptions options = Bind(json);
+        options.Validate();
+        Assert.Equal(TunnelMode.EndToEndTls, options.Tunnel.Mode);
+        Assert.Equal(AgentSecret, options.Tunnel.AgentSecret);
+        Assert.Equal(Pin, options.Tunnel.RelaySpkiPin);
+        Assert.Null(options.Tunnel.AgentSecretFile);
+        Assert.DoesNotContain(code, SettingsHandoff.Describe(properties), StringComparison.Ordinal);
+        Assert.DoesNotContain(AgentSecret, SettingsHandoff.Describe(properties), StringComparison.Ordinal);
+
+        properties.Set(TunnelSettings.NodeId, Node);
+        Assert.Contains("not both", Assert.Throws<ArgumentException>(() => Write(properties, null, readFile: _ => code)).Message);
+        string error = Assert.Throws<ArgumentException>(() =>
+            Write(Properties((TunnelSettings.PairingCode, "vestigo-tunnel://v1#" + AgentSecret)), null)).Message;
+        Assert.Equal("Invalid Vestigo tunnel pairing code.", error);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void ProtectedMaintenanceKeepsTunnelSectionAndClearsSecretOnlyOnRequest(bool upgrade, bool installed)
+    {
+        string json = Write(Properties((TunnelSettings.PairingCode,
+            new TunnelPairingCode(RelayUrl, Node, AgentSecret, "e2ee").Encode())), null);
+        JsonObject existing = JsonNode.Parse(json)!.AsObject();
+        existing["Vestigo"]!["Tunnel"]!["FutureOption"] = new JsonArray(4, "keep");
+        existing["Other"] = 17;
+        json = existing.ToJsonString();
+
+        DictionaryInstallerProperties properties = new();
+        SettingsHandoff.Load(properties, null, settingsProtected: true, isUpgrade: upgrade, isInstalled: installed, log: null);
+        Assert.Equal(TunnelSettings.Keep, properties.Get(SettingsHandoff.TunnelUiModeProperty));
+        Assert.Empty(properties.Get(TunnelSettings.Secret));
+        string updated = Write(properties, json, upgrade, installed);
+        Assert.True(JsonNode.DeepEquals(TunnelSettings.ReadExisting(json), TunnelSettings.ReadExisting(updated)));
+        Assert.Equal(17, JsonNode.Parse(updated)!["Other"]!.GetValue<int>());
+
+        var replace = Properties((TunnelSettings.Secret, "-"), (TunnelSettings.SecretFile, @"C:\protected\agent.txt"));
+        JsonObject replaced = TunnelSettings.ReadExisting(Write(replace, updated, upgrade, installed))!;
+        Assert.Null(replaced["AgentSecret"]);
+        Assert.Equal(@"C:\protected\agent.txt", replaced["AgentSecretFile"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(existing["Vestigo"]!["Tunnel"]!["FutureOption"], replaced["FutureOption"]));
+        Assert.Throws<ArgumentException>(() => Write(Properties((TunnelSettings.Secret, "-")), updated, upgrade, installed));
+    }
+
+    [Theory]
+    [InlineData("any", "token")]
+    [InlineData("localhost", "none")]
+    public void InstallerRefusesAnEnabledTunnelWithoutLoopbackAndToken(string listenMode, string authMode)
+    {
+        var settings = Properties((TunnelSettings.PairingCode, new TunnelPairingCode(RelayUrl, Node, AgentSecret, "e2ee").Encode()));
+        settings.Set(SettingsHandoff.ListenModeProperty, listenMode);
+        settings.Set(SettingsHandoff.AuthModeProperty, authMode);
+        Assert.Contains("bearer API token", Assert.Throws<ArgumentException>(() => Write(settings, null)).Message);
+    }
+
+    [Fact]
+    public void WizardPairingRequiresInputAndCarriesOnlyTheSelectedSource()
+    {
+        var properties = Properties();
+        SettingsHandoff.Load(properties, null, false, false, false, null);
+        properties.Set(SettingsHandoff.TunnelUiAppliedProperty, "1");
+        properties.Set(SettingsHandoff.TunnelUiModeProperty, SettingsHandoff.TunnelUiPair);
+        properties.Set(SettingsHandoff.ValidateTunnelProperty, "1");
+        properties.Set(TunnelSettings.Secret, "discarded-manual-draft");
+        SettingsHandoff.Apply(properties, null, false, false, false);
+        Assert.Contains("pairing code", properties.Get(SettingsHandoff.ErrorProperty), StringComparison.OrdinalIgnoreCase);
+
+        properties.Set(TunnelSettings.PairingCode, new TunnelPairingCode(RelayUrl, Node, AgentSecret, "e2ee").Encode());
+        SettingsHandoff.Apply(properties, null, false, false, false);
+        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
+        Assert.Equal(AgentSecret, Bind(Write(properties, null)).Tunnel.AgentSecret);
+    }
+
+    [Fact]
+    public async Task ConfigPageLoadsMsiSettingsAppliesPairingAndSavesWithoutLeakingClientCredentials()
+    {
+        // Pairing from the editor replaces the prior MSI-selected file source and updates the pending form.
+        string code = new TunnelPairingCode(RelayUrl, Node, AgentSecret, "e2ee", Pin).Encode();
+        string msiJson = Write(Properties((TunnelSettings.Mode, TunnelSettings.EndToEnd),
+            (TunnelSettings.RelayUrl, RelayUrl), (TunnelSettings.NodeId, "old-node"),
+            (TunnelSettings.SecretFile, @"C:\protected\agent.txt")), null);
+        File.WriteAllText(VestigoPaths.SettingsFilePath, msiJson);
+        VestigoOptions running = Bind(msiJson);
+        var editor = new ConfigurationEditor(running, ModuleRegistry.All);
+        var status = new TunnelRuntimeStatus(Pin);
+        status.Transition(TunnelConnectionState.Connected);
+
+        await using BunitContext context = new();
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        context.Services.AddMudServices();
+        context.Services.AddSingleton(editor);
+        context.Services.AddSingleton(running);
+        context.Services.AddSingleton<ITlsRuntimeInfo>(TlsRuntimeInfo.Disabled);
+        context.Services.AddSingleton<ITunnelRuntimeStatus>(status);
+        context.Services.AddSingleton<IHostApplicationLifetime, TestLifetime>();
+        context.Services.AddSingleton<ServiceRestart>();
+        IRenderedComponent<ConfigPage> cut = context.Render<ConfigPage>();
+
+        Assert.Contains("Status: Connected", cut.Markup, StringComparison.Ordinal);
+        Assert.Contains("Tunnel host SPKI SHA-256 pin", cut.Markup, StringComparison.Ordinal);
+        Assert.Contains("Tunnel vestigo-connect mcp.json snippet", cut.Markup, StringComparison.Ordinal);
+        Assert.Contains("old-node", cut.Find("textarea").TextContent, StringComparison.Ordinal);
+        Assert.DoesNotContain(AgentSecret, cut.Markup, StringComparison.Ordinal);
+        Assert.DoesNotContain(ApiToken, cut.Find("textarea").TextContent, StringComparison.Ordinal);
+
+        cut.FindComponent<ConfigTunnel>().Find("input[type=password]").Input("invalid-" + AgentSecret);
+        cut.FindAll("button").Single(button => button.TextContent.Trim() == "Use pairing code").Click();
+        Assert.Contains("Invalid Vestigo tunnel pairing code.", cut.Markup, StringComparison.Ordinal);
+        Assert.DoesNotContain(AgentSecret, cut.Markup, StringComparison.Ordinal);
+
+        cut.FindComponent<ConfigTunnel>().Find("input[type=password]").Input(code);
+        cut.FindAll("button").Single(button => button.TextContent.Trim() == "Use pairing code").Click();
+        Assert.Contains("Pairing applied", cut.Markup, StringComparison.Ordinal);
+        Assert.DoesNotContain(code, cut.Markup, StringComparison.Ordinal);
+        Assert.Null(editor.Load().Values["Tunnel"]!["AgentSecret"]);
+
+        cut.FindAll("button").Single(button => button.TextContent.Trim() == "Save settings").Click();
+        Assert.Contains("Saved. Restart Vestigo", cut.Markup, StringComparison.Ordinal);
+        string savedJson = File.ReadAllText(VestigoPaths.SettingsFilePath);
+        VestigoOptions saved = Bind(savedJson);
+        saved.Validate();
+        Assert.Equal(AgentSecret, saved.Tunnel.AgentSecret);
+        Assert.Equal(Node, saved.Tunnel.NodeId);
+        Assert.Null(saved.Tunnel.AgentSecretFile);
+        Assert.Equal(Pin, saved.Tunnel.RelaySpkiPin);
+        Assert.True(JsonNode.DeepEquals(TunnelSettings.ReadExisting(savedJson),
+            TunnelSettings.ReadExisting(Write(new DictionaryInstallerProperties(), savedJson, installed: true))));
+    }
+
+    [Fact]
+    public async Task AllTunnelSettingsHaveUsableEditorsAndSecretFileIsNotMasked()
+    {
+        await using BunitContext context = new();
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        context.Services.AddMudServices();
+        context.Render<MudBlazor.MudPopoverProvider>();
+        JsonObject values = new ConfigurationEditor(new VestigoOptions(), ModuleRegistry.All)
+            .Load().Values["Tunnel"]!.AsObject();
+        IRenderedComponent<ConfigFields> cut = context.Render<ConfigFields>(parameters => parameters
+            .Add(field => field.Values, values).Add(field => field.Prefix, "Tunnel"));
+        foreach (string key in values.Select(entry => entry.Key))
+        {
+            Assert.Contains("Tunnel:" + key, cut.Markup, StringComparison.Ordinal);
+            Assert.Contains("restart", ConfigurationFieldMetadata.BundledExecutableHint("Tunnel:" + key), StringComparison.OrdinalIgnoreCase);
+        }
+        cut.Find("input[type=password]").Input(AgentSecret);
+        Assert.Equal(AgentSecret, values["AgentSecret"]!.GetValue<string>());
+        var secretFileLabel = cut.FindAll("label").Single(label => label.TextContent == "Tunnel:AgentSecretFile");
+        var secretFileInput = cut.FindAll("input").Single(input => input.Id == secretFileLabel.GetAttribute("for"));
+        Assert.Equal("text", secretFileInput.GetAttribute("type"));
+        secretFileInput.Input(@"C:\protected\agent.txt");
+        Assert.Equal(@"C:\protected\agent.txt", values["AgentSecretFile"]!.GetValue<string>());
+    }
+
+    public void Dispose()
+    {
+        Environment.SetEnvironmentVariable("VESTIGO_SETTINGS_DIR", _previous);
+        Directory.Delete(_directory, recursive: true);
+    }
+
+    private static VestigoOptions Bind(string json) =>
+        new ConfigurationBuilder().AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(json))).Build()
+            .GetSection("Vestigo").Get<VestigoOptions>()!;
+
+    private static DictionaryInstallerProperties Properties(params (string Property, string Value)[] input)
+    {
+        DictionaryInstallerProperties properties = new();
+        properties.Set(SettingsHandoff.ListenModeProperty, "localhost");
+        properties.Set(SettingsHandoff.AuthModeProperty, "token");
+        properties.Set(SettingsHandoff.TokenProperty, ApiToken);
+        foreach ((string property, string value) in input) properties.Set(property, value);
+        return properties;
+    }
+
+    private static string Write(DictionaryInstallerProperties properties, string? json, bool upgrade = false,
+        bool installed = false, Func<string, string>? readFile = null)
+    {
+        SettingsHandoff.Load(properties, json, settingsProtected: false, isUpgrade: upgrade, isInstalled: installed, log: null);
+        IDictionary<string, string> data = SettingsHandoff.Prepare(properties, upgrade, installed, null);
+        ResolvedSettings resolved = SettingsHandoff.ResolveWrite(data, ListenSettings.ReadExisting(json));
+        JsonObject patch = SettingsHandoff.ResolveTunnelWrite(data, TunnelSettings.ReadExisting(json), resolved, readFile);
+        return ListenSettings.Merge(json, resolved, tunnel: patch);
+    }
+
+    private sealed class TestLifetime : IHostApplicationLifetime
+    {
+        public CancellationToken ApplicationStarted => CancellationToken.None;
+        public CancellationToken ApplicationStopping => CancellationToken.None;
+        public CancellationToken ApplicationStopped => CancellationToken.None;
+        public void StopApplication() { }
+    }
+}

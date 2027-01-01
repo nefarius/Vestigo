@@ -2,6 +2,8 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Authentication;
 
+using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
 
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
@@ -22,6 +24,7 @@ using Vestigo.Processes;
 using Vestigo.Plugins;
 using Vestigo.Security;
 using Vestigo.SystemInfo;
+using Vestigo.Tunnel;
 using Vestigo.Updates;
 
 if (ServiceRestart.IsInvocation(args))
@@ -65,6 +68,8 @@ builder.WebHost.UseStaticWebAssets();
 builder.Configuration.AddJsonFile(VestigoPaths.SettingsFilePath, optional: true, reloadOnChange: false);
 
 VestigoOptions vestigo = builder.Configuration.GetSection(VestigoOptions.SectionName).Get<VestigoOptions>() ?? new VestigoOptions();
+if (vestigo.Tunnel.IsEnabled && !vestigo.AuthenticationEnabled)
+    Console.Error.WriteLine(vestigo.GetExposureWarning());
 vestigo.Validate();
 
 builder.Host.UseSerilog((context, _, configuration) => configuration
@@ -88,6 +93,24 @@ ListenBinding listenBinding = ListenEndpoint.Resolve(
     System.Net.Sockets.Socket.OSSupportsIPv6,
     vestigo.Tls.IsEnabled);
 TlsCertificateLoad tls = TlsCertificateProvider.Load(vestigo);
+TlsCertificateLoad tunnelTls = TlsCertificateProvider.LoadTunnel(vestigo, tls);
+using var localCertificate = tls.Certificate;
+using var dedicatedTunnelCertificate = ReferenceEquals(tunnelTls.Certificate, tls.Certificate) ? null : tunnelTls.Certificate;
+TunnelRuntimeStatus tunnelStatus = new(tunnelTls.Info.SpkiPin);
+builder.Services.AddSingleton<ITunnelRuntimeStatus>(tunnelStatus);
+TunnelConnectionListener? tunnelListener = null;
+if (vestigo.Tunnel.IsEnabled)
+{
+    // Code-defined listeners own the binding; hosting URLs must not substitute a public endpoint.
+    builder.WebHost.PreferHostingUrls(false);
+    tunnelListener = new TunnelConnectionListener(vestigo.Tunnel, tunnelStatus);
+    builder.Services.AddSingleton(vestigo.Tunnel);
+    builder.Services.AddSingleton(tunnelStatus);
+    builder.Services.AddSingleton(tunnelListener);
+    builder.Services.AddSingleton<IConnectionListenerFactory, TunnelConnectionListenerFactory>();
+    builder.Services.AddHostedService<TunnelClientService>();
+}
+
 builder.WebHost.ConfigureKestrel(kestrel =>
 {
     kestrel.Listen(listenBinding.BindAddress, listenBinding.Port, listen =>
@@ -104,6 +127,23 @@ builder.WebHost.ConfigureKestrel(kestrel =>
             https.ClientCertificateMode = ClientCertificateMode.NoCertificate;
         });
     });
+
+    if (tunnelListener is not null)
+    {
+        kestrel.Listen(tunnelListener.EndPoint, listen =>
+        {
+            listen.Protocols = HttpProtocols.Http1;
+            if (tunnelTls.Certificate is not null)
+            {
+                listen.UseHttps(https =>
+                {
+                    https.ServerCertificate = tunnelTls.Certificate;
+                    https.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+                    https.ClientCertificateMode = ClientCertificateMode.NoCertificate;
+                });
+            }
+        });
+    }
 });
 builder.Services.AddSingleton(vestigo);
 builder.Services.AddSingleton(tls.Info);
@@ -195,6 +235,8 @@ if (providerOwners.Count > 0)
 
 WebApplication app = builder.Build();
 app.UseMiddleware<LocalConfigurationAccess>();
+app.UseMiddleware<TunnelRequestAccess>();
+app.UseRouting();
 if (providerOwners.Count > 0)
     _ = app.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<McpServerOptions>>().Value;
 Log.Information("Vestigo modules enabled: {Modules}", string.Join(", ", modules.Select(module => module.Name)));

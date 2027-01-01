@@ -66,6 +66,10 @@ namespace Vestigo.Installer.Actions.Logic
         public const string AuthUiModeProperty = "VESTIGO_AUTH_UI_MODE";
         public const string ValidateTokenProperty = "VESTIGO_VALIDATE_TOKEN";
         public const string ValidateTlsProperty = "VESTIGO_VALIDATE_TLS";
+        public const string ValidateTunnelProperty = "VESTIGO_VALIDATE_TUNNEL";
+        public const string TunnelUiModeProperty = "VESTIGO_TUNNEL_UI_MODE";
+        public const string TunnelUiAppliedProperty = "VESTIGO_TUNNEL_UI_APPLIED";
+        public const string TunnelUiPair = "pair";
         public const string LoadInitializedProperty = "VESTIGO_LOAD_INITIALIZED";
         public const string TlsModeProperty = "VESTIGO_TLS_MODE";
         public const string TlsUiModeProperty = "VESTIGO_TLS_UI_MODE";
@@ -103,7 +107,7 @@ namespace Vestigo.Installer.Actions.Logic
         public const string DataTlsStoreLocation = "TlsStoreLocation";
         public const string DataTlsSans = "TlsSans";
 
-        public static readonly string[] WriteDataKeys =
+        private static readonly string[] BaseWriteDataKeys =
         {
             DataListenMode,
             DataListenModeExplicit,
@@ -129,6 +133,9 @@ namespace Vestigo.Installer.Actions.Logic
             DataTlsStoreLocation,
             DataTlsSans
         };
+
+        public static readonly string[] WriteDataKeys = System.Linq.Enumerable.ToArray(
+            System.Linq.Enumerable.Concat(BaseWriteDataKeys, TunnelSettings.Properties));
 
         public static void Load(
             IInstallerProperties session,
@@ -241,6 +248,13 @@ namespace Vestigo.Installer.Actions.Logic
             }
 
             LoadTls(session, settingsJson, settingsProtected, preserveMissing);
+            if (IsBlank(session.Get(TunnelUiModeProperty)))
+            {
+                string mode = session.Get(TunnelSettings.Mode).Trim().ToLowerInvariant();
+                session.Set(TunnelUiModeProperty, !IsBlank(mode) ? mode :
+                    TunnelSettings.HasPairing(session.Get) ? TunnelUiPair :
+                    preserveMissing ? TunnelSettings.Keep : TunnelSettings.Off);
+            }
 
             if (log != null)
             {
@@ -318,6 +332,18 @@ namespace Vestigo.Installer.Actions.Logic
                     existing,
                     suggestion,
                     isUpgrade || isInstalled);
+                if (session.Get(ValidateTunnelProperty) == "1")
+                {
+                    if (session.Get(TunnelUiAppliedProperty) == "1" &&
+                        session.Get(TunnelUiModeProperty) == TunnelUiPair && !TunnelSettings.HasPairing(session.Get))
+                        throw new ArgumentException("Enter a tunnel pairing code or the path to a protected pairing-code file.");
+
+                    TunnelSettings.Resolve(
+                        name => TunnelInput(session, name),
+                        protectedUi || settingsProtected ? null : TunnelSettings.ReadExisting(settingsJson),
+                        isUpgrade || isInstalled, resolved,
+                        deferSavedValidation: protectedUi || settingsProtected, preview: true);
+                }
                 session.Set(AuthModeProperty, resolved.AuthMode);
                 session.Set(TokenProperty, resolved.Token);
                 if (protectedUi)
@@ -400,7 +426,25 @@ namespace Vestigo.Installer.Actions.Logic
             data[DataTlsStoreThumbprint] = session.Get(TlsStoreThumbprintProperty);
             data[DataTlsStoreLocation] = session.Get(TlsStoreLocationProperty);
             data[DataTlsSans] = session.Get(TlsSansProperty);
+            foreach (string property in TunnelSettings.Properties)
+                data[property] = TunnelInput(session, property);
             return data;
+        }
+
+        public static System.Text.Json.Nodes.JsonObject ResolveTunnelWrite(
+            IDictionary<string, string> data, System.Text.Json.Nodes.JsonObject? existing, ResolvedSettings listen,
+            Func<string, string>? readPairingFile = null) =>
+            TunnelSettings.Resolve(name => Value(data, name), existing,
+                Value(data, DataIsUpgrade) == "1" || Value(data, DataIsInstalled) == "1", listen, readPairingFile);
+
+        private static string TunnelInput(IInstallerProperties session, string property)
+        {
+            if (session.Get(TunnelUiAppliedProperty) != "1") return session.Get(property);
+            string mode = session.Get(TunnelUiModeProperty);
+            if (property == TunnelSettings.Mode) return mode == TunnelUiPair ? string.Empty : mode;
+            if (mode == TunnelSettings.Keep || mode == TunnelSettings.Off) return string.Empty;
+            bool pairing = property == TunnelSettings.PairingCode || property == TunnelSettings.PairingCodeFile;
+            return (mode == TunnelUiPair) == pairing ? session.Get(property) : string.Empty;
         }
 
         public static ResolvedSettings ResolveWrite(IDictionary<string, string> data, ExistingSettings? existing)

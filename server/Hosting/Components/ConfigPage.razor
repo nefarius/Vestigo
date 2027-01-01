@@ -4,6 +4,7 @@
 @inject ServiceRestart Restart
 @inject ITlsRuntimeInfo Tls
 @inject VestigoOptions Options
+@using Vestigo.Tunnel
 
 <MudPopoverProvider />
 <MudDialogProvider />
@@ -16,6 +17,8 @@
     </MudStack>
     <MudText Class="mb-4">Edit machine settings, then save and restart Vestigo to apply them. Restart interrupts active jobs and client connections.</MudText>
     <MudAlert Severity="Severity.Warning" Class="mb-4">This page exposes credentials and privileged settings to local users. Keep this route private and never forward it through a proxy.</MudAlert>
+    <ConfigTunnel @key="_tunnelCardKey" ApplyPairing="@(_snapshot is null ? default : EventCallback.Factory.Create<string>(this, ApplyPairingCode))"
+                  Disabled="_restarting" />
     @if (Tls.Enabled)
     {
         <MudPaper Class="pa-4 mb-4" Outlined="true">
@@ -34,7 +37,7 @@
     @if (_snapshot is not null)
     {
         <MudTextField T="string" @bind-Value="_search" Label="Find a setting" Immediate="true" Variant="Variant.Outlined" Class="mb-4" />
-        <MudExpansionPanels MultiExpansion="true" @key="_snapshot">
+        <MudExpansionPanels MultiExpansion="true" @key="_panelsKey">
             <MudExpansionPanel Text="Host, paths and capture limits" Expanded="true" KeepContentAlive="true">
                 <ConfigFields Values="_snapshot.Values" ScalarsOnly="true" Search="@_search" ValidityChanged="FieldValidity" />
             </MudExpansionPanel>
@@ -44,7 +47,8 @@
                 {
                     <MudExpansionPanel @key="group.Key" Text="@group.Key" KeepContentAlive="true"
                                        Class="@(Matches(children, group.Key) ? null : "d-none")" Expanded="@(!string.IsNullOrWhiteSpace(_search))">
-                        <ConfigFields Values="children" Prefix="@group.Key" Search="@_search" ValidityChanged="FieldValidity" />
+                        <ConfigFields @key="@(group.Key == nameof(VestigoOptions.Tunnel) ? _tunnelFieldsRevision : 0)"
+                                      Values="children" Prefix="@group.Key" Search="@_search" ValidityChanged="FieldValidity" />
                     </MudExpansionPanel>
                 }
             }
@@ -72,11 +76,15 @@
 
 @code {
     private ConfigurationSnapshot? _snapshot;
+    // Framework diagnostics can print render keys; use opaque identities, not the credential-bearing snapshot.
+    private object _panelsKey = new();
+    private object _tunnelCardKey = new();
     private string _search = "";
     private string? _message;
     private Severity _severity = Severity.Info;
     private bool _confirmRestart;
     private bool _restarting;
+    private int _tunnelFieldsRevision;
     private readonly HashSet<string> _invalidFields = [];
     private string ConnectSnippet
     {
@@ -106,10 +114,41 @@
     {
         if (field.Valid) _invalidFields.Remove(field.Path); else _invalidFields.Add(field.Path);
     }
+    private void ApplyPairingCode(string code)
+    {
+        if (_snapshot?.Values[nameof(VestigoOptions.Tunnel)] is not JsonObject tunnel || _restarting) return;
+        try
+        {
+            TunnelPairingCode pairing = TunnelPairingCode.Parse(code);
+            tunnel[nameof(TunnelOptions.Mode)] = pairing.Mode == "direct" ? nameof(TunnelMode.DirectHttps) : nameof(TunnelMode.EndToEndTls);
+            tunnel[nameof(TunnelOptions.RelayUrl)] = pairing.RelayUrl;
+            tunnel[nameof(TunnelOptions.NodeId)] = pairing.NodeId;
+            tunnel[nameof(TunnelOptions.AgentSecret)] = pairing.AgentSecret;
+            tunnel[nameof(TunnelOptions.AgentSecretFile)] = null;
+            tunnel[nameof(TunnelOptions.RelaySpkiPin)] = pairing.RelaySpkiPin;
+            if (pairing.Mode == "e2ee") tunnel[nameof(TunnelOptions.PublicOrigin)] = null;
+            _tunnelFieldsRevision++;
+            _invalidFields.RemoveWhere(path => path.StartsWith("Tunnel:", StringComparison.OrdinalIgnoreCase));
+            _message = "Pairing applied to the pending Tunnel fields. Ensure ListenAddress is loopback and ApiTokens contains a bearer token before saving.";
+            _severity = Severity.Info;
+        }
+        catch (FormatException)
+        {
+            _message = "Invalid Vestigo tunnel pairing code.";
+            _severity = Severity.Error;
+        }
+    }
     protected override void OnInitialized() => Load();
+    private void ReplaceSnapshot(ConfigurationSnapshot snapshot)
+    {
+        _snapshot = snapshot;
+        _panelsKey = new();
+        _tunnelCardKey = new();
+    }
+
     private void Load()
     {
-        try { _snapshot = Editor.Load(); _invalidFields.Clear(); _message = null; }
+        try { ReplaceSnapshot(Editor.Load()); _invalidFields.Clear(); _message = null; }
         catch { _message = "Could not read settings. Check that the machine settings file contains a valid configuration and is accessible to the service."; _severity = Severity.Error; }
     }
     private void Save()
@@ -117,7 +156,7 @@
         if (_invalidFields.Count > 0) return;
         try
         {
-            _snapshot = Editor.Save(_snapshot!);
+            ReplaceSnapshot(Editor.Save(_snapshot!));
             _message = "Saved. Restart Vestigo to apply the configuration.";
             _severity = Severity.Success;
         }

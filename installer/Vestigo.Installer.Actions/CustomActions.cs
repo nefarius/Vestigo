@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
+using System.Text.Json.Nodes;
 
 using Microsoft.Win32;
 
@@ -252,26 +253,28 @@ namespace Vestigo.Installer.Actions
                 string path = SettingsFilePath();
                 string current = File.Exists(path) ? File.ReadAllText(path, Encoding.UTF8) : null;
                 ExistingSettings existing = ListenSettings.ReadExisting(current);
-                ResolvedSettings resolved = SettingsHandoff.ResolveWrite(ReadActionData(data), existing);
+                IDictionary<string, string> handoff = ReadActionData(data);
+                ResolvedSettings resolved = SettingsHandoff.ResolveWrite(handoff, existing);
                 IDictionary<string, bool> modules = ModuleSelection.Parse(data["Modules"]);
                 ResolvedRootSettings roots = RootSettings.Resolve(
                     data["RootsMode"],
                     data["RootsAccess"],
                     RootSettings.ReadExisting(current),
                     accessIsExplicit: data["RootsAccessExplicit"] == "1");
-                ResolvedTlsSettings tls = SettingsHandoff.ResolveTlsWrite(ReadActionData(data), TlsSettings.ReadExisting(current));
+                ResolvedTlsSettings tls = SettingsHandoff.ResolveTlsWrite(handoff, TlsSettings.ReadExisting(current));
+                JsonObject tunnel = SettingsHandoff.ResolveTunnelWrite(handoff, TunnelSettings.ReadExisting(current), resolved, ReadProtectedPairingCode);
 
                 string merged;
                 try
                 {
-                    merged = ListenSettings.Merge(current, resolved, modules, roots, tls);
+                    merged = ListenSettings.Merge(current, resolved, modules, roots, tls, tunnel);
                 }
                 catch (FormatException ex)
                 {
                     string backup = path + ".bak-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
                     session.Log("Existing settings file is not valid JSON (" + ex.Message + "). Keeping it as " + backup + ".");
                     WriteSecureFile(backup, File.ReadAllBytes(path));
-                    merged = ListenSettings.Merge(null, resolved, modules, roots, tls);
+                    merged = ListenSettings.Merge(null, resolved, modules, roots, tls, tunnel);
                 }
 
                 string temp = path + ".tmp";
@@ -306,6 +309,49 @@ namespace Vestigo.Installer.Actions
             {
                 session.Log("Could not write Vestigo settings: " + ex.GetType().Name + ": " + ex.Message);
                 return ActionResult.Failure;
+            }
+        }
+
+        private static string ReadProtectedPairingCode(string path)
+        {
+            try
+            {
+                string fullPath = Path.GetFullPath(path);
+                if (fullPath.StartsWith(@"\\", StringComparison.Ordinal) || fullPath.IndexOf(':', 2) >= 0)
+                    throw new IOException();
+
+                FileInfo file = new FileInfo(fullPath);
+                for (DirectoryInfo parent = file.Directory; parent != null; parent = parent.Parent)
+                    if ((parent.Attributes & System.IO.FileAttributes.ReparsePoint) != 0)
+                        throw new IOException();
+                if ((file.Attributes & (System.IO.FileAttributes.ReparsePoint | System.IO.FileAttributes.Directory)) != 0)
+                    throw new IOException();
+
+                using (FileStream stream = file.Open(FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    SecurityIdentifier system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                    SecurityIdentifier administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+                    FileSecurity security = stream.GetAccessControl();
+                    if (!IsTrustedOwner(security, system, administrators) || stream.Length > 8195 ||
+                        security.GetAccessRules(true, true, typeof(SecurityIdentifier)).OfType<FileSystemAccessRule>()
+                            .Any(rule => rule.AccessControlType == AccessControlType.Allow &&
+                                         !rule.IdentityReference.Equals(system) && !rule.IdentityReference.Equals(administrators)))
+                        throw new IOException();
+
+                    // Bound the read even when the file is concurrently modified. The parser sees only one code.
+                    using (StreamReader reader = new StreamReader(stream, new UTF8Encoding(false, true), false))
+                    {
+                        char[] buffer = new char[8193];
+                        int count = reader.ReadBlock(buffer, 0, buffer.Length);
+                        if (count == buffer.Length) throw new IOException();
+                        return new string(buffer, 0, count).Trim().TrimStart('\uFEFF');
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                ex is ArgumentException || ex is NotSupportedException || ex is System.Security.SecurityException)
+            {
+                throw new ArgumentException("Cannot read the tunnel pairing-code file. Use a local UTF-8 file owned by and accessible only to Administrators and SYSTEM.");
             }
         }
 

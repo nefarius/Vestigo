@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 
 using Vestigo.Configuration;
+using Vestigo.Tunnel;
 
 namespace Vestigo.SystemInfo;
 
@@ -410,14 +411,5 @@ public sealed class InteractiveLogonService(
         return OperationResult<LogonRequestView>.Ok(store.Peek(pending.RequestId)!);
     }
 
-    internal string PublicBaseUrl()
-    {
-        HttpRequest? request = httpContext?.HttpContext?.Request;
-        if (request is not null && request.Host.HasValue)
-        {
-            return $"{request.Scheme}://{request.Host.Value}";
-        }
-
-        return options.PublicOrigin;
-    }
+    internal string PublicBaseUrl() => RequestOriginResolver.Resolve(httpContext?.HttpContext?.Request, options);
 }
