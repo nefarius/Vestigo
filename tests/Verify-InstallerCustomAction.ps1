@@ -135,7 +135,8 @@ try {
     foreach ($case in $directoryAclCases) {
         $security = New-Object System.Security.AccessControl.DirectorySecurity
         $security.SetSecurityDescriptorSddlForm($case.Sddl)
-        if ($trustDirectory.Invoke($null, @($security, $case.Parent)) -ne $case.Trusted) {
+        # Windows PowerShell wraps New-Object output in PSObject; CLR reflection requires the underlying instance.
+        if ($trustDirectory.Invoke($null, @($security.PSObject.BaseObject, [bool]$case.Parent)) -ne $case.Trusted) {
             throw "Unexpected packaged pairing directory trust decision: $($case.Label)"
         }
     }
