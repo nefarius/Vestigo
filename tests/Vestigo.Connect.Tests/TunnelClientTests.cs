@@ -42,6 +42,33 @@ public class TunnelClientTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AcceptsRelativeHostCaPaths(bool useEnvironment, bool useRelay)
+    {
+        string hostCa = Path.Combine("certs", "vestigo-test-host-ca.pem");
+        Dictionary<string, string?> env = new() { ["VESTIGO_URL"] = "https://vestigo.invalid/mcp" };
+        if (useRelay)
+        {
+            env["VESTIGO_RELAY_URL"] = "https://relay.invalid";
+            env["VESTIGO_RELAY_NODE"] = "node-01";
+            env["VESTIGO_RELAY_TOKEN"] = RelayToken;
+            env["VESTIGO_TOKEN"] = HostToken;
+        }
+
+        if (useEnvironment)
+        {
+            env["VESTIGO_CA_CERT"] = hostCa;
+        }
+
+        ConnectOptions options = ConnectOptions.Parse(useEnvironment ? [] : ["--ca-cert", hostCa], env);
+        Assert.Equal(hostCa, options.CaCertPath);
+        Assert.Equal(useRelay, options.Relay is not null);
+    }
+
+    [Theory]
     [InlineData("VESTIGO_TLS_PIN", null)]
     [InlineData("VESTIGO_TOKEN", null)]
     [InlineData("VESTIGO_TOKEN", RelayToken)]
@@ -170,7 +197,7 @@ public class TunnelClientTests
                     : request.Method == HttpMethod.Post ? new StringContent(links, Encoding.UTF8, "application/json") : null
             };
             if (request.Method == HttpMethod.Get)
-                response.Content.Headers.ContentEncoding.Add("identity");
+                response.Content!.Headers.ContentEncoding.Add("identity");
             return response;
         });
         await using LocalProxy proxy = await LocalProxy.StartAsync(options, upstream, cancellation);
@@ -215,9 +242,57 @@ public class TunnelClientTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LoopbackProxyRejectsOversizedFileLengthBeforeForwarding(bool useRelay)
+    {
+        CancellationToken cancellation = TestContext.Current.CancellationToken;
+        ConnectOptions options = useRelay
+            ? ConnectOptions.Parse([
+                "--url", "https://vestigo.invalid/mcp", "--token", HostToken, "--pin", WrongPin,
+                "--relay", "https://relay.invalid", "--node", "node-01", "--relay-token", RelayToken, "--local-proxy"
+            ], new Dictionary<string, string?>())
+            : ListenerOptions();
+        using RecordingHandler upstream = new(_ => throw new InvalidOperationException("Request was unexpectedly forwarded."));
+        await using LocalProxy proxy = await LocalProxy.StartAsync(options, upstream, cancellation);
+        using TcpClient local = new();
+        await local.ConnectAsync(IPAddress.Loopback, proxy.Origin.Port, cancellation);
+        await using NetworkStream wire = local.GetStream();
+        await wire.WriteAsync(Encoding.ASCII.GetBytes(
+            $"PUT /files/test?ticket=test HTTP/1.1\r\nHost: {proxy.Origin.Authority}\r\n" +
+            $"Content-Length: {LocalProxy.MaxRequestBodyBytes + 1}\r\nExpect: 100-continue\r\n\r\n"), cancellation);
+        using StreamReader reader = new(wire, Encoding.ASCII);
+        Assert.StartsWith("HTTP/1.1 413 ", await reader.ReadLineAsync(cancellation));
+        Assert.Equal(0, upstream.Calls);
+        Assert.Equal(4L * 1024 * 1024 * 1024, LocalProxy.MaxRequestBodyBytes);
+    }
+
+    [Theory]
+    [InlineData(64, false, HttpStatusCode.OK)]
+    [InlineData(32, true, HttpStatusCode.OK)]
+    [InlineData(65, true, HttpStatusCode.RequestEntityTooLarge)]
+    public async Task FileUploadStreamsUpToTheLimit(int length, bool chunked, HttpStatusCode expected)
+    {
+        CancellationToken cancellation = TestContext.Current.CancellationToken;
+        using UploadHandler upstream = new();
+        await using LocalProxy proxy = await LocalProxy.StartAsync(ListenerOptions(), upstream, cancellation, maxRequestBodyBytes: 64);
+        using HttpClient client = new();
+        using HttpRequestMessage request = new(HttpMethod.Put, new Uri(proxy.Origin, "/files/test?ticket=test"))
+        {
+            Content = new ByteArrayContent(new byte[length])
+        };
+        request.Headers.TransferEncodingChunked = chunked;
+        using HttpResponseMessage response = await client.SendAsync(request, cancellation);
+        Assert.Equal(expected, response.StatusCode);
+        Assert.Equal(expected == HttpStatusCode.OK ? length : 0, upstream.CompletedBytes);
+    }
+
+    [Theory]
     [InlineData("success")]
     [InlineData("host-pin")]
     [InlineData("relay-pin")]
+    [InlineData("relay-system-trust")]
+    [InlineData("relay-ca-load")]
     [InlineData("relay-token")]
     [InlineData("relay-redirect")]
     public async Task RelayCarriesInnerTlsAndEnforcesBothTrustBoundaries(string variant)
@@ -282,15 +357,23 @@ public class TunnelClientTests
         });
         await relay.StartAsync(cancellation);
 
-        ConnectOptions options = ConnectOptions.Parse([
+        List<string> args = [
             "--url", "https://vestigo.invalid:5098/mcp", "--token", HostToken,
             "--pin", variant == "host-pin" ? WrongPin : TlsPinning.SpkiSha256(hostCert),
             "--relay", Assert.Single(relay.Urls), "--node", "node-01",
-            "--relay-token", variant == "relay-token" ? "wrong-relay-token" : RelayToken,
-            "--relay-pin", variant == "relay-pin" ? WrongPin : TlsPinning.SpkiSha256(relayCert)
-        ], new Dictionary<string, string?>());
-        PinProbe probe = new();
-        using HttpClient client = new(TlsPinning.CreateHandler(options, probe)) { Timeout = TimeSpan.FromSeconds(10) };
+            "--relay-token", variant == "relay-token" ? "wrong-relay-token" : RelayToken
+        ];
+        if (variant == "relay-ca-load")
+        {
+            args.AddRange(["--relay-ca-cert", Path.Combine(Path.GetTempPath(), $"test-path-{Guid.NewGuid():N}.pem")]);
+        }
+        else if (variant != "relay-system-trust")
+        {
+            args.AddRange(["--relay-pin", variant == "relay-pin" ? WrongPin : TlsPinning.SpkiSha256(relayCert)]);
+        }
+
+        ConnectOptions options = ConnectOptions.Parse(args.ToArray(), new Dictionary<string, string?>());
+        using HttpClient client = new(TlsPinning.CreateHandler(options)) { Timeout = TimeSpan.FromSeconds(10) };
         using HttpRequestMessage request = new(HttpMethod.Post, options.Url)
         {
             Content = new StringContent("{}", Encoding.UTF8, "application/json")
@@ -309,14 +392,71 @@ public class TunnelClientTests
             Assert.DoesNotContain(HostToken, error.ToString());
             Assert.DoesNotContain(RelayToken, error.ToString());
             Assert.Equal(0, hostRequests);
-            if (variant == "host-pin")
+            string? diagnostic = CertificateValidationException.Find(error)?.Message;
+            switch (variant)
             {
-                Assert.True(tlsRecordObserved);
-                Assert.Contains("TLS pin mismatch", probe.Error);
+                case "host-pin":
+                    Assert.True(tlsRecordObserved);
+                    Assert.Equal($"Vestigo host certificate rejected: TLS pin mismatch. Observed SPKI pin {TlsPinning.SpkiSha256(hostCert)}.", diagnostic);
+                    break;
+                case "relay-pin":
+                    Assert.Equal($"Relay certificate rejected: TLS pin mismatch. Observed SPKI pin {TlsPinning.SpkiSha256(relayCert)}.", diagnostic);
+                    break;
+                case "relay-system-trust":
+                    Assert.StartsWith("Relay certificate rejected: TLS validation failed (", diagnostic);
+                    break;
+                case "relay-ca-load":
+                    Assert.Equal("Could not load the configured relay CA certificate.", diagnostic);
+                    Assert.DoesNotContain("test-path-", error.ToString());
+                    break;
+                default:
+                    Assert.Null(diagnostic);
+                    Assert.Contains("Could not establish the authenticated WebSocket connection to the relay.", error.Message);
+                    break;
             }
         }
 
-        Assert.Equal(variant == "relay-pin" ? 0 : 1, relayRequests);
+        Assert.Equal(variant is "relay-pin" or "relay-system-trust" or "relay-ca-load" ? 0 : 1, relayRequests);
+    }
+
+    [Fact]
+    public async Task ConcurrentConnectionsKeepCertificateDiagnosticsOnTheirOwnRequests()
+    {
+        CancellationToken cancellation = TestContext.Current.CancellationToken;
+        using X509Certificate2 good = TlsPinningTests.CreateCert();
+        using X509Certificate2 wrongA = TlsPinningTests.CreateCert();
+        using X509Certificate2 wrongB = TlsPinningTests.CreateCert();
+        await using WebApplication goodApp = HttpsApp(good);
+        await using WebApplication wrongAppA = HttpsApp(wrongA);
+        await using WebApplication wrongAppB = HttpsApp(wrongB);
+        foreach (WebApplication app in new[] { goodApp, wrongAppA, wrongAppB })
+        {
+            app.Run(context => context.Response.WriteAsync("ok", context.RequestAborted));
+            await app.StartAsync(cancellation);
+        }
+
+        ConnectOptions options = new()
+        {
+            Url = new Uri(Assert.Single(goodApp.Urls)),
+            Pins = [TlsPinning.SpkiSha256(good)]
+        };
+        using HttpClient client = new(TlsPinning.CreateHandler(options));
+        Task<string> success = client.GetStringAsync(options.Url, cancellation);
+        Task<string?> failureA = Diagnose(Assert.Single(wrongAppA.Urls));
+        Task<string?> failureB = Diagnose(Assert.Single(wrongAppB.Urls));
+        await Task.WhenAll((Task)success, failureA, failureB);
+        Assert.Equal("ok", await success);
+        Assert.Contains(TlsPinning.SpkiSha256(wrongA), await failureA);
+        Assert.DoesNotContain(TlsPinning.SpkiSha256(wrongB), await failureA);
+        Assert.Contains(TlsPinning.SpkiSha256(wrongB), await failureB);
+        Assert.DoesNotContain(TlsPinning.SpkiSha256(wrongA), await failureB);
+
+        async Task<string?> Diagnose(string url)
+        {
+            HttpRequestException error = await Assert.ThrowsAsync<HttpRequestException>(
+                () => client.GetStringAsync(url, cancellation));
+            return CertificateValidationException.Find(error)?.Message;
+        }
     }
 
     private static ConnectOptions ListenerOptions() => ConnectOptions.Parse([
@@ -340,6 +480,19 @@ public class TunnelClientTests
         {
             Calls++;
             return Task.FromResult(respond(request));
+        }
+    }
+
+    private sealed class UploadHandler : HttpMessageHandler
+    {
+        public long CompletedBytes { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            using MemoryStream received = new();
+            await request.Content!.CopyToAsync(received, cancellationToken);
+            CompletedBytes = received.Length;
+            return new HttpResponseMessage(HttpStatusCode.OK);
         }
     }
 }

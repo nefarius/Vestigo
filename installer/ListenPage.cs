@@ -738,9 +738,6 @@ static class ListenPage
         string noDetails = $"NOT ({pair} OR {manual})";
         const string noError = "VESTIGO_INPUT_ERROR = \"\"";
         const string hasError = "VESTIGO_INPUT_ERROR <> \"\"";
-        XElement Radio(string mode, int y, string text) => new(Wix + "RadioButton",
-            new XAttribute("Value", mode), new XAttribute("X", 0), new XAttribute("Y", y),
-            new XAttribute("Width", 330), new XAttribute("Height", 16), new XAttribute("Text", text));
         XElement choices = Control("TunnelMode", "RadioButtonGroup", 20, 54, 330, 98, null,
             ("Property", SettingsHandoff.TunnelUiModeProperty));
         choices.Add(new XElement(Wix + "RadioButtonGroup", new XAttribute("Property", SettingsHandoff.TunnelUiModeProperty),
@@ -774,7 +771,7 @@ static class ListenPage
             Control("PairingFileEdit", "Edit", 20, 110, 330, 15, null,
                 ("Property", TunnelSettings.PairingCodeFile), ("Text", "{260}")),
             Control("PairingHint", "Text", 20, 137, 330, 50,
-                "Protect the file so only Administrators and SYSTEM can access it. Only use a pairing code from a relay you trust."));
+                "Only Administrators and SYSTEM may access the file. Use a protected local directory path and a pairing code from a relay you trust."));
 
         (string Property, string Label, string Limit)[] inputs =
         [

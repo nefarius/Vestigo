@@ -79,9 +79,9 @@ With token mode and no token on the command line (and none stored), the installe
 
 ## Remote tunnel
 
-On an off-site PC, select **Localhost only** and **API token** on the listen page, then use the **Remote tunnel** page after TLS setup. Leave the tunnel **Off** for ordinary LAN or localhost use. For blind mode, paste the relay operator's pairing code, supply a protected UTF-8 pairing-code file, or enter the relay settings manually. Choose **Direct HTTPS** only for a trusted, explicitly enabled self-hosted relay. Localhost mode does not create an inbound Vestigo firewall rule. The Windows host needs outbound access to the configured relay.
+On an off-site PC, select **Localhost only** on the access page and **API token** on the following authentication page. Complete TLS setup, then use the **Remote tunnel** page. Leave the tunnel **Off** for ordinary LAN or localhost use. For blind mode, paste the relay operator's pairing code, supply a protected UTF-8 pairing-code file, or enter the relay settings manually. Choose **Direct HTTPS** only for a trusted, explicitly enabled self-hosted relay. Localhost mode does not create an inbound Vestigo firewall rule. The Windows host needs outbound access to the configured relay.
 
-An unmodified repair or upgrade keeps the saved tunnel section; explicit tunnel changes update the selected settings without replacing unrelated settings. The default **Keep existing tunnel settings** is intended for protected installations. The localhost `/config` page can also change the tunnel settings; save and restart to apply them. See [silent MSI properties](deployment.md#remote-tunnel-properties) and the [remote tunnel guide](remote-tunnel.md).
+A fresh install defaults to **Off**. An unmodified repair or upgrade defaults to **Keep existing tunnel settings** and preserves the saved tunnel section. Explicit tunnel changes update the selected settings without replacing unrelated settings. The localhost `/config` page can also change the tunnel settings; save and restart to apply them. See [silent MSI properties](deployment.md#remote-tunnel-properties) and the [remote tunnel guide](remote-tunnel.md).
 
 ## Modules
 

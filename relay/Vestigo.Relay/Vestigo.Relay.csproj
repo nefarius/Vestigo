@@ -4,6 +4,7 @@
     <AssemblyName>vestigo-relay</AssemblyName>
     <RootNamespace>Vestigo.Relay</RootNamespace>
     <PublishAot>true</PublishAot>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <InvariantGlobalization>true</InvariantGlobalization>
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
   </PropertyGroup>

@@ -17,6 +17,8 @@ namespace Vestigo.Connect;
 
 internal sealed class LocalProxy : IAsyncDisposable
 {
+    internal const long MaxRequestBodyBytes = 4L * 1024 * 1024 * 1024;
+
     private readonly WebApplication _app;
     private readonly HttpClient _upstream;
 
@@ -32,7 +34,8 @@ internal sealed class LocalProxy : IAsyncDisposable
     public static async Task<LocalProxy> StartAsync(
         ConnectOptions options,
         HttpMessageHandler handler,
-        CancellationToken cancellation)
+        CancellationToken cancellation,
+        long maxRequestBodyBytes = MaxRequestBodyBytes)
     {
         if (!options.Url.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
         {
@@ -50,13 +53,8 @@ internal sealed class LocalProxy : IAsyncDisposable
         builder.WebHost.PreferHostingUrls(false);
         builder.WebHost.UseKestrel(kestrel =>
         {
-            kestrel.Limits.MaxRequestBodySize = options.Relay is not null || options.Listen is not null
-                ? null : 4L * 1024 * 1024 * 1024;
+            kestrel.Limits.MaxRequestBodySize = maxRequestBodyBytes;
             kestrel.Listen(endpoint);
-        });
-        builder.Services.Configure<FormOptions>(form =>
-        {
-            form.MultipartBodyLengthLimit = long.MaxValue;
         });
 
         WebApplication app = builder.Build();
@@ -66,7 +64,8 @@ internal sealed class LocalProxy : IAsyncDisposable
             DefaultRequestHeaders = { ExpectContinue = false }
         };
 
-        app.Run(context => Forward(context, options, upstream, LocalOrigin(endpoint.Address, context.Connection.LocalPort)));
+        app.Run(context => Forward(context, options, upstream,
+            LocalOrigin(endpoint.Address, context.Connection.LocalPort), maxRequestBodyBytes));
         try
         {
             await app.StartAsync(cancellation).ConfigureAwait(false);
@@ -96,7 +95,8 @@ internal sealed class LocalProxy : IAsyncDisposable
         }
     }
 
-    private static async Task Forward(HttpContext context, ConnectOptions options, HttpClient upstream, Uri origin)
+    private static async Task Forward(
+        HttpContext context, ConnectOptions options, HttpClient upstream, Uri origin, long maxRequestBodyBytes)
     {
         string path = context.Request.Path.HasValue ? context.Request.Path.Value! : "/";
         bool strict = options.Listen is not null || options.Relay is not null;
@@ -147,6 +147,12 @@ internal sealed class LocalProxy : IAsyncDisposable
             strict && targetUri.AbsolutePath.Equals("/mcp", StringComparison.OrdinalIgnoreCase)))
         {
             Reject(context, StatusCodes.Status403Forbidden);
+            return;
+        }
+
+        if (context.Request.ContentLength > maxRequestBodyBytes)
+        {
+            Reject(context, StatusCodes.Status413PayloadTooLarge);
             return;
         }
 
@@ -202,17 +208,44 @@ internal sealed class LocalProxy : IAsyncDisposable
                 context.RequestAborted).ConfigureAwait(false);
             await CopyResponse(context, response, options, origin, isMcp, strict).ConfigureAwait(false);
         }
+        catch (Exception ex) when (IsBodyTooLarge(ex))
+        {
+            FailForwarding(context, StatusCodes.Status413PayloadTooLarge);
+        }
+        catch (Exception ex) when (CertificateValidationException.Find(ex) is { } certificate)
+        {
+            await Console.Error.WriteLineAsync(certificate.Message).ConfigureAwait(false);
+            FailForwarding(context, StatusCodes.Status502BadGateway);
+        }
         catch (Exception ex) when (strict && ex is HttpRequestException or IOException)
         {
-            if (context.Response.HasStarted)
+            FailForwarding(context, StatusCodes.Status502BadGateway);
+        }
+    }
+
+    private static bool IsBodyTooLarge(Exception exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is BadHttpRequestException { StatusCode: StatusCodes.Status413PayloadTooLarge })
             {
-                context.Abort();
+                return true;
             }
-            else
-            {
-                context.Response.Clear();
-                Reject(context, StatusCodes.Status502BadGateway);
-            }
+        }
+
+        return false;
+    }
+
+    private static void FailForwarding(HttpContext context, int statusCode)
+    {
+        if (context.Response.HasStarted)
+        {
+            context.Abort();
+        }
+        else
+        {
+            context.Response.Clear();
+            Reject(context, statusCode);
         }
     }
 

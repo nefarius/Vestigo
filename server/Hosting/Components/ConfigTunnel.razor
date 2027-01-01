@@ -44,7 +44,7 @@
 
     private TunnelStatusSnapshot _status = null!;
     private string? _pairingCode;
-    private PeriodicTimer? _timer;
+    private readonly CancellationTokenSource _pollStop = new();
     private Task? _poll;
 
     protected override void OnInitialized() => _status = Runtime.Current;
@@ -52,16 +52,17 @@
     protected override void OnAfterRender(bool firstRender)
     {
         if (!firstRender) return;
-        _timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
-        _poll = RefreshAsync(_timer);
+        _poll = RefreshAsync(_pollStop.Token);
     }
 
-    private async Task RefreshAsync(PeriodicTimer timer)
+    private async Task RefreshAsync(CancellationToken stoppingToken)
     {
-        while (await timer.WaitForNextTickAsync())
+        using PeriodicTimer timer = new(TimeSpan.FromSeconds(2));
+        while (await timer.WaitForNextTickAsync(stoppingToken))
         {
             await InvokeAsync(() =>
             {
+                if (stoppingToken.IsCancellationRequested) return;
                 TunnelStatusSnapshot next = Runtime.Current;
                 if (next == _status) return;
                 _status = next;
@@ -72,8 +73,14 @@
 
     public async ValueTask DisposeAsync()
     {
-        _timer?.Dispose();
-        if (_poll is not null) await _poll;
+        try
+        {
+            await _pollStop.CancelAsync();
+            if (_poll is not null) await _poll;
+        }
+        catch (OperationCanceledException) when (_pollStop.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (_pollStop.IsCancellationRequested) { }
+        finally { _pollStop.Dispose(); }
     }
 
     private async Task UsePairingCode()

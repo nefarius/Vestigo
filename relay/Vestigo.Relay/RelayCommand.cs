@@ -74,7 +74,7 @@ internal static class RelayCommand
         {
             Console.Error.WriteLine(ex.Message);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or FormatException)
+        catch (Exception ex) when (NodeRegistry.IsReadFailure(ex) || ex is FormatException)
         {
             Console.Error.WriteLine("Relay command failed. Check registry access, format and relay settings.");
         }

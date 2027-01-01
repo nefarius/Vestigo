@@ -12,6 +12,7 @@ internal sealed class NodeRegistry(RelayOptions options)
     // CLI and server processes share the same lock file. Readers see either the old
     // or the new file; they never need to hold the writer lock.
     private readonly string _path = options.RegistryPath;
+    private readonly string _directory = Path.GetDirectoryName(options.RegistryPath)!;
 
     public RegistryState Read()
     {
@@ -19,12 +20,36 @@ internal sealed class NodeRegistry(RelayOptions options)
         {
             using FileStream input = new(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             RegistryState? state = JsonSerializer.Deserialize(input, RelayJson.Default.RegistryState);
-            return state is { Nodes: not null, Invites: not null }
+            return state is { Nodes: not null, Invites: not null } &&
+                state.Nodes.All(x => TunnelPairingCode.IsNodeId(x.Key) &&
+                    x.Value is { ClientHashes: { } clients } node &&
+                    IsHash(node.AgentHash) && clients.All(IsHash)) &&
+                state.Invites.All(x => IsHash(x.Key) && x.Value is { } invite &&
+                    TunnelPairingCode.IsNodeId(invite.NodeId) && invite.ExpiresAt != default)
                 ? state : throw new InvalidDataException("Invalid relay registry.");
         }
         catch (FileNotFoundException) { return new(); }
-        catch (DirectoryNotFoundException) { return new(); }
+        catch (DirectoryNotFoundException)
+        {
+            // A not-yet-created parent is valid. A file in the parent path is not.
+            for (string? parent = _directory; parent is not null; parent = Path.GetDirectoryName(parent))
+            {
+                try
+                {
+                    if ((File.GetAttributes(parent) & FileAttributes.Directory) == 0)
+                        throw new InvalidDataException("Invalid relay registry directory.");
+                    break;
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
+            }
+            return new();
+        }
     }
+
+    public static bool IsReadFailure(Exception error) =>
+        error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException;
+
+    private static bool IsHash(string? value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigit);
 
     public IssuedNode Add(string id, bool direct, string origin)
     {
@@ -69,12 +94,14 @@ internal sealed class NodeRegistry(RelayOptions options)
         });
     }
 
-    public IssuedNode? Enroll(string token, string origin)
+    public async Task<IssuedNode?> EnrollAsync(string token, string origin, CancellationToken cancellationToken)
     {
         string hash = Hash(token);
         if (!Read().Invites.TryGetValue(hash, out InviteRecord? candidate) || candidate.ExpiresAt <= DateTimeOffset.UtcNow)
             return null;
-        return Update(state =>
+        using FileStream transaction = await OpenWriterLockAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        return UpdateLocked(state =>
         {
             if (!state.Invites.TryGetValue(hash, out InviteRecord? invite))
                 return null;
@@ -113,8 +140,12 @@ internal sealed class NodeRegistry(RelayOptions options)
 
     private T Update<T>(Func<RegistryState, T> operation, Func<T, bool>? shouldWrite = null)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-        using FileStream transaction = OpenWriterLock();
+        using FileStream transaction = OpenWriterLockAsync(CancellationToken.None).GetAwaiter().GetResult();
+        return UpdateLocked(operation, shouldWrite);
+    }
+
+    private T UpdateLocked<T>(Func<RegistryState, T> operation, Func<T, bool>? shouldWrite)
+    {
         RegistryState state = Read();
         foreach (string key in state.Invites.Where(x => x.Value.ExpiresAt <= DateTimeOffset.UtcNow)
                      .Select(x => x.Key).ToArray())
@@ -125,12 +156,14 @@ internal sealed class NodeRegistry(RelayOptions options)
         return value;
     }
 
-    private FileStream OpenWriterLock()
+    private async Task<FileStream> OpenWriterLockAsync(CancellationToken cancellationToken)
     {
+        Directory.CreateDirectory(_directory);
         for (int attempt = 0; ; attempt++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             try { return new FileStream(_path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-            catch (IOException) when (attempt < 20) { Thread.Sleep(25); }
+            catch (IOException) when (attempt < 20) { await Task.Delay(25, cancellationToken).ConfigureAwait(false); }
         }
     }
 
@@ -153,7 +186,10 @@ internal sealed class NodeRegistry(RelayOptions options)
                 JsonSerializer.Serialize(output, state, RelayJson.Default.RegistryState);
                 output.Flush(flushToDisk: true);
             }
-            File.Move(temp, _path, overwrite: true);
+            if (OperatingSystem.IsLinux())
+                RegistryDirectorySync.Replace(temp, _path, _directory);
+            else
+                File.Move(temp, _path, overwrite: true);
         }
         finally
         {
@@ -177,7 +213,9 @@ internal sealed class NodeRegistry(RelayOptions options)
 
 internal sealed class RegistryState
 {
+    [JsonRequired]
     public Dictionary<string, NodeRecord> Nodes { get; set; } = new(StringComparer.Ordinal);
+    [JsonRequired]
     public Dictionary<string, InviteRecord> Invites { get; set; } = new(StringComparer.Ordinal);
 }
 
@@ -197,7 +235,8 @@ internal sealed record InviteRecord(string NodeId, bool AllowDirectHttp, DateTim
 internal sealed record IssuedNode(string NodeId, string PairingCode, string? ClientSecret, string ConnectSnippet);
 internal sealed record IssuedInvite(string EnrollmentUrl, string InviteToken, DateTimeOffset ExpiresAt);
 
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, WriteIndented = true)]
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, WriteIndented = true,
+    RespectRequiredConstructorParameters = true)]
 [JsonSerializable(typeof(RegistryState))]
 [JsonSerializable(typeof(IssuedNode))]
 [JsonSerializable(typeof(IssuedInvite))]

@@ -15,7 +15,6 @@ public sealed class TunnelMultiplexer : IAsyncDisposable
     private readonly int _limit;
     private readonly CancellationTokenSource _stop = new();
     private readonly SemaphoreSlim _send = new(1);
-    private readonly SemaphoreSlim _open = new(1);
     private readonly byte[] _wire = new byte[TunnelFrame.BufferSize];
     private readonly Channel<TunnelStream> _incoming;
     private readonly Dictionary<uint, TunnelStream> _streams = [];
@@ -66,32 +65,48 @@ public sealed class TunnelMultiplexer : IAsyncDisposable
 
     public async ValueTask<Stream> OpenAsync(CancellationToken cancellationToken)
     {
-        await _open.WaitAsync(cancellationToken).ConfigureAwait(false);
-        TunnelStream? stream = null;
+        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
+        // Allocate the next ID only once we own the wire. Cancellation while queued must
+        // not leave a gap in the sequence seen by the host.
+        await _send.WaitAsync(linked.Token).ConfigureAwait(false);
+        TunnelStream stream;
         try
         {
             lock (_gate)
             {
+                linked.Token.ThrowIfCancellationRequested();
                 if (_closed || _role == 2 || _streams.Count >= _limit || _lastId == uint.MaxValue)
                     throw new IOException("Tunnel stream is unavailable.");
                 _role = 1;
                 stream = new TunnelStream(this, ++_lastId, accepted: false);
                 _streams.Add(stream.Id, stream);
             }
-            await SendAsync(FrameType.Open, stream.Id, default, _stop.Token).ConfigureAwait(false);
-        }
-        catch
-        {
-            if (stream is not null)
+            try
+            {
+                await SendLockedAsync(FrameType.Open, stream.Id, default, linked.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                stream.Abort();
                 await stream.DisposeAsync().ConfigureAwait(false);
-            throw;
+                throw;
+            }
         }
-        finally { _open.Release(); }
+        finally { _send.Release(); }
 
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             await stream.WaitForOpenAsync(cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             return stream;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Close locally before returning, but don't extend the caller's deadline to
+            // wait for a best-effort reset. Disposal initiates the reset synchronously.
+            _ = stream.DisposeAsync();
+            throw;
         }
         catch
         {
@@ -181,17 +196,25 @@ public sealed class TunnelMultiplexer : IAsyncDisposable
         await _send.WaitAsync(linked.Token).ConfigureAwait(false);
         try
         {
-            // Cancel a queued stream write independently. Once transmitting a frame, finish it
-            // before observing stream cancellation so another stream does not lose its transport.
+            // Ordinary data writes only cancel while queued. A control-frame deadline can
+            // also cancel the wire send, which makes the shared WebSocket unusable.
+            await SendLockedAsync(type, id, payload, interruptWire ? linked.Token : _stop.Token).ConfigureAwait(false);
+        }
+        finally { _send.Release(); }
+    }
+
+    private async ValueTask SendLockedAsync(FrameType type, uint id, ReadOnlyMemory<byte> payload, CancellationToken token)
+    {
+        try
+        {
             await _socket.SendAsync(TunnelFrame.Encode(_wire, type, id, payload),
-                WebSocketMessageType.Binary, true, interruptWire ? linked.Token : _stop.Token).ConfigureAwait(false);
+                WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
         }
         catch
         {
             Stop();
             throw;
         }
-        finally { _send.Release(); }
     }
 
     private async Task HeartbeatAsync()
@@ -216,7 +239,7 @@ public sealed class TunnelMultiplexer : IAsyncDisposable
         }
     }
 
-    private void Stop()
+    internal void Stop()
     {
         TunnelStream[] streams;
         lock (_gate)

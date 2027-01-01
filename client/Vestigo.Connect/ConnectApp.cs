@@ -23,18 +23,25 @@ internal static class ConnectApp
             return ex.Message == ConnectOptions.HelpText ? 0 : 2;
         }
 
-        PinProbe probe = new();
         using CancellationTokenSource shutdown = new();
+        int interruptReceived = 0;
         ConsoleCancelEventHandler onCancel = (_, eventArgs) =>
         {
             eventArgs.Cancel = true;
-            shutdown.Cancel();
+            if (Interlocked.Exchange(ref interruptReceived, 1) != 0)
+            {
+                // The hosted HTTP listener can also handle SIGINT. Exit explicitly on the
+                // second interrupt so it cannot keep a stuck connection draining.
+                Environment.Exit(130);
+            }
+
+            _ = shutdown.CancelAsync();
         };
         Console.CancelKeyPress += onCancel;
 
         try
         {
-            using HttpMessageHandler handler = TlsPinning.CreateHandler(options, probe);
+            using HttpMessageHandler handler = TlsPinning.CreateHandler(options);
             await using LocalProxy? proxy = options.LocalProxy || options.Listen is not null
                 ? await LocalProxy.StartAsync(options, handler, shutdown.Token).ConfigureAwait(false)
                 : null;
@@ -60,7 +67,7 @@ internal static class ConnectApp
             };
             using StreamReader input = new(Console.OpenStandardInput(), leaveOpen: true);
             using StreamWriter output = new(Console.OpenStandardOutput()) { AutoFlush = true };
-            McpStdioBridge bridge = new(client, options.Url, options, probe, proxy?.Origin);
+            McpStdioBridge bridge = new(client, options.Url, options, proxy?.Origin);
             await bridge.RunAsync(input, output, shutdown.Token).ConfigureAwait(false);
             return 0;
         }
@@ -70,7 +77,7 @@ internal static class ConnectApp
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            await Console.Error.WriteLineAsync(probe.Error ?? ex.Message).ConfigureAwait(false);
+            await Console.Error.WriteLineAsync(CertificateValidationException.Find(ex)?.Message ?? ex.Message).ConfigureAwait(false);
             return 1;
         }
         finally

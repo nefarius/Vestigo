@@ -338,11 +338,14 @@ namespace Vestigo.Installer.Actions.Logic
                         session.Get(TunnelUiModeProperty) == TunnelUiPair && !TunnelSettings.HasPairing(session.Get))
                         throw new ArgumentException("Enter a tunnel pairing code or the path to a protected pairing-code file.");
 
+                    bool savedSettingsUnavailable = protectedUi || settingsProtected;
                     TunnelSettings.Resolve(
                         name => TunnelInput(session, name),
-                        protectedUi || settingsProtected ? null : TunnelSettings.ReadExisting(settingsJson),
+                        savedSettingsUnavailable ? null : TunnelSettings.ReadExisting(settingsJson),
                         isUpgrade || isInstalled, resolved,
-                        deferSavedValidation: protectedUi || settingsProtected, preview: true);
+                        deferSavedValidation: savedSettingsUnavailable, preview: true,
+                        deferSavedListen: savedSettingsUnavailable && !listenExplicit,
+                        deferSavedAuth: savedSettingsUnavailable && IsBlank(authMode));
                 }
                 session.Set(AuthModeProperty, resolved.AuthMode);
                 session.Set(TokenProperty, resolved.Token);

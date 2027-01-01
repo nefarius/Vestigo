@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Net;
 
+using Vestigo.Tunnel;
+
 namespace Vestigo.Connect;
 
 internal sealed class ConnectOptions
@@ -132,7 +134,7 @@ internal sealed class ConnectOptions
         }
 
         token = ReadToken(token, tokenFile, "--token");
-        ca = AbsolutePathOrNull(ca, "--ca-cert");
+        ca = string.IsNullOrWhiteSpace(ca) ? null : ca;
         RelayOptions? relayOptions = null;
         if (new[] { relay, node, relayToken, relayTokenFile, relayPin, relayCa }.Any(value => !string.IsNullOrWhiteSpace(value)))
         {
@@ -143,7 +145,7 @@ internal sealed class ConnectOptions
                 throw new ConnectUsageException("--relay must specify an HTTPS origin without credentials, path, query, or fragment.");
             }
 
-            if (!IsNodeId(node))
+            if (!TunnelPairingCode.IsNodeId(node))
             {
                 throw new ConnectUsageException("--node must be a lowercase node ID (3–64 characters).");
             }
@@ -196,7 +198,7 @@ internal sealed class ConnectOptions
         {
             Url = parsed,
             Pins = pins,
-            CaCertPath = string.IsNullOrWhiteSpace(ca) ? null : ca,
+            CaCertPath = ca,
             Token = string.IsNullOrWhiteSpace(token) ? null : token,
             SessionId = string.IsNullOrWhiteSpace(sessionId) ? null : sessionId,
             LocalProxy = localProxy,
@@ -228,6 +230,7 @@ internal sealed class ConnectOptions
 
         Relay mode requires --url, host --pin or --ca-cert, and a Vestigo bearer.
         HTTP clients using --listen must supply the Vestigo bearer to local /mcp.
+        Loopback proxy request bodies are limited to 4 GiB.
         """;
 
     private static IPEndPoint ParseListen(string value)
@@ -243,10 +246,6 @@ internal sealed class ConnectOptions
 
         return new IPEndPoint(address[0] == '[' ? IPAddress.IPv6Loopback : IPAddress.Loopback, port);
     }
-
-    private static bool IsNodeId(string? node) =>
-        node is { Length: >= 3 and <= 64 } && node[0] is >= 'a' and <= 'z' && node[^1] != '-' &&
-        node.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-');
 
     private static string? ReadToken(string? token, string? file, string option)
     {

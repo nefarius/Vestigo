@@ -120,6 +120,26 @@ try {
         throw 'Packaged installer did not save authenticated loopback tunnel settings from the pairing code.'
     }
 
+    # Evaluate real Windows ACL descriptors through the packaged policy without requiring elevation
+    # or changing ACLs on the CI runner. 0x2 is CreateFiles and 0x40 is DeleteSubdirectoriesAndFiles.
+    $actions = $assembly.GetType('Vestigo.Installer.Actions.CustomActions', $true)
+    $trustDirectory = $actions.GetMethod('IsTrustedPairingDirectory', [Reflection.BindingFlags]'Static, NonPublic')
+    $directoryAclCases = @(
+        @{ Label = 'trusted owner, untrusted readers'; Sddl = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)'; Parent = $true; Trusted = $true }
+        @{ Label = 'untrusted owner'; Sddl = 'O:BUD:P(A;;FA;;;SY)(A;;FA;;;BA)'; Parent = $false; Trusted = $false }
+        @{ Label = 'untrusted immediate writer'; Sddl = 'O:BAD:P(A;;FA;;;BA)(A;;0x2;;;BU)'; Parent = $true; Trusted = $false }
+        @{ Label = 'unrelated creates in higher ancestor'; Sddl = 'O:BAD:P(A;;FA;;;BA)(A;;0x2;;;BU)'; Parent = $false; Trusted = $true }
+        @{ Label = 'untrusted child deletion in higher ancestor'; Sddl = 'O:BAD:P(A;;FA;;;BA)(A;;0x40;;;BU)'; Parent = $false; Trusted = $false }
+        @{ Label = 'inherit-only child rights'; Sddl = 'O:BAD:P(A;;FA;;;BA)(A;OIIO;0x2;;;BU)'; Parent = $true; Trusted = $true }
+    )
+    foreach ($case in $directoryAclCases) {
+        $security = New-Object System.Security.AccessControl.DirectorySecurity
+        $security.SetSecurityDescriptorSddlForm($case.Sddl)
+        if ($trustDirectory.Invoke($null, @($security, $case.Parent)) -ne $case.Trusted) {
+            throw "Unexpected packaged pairing directory trust decision: $($case.Label)"
+        }
+    }
+
     $repairProps = New-Object Vestigo.Installer.Actions.Logic.DictionaryInstallerProperties
     [Vestigo.Installer.Actions.Logic.SettingsHandoff]::Load($repairProps, $null, $true, $false, $true, $writeLog)
     $repairData = [Vestigo.Installer.Actions.Logic.SettingsHandoff]::Prepare($repairProps, $false, $true, '')

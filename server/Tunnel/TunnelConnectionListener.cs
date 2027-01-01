@@ -38,7 +38,11 @@ internal sealed class TunnelConnectionListenerFactory(TunnelConnectionListener l
 internal sealed class TunnelConnectionListener(TunnelOptions options, TunnelRuntimeStatus status)
     : IConnectionListener
 {
-    private readonly Channel<ConnectionContext> pending = Channel.CreateBounded<ConnectionContext>(options.MaxConcurrentStreams);
+    private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(2);
+    private readonly Channel<TunnelConnectionContext> pending =
+        Channel.CreateBounded<TunnelConnectionContext>(options.MaxConcurrentStreams);
+    private readonly object gate = new();
+    private Task? shutdown;
 
     public EndPoint EndPoint { get; } = new TunnelEndPoint();
 
@@ -51,7 +55,7 @@ internal sealed class TunnelConnectionListener(TunnelOptions options, TunnelRunt
         }
         catch
         {
-            await context.DisposeAsync().ConfigureAwait(false);
+            await context.DisposeUnacceptedAsync().ConfigureAwait(false);
             throw;
         }
     }
@@ -60,20 +64,56 @@ internal sealed class TunnelConnectionListener(TunnelOptions options, TunnelRunt
     {
         while (await pending.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            if (pending.Reader.TryRead(out ConnectionContext? connection))
-                return connection;
+            lock (gate)
+            {
+                if (shutdown is not null)
+                    return null;
+                if (pending.Reader.TryRead(out TunnelConnectionContext? connection))
+                    return connection;
+            }
         }
         return null;
     }
 
     public async ValueTask UnbindAsync(CancellationToken cancellationToken = default)
     {
-        pending.Writer.TryComplete();
-        while (pending.Reader.TryRead(out ConnectionContext? connection))
-            await connection.DisposeAsync().ConfigureAwait(false);
+        Task completion;
+        lock (gate)
+            completion = shutdown ??= DrainAsync();
+
+        // The caller can stop waiting, but an overlapping DisposeAsync still joins
+        // the same cleanup and no pending connections are left for Kestrel to accept.
+        await completion.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public ValueTask DisposeAsync() => UnbindAsync();
+
+    private async Task DrainAsync()
+    {
+        pending.Writer.TryComplete();
+        List<Task> disposals = [];
+        while (pending.Reader.TryRead(out TunnelConnectionContext? connection))
+            disposals.Add(Task.Run(async () => await connection.DisposeUnacceptedAsync().ConfigureAwait(false)));
+
+        Task all = Task.WhenAll(disposals);
+        using CancellationTokenSource deadline = new(ShutdownTimeout);
+        try
+        {
+            await all.WaitAsync(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            // A stream that doesn't finish disposal must not hold up the listener.
+            // Keep the pending work alive and observe any eventual failures.
+            _ = ObserveCompletionAsync(all);
+        }
+    }
+
+    private static async Task ObserveCompletionAsync(Task cleanup)
+    {
+        try { await cleanup.ConfigureAwait(false); }
+        catch (Exception) { }
+    }
 }
 
 internal sealed class TunnelConnectionContext : DefaultConnectionContext
@@ -108,6 +148,13 @@ internal sealed class TunnelConnectionContext : DefaultConnectionContext
         Transport.Output.CancelPendingFlush();
     }
 
+    internal ValueTask DisposeUnacceptedAsync()
+    {
+        // No HTTP application received this connection, so there is no response to drain.
+        Interlocked.Exchange(ref aborted, 1);
+        return DisposeAsync();
+    }
+
     public override async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0)
@@ -115,9 +162,9 @@ internal sealed class TunnelConnectionContext : DefaultConnectionContext
 
         try
         {
-            SignalClosed();
             try
             {
+                SignalClosed();
                 await Transport.Input.CompleteAsync().ConfigureAwait(false);
                 await Transport.Output.CompleteAsync().ConfigureAwait(false);
                 if (Volatile.Read(ref aborted) == 0 && stream is TunnelStream tunnel)

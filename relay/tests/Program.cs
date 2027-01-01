@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Vestigo.Tunnel;
 
 if (args.Length != 1)
@@ -22,7 +23,7 @@ int port = ((IPEndPoint)listener.LocalEndpoint).Port;
 listener.Stop();
 string origin = $"https://127.0.0.1:{port}";
 string directory = Path.GetDirectoryName(registry)!;
-Directory.CreateDirectory(directory);
+using TemporaryDirectory temporary = new(directory);
 string certificateFile = Path.Combine(directory, "relay.pfx");
 string certificatePassword = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -40,6 +41,7 @@ using HttpClient http = new(new HttpClientHandler
     ServerCertificateCustomValidationCallback = (_, peer, _, _) => IsRelayCertificate(peer)
 }) { BaseAddress = new Uri(origin) };
 using Process relay = Start("serve", "--urls", origin);
+Task<string> serverOutput = relay.StandardOutput.ReadToEndAsync();
 Task<string> serverErrors = relay.StandardError.ReadToEndAsync();
 try
 {
@@ -102,9 +104,16 @@ try
     await clientStream.ReadExactlyAsync(responseBytes, ct);
     Check(responseBytes.AsSpan().SequenceEqual(reply), "Blind route changed the reply bytes.");
 
+    JsonNode withMetadata = JsonNode.Parse(stored)!;
+    withMetadata["nodes"]!["blind-node"]!["metadata"] = new JsonObject { ["label"] = "smoke-test node" };
+    await ReplaceRegistry(withMetadata.ToJsonString());
     using JsonDocument rotated = await Command("node", "rotate", "blind-node");
     Check(Pairing(rotated).AgentSecret != blind.AgentSecret, "Rotation did not replace the credential.");
     await ExpectDisconnected(blindRun);
+    string validRegistry = await File.ReadAllTextAsync(registry, ct);
+    using (JsonDocument persisted = JsonDocument.Parse(validRegistry))
+        Check(persisted.RootElement.GetProperty("nodes").GetProperty("blind-node").GetProperty("metadata")
+            .GetProperty("label").GetString() == "smoke-test node", "Rotation discarded node metadata.");
 
     using ClientWebSocket directAgent = await Connect("/tunnel/agent", direct.AgentSecret, direct);
     await using TunnelMultiplexer directMux = new(directAgent);
@@ -120,9 +129,17 @@ try
     using (HttpResponseMessage result = await http.SendAsync(relaySecret, ct))
         Check(result.StatusCode == HttpStatusCode.Unauthorized, "Direct mode forwarded a relay credential.");
 
-    await CheckDirect("/n/direct-node/files/root/sample?ticket=redacted", null, "https://relay.example.test", "/n/direct-node");
+    await CheckDirect("/n/direct-node/files/root/sample?ticket=redacted", null, "https://relay.example.test", "/n/direct-node",
+        paced: true);
     await CheckDirect("/files/root/sample?ticket=redacted", "direct-node.wild.example.test",
         "https://direct-node.wild.example.test", null);
+
+    using (HttpRequestMessage request = new(HttpMethod.Put, "/n/direct-node/files/root/sample"))
+    {
+        request.Content = new ByteArrayContent(new byte[opaque.Length + 1]);
+        using HttpResponseMessage response = await http.SendAsync(request, ct);
+        Check(response.StatusCode == HttpStatusCode.RequestEntityTooLarge, "Oversized Direct upload was accepted.");
+    }
 
     Task<HttpResponseMessage> redirectRequest = http.GetAsync("/n/direct-node/mcp", ct);
     await using (Stream stream = await directMux.AcceptAsync(ct))
@@ -133,13 +150,79 @@ try
         Check(redirect.StatusCode == HttpStatusCode.Redirect, "Relay followed the upstream redirect.");
     }
 
+    using (HttpRequestMessage request = new(HttpMethod.Put, "/n/direct-node/files/root/sample"))
+    {
+        request.Headers.TransferEncodingChunked = true;
+        request.Content = new ByteArrayContent(new byte[opaque.Length + 1]);
+        Task<HttpResponseMessage> requestTask = http.SendAsync(request, ct);
+        await using Stream stream = await directMux.AcceptAsync(ct);
+        Task drain = stream.CopyToAsync(Stream.Null, ct);
+        using HttpResponseMessage response = await requestTask;
+        Check(response.StatusCode == HttpStatusCode.RequestEntityTooLarge,
+            $"Over-limit chunked Direct upload returned {(int)response.StatusCode}, expected 413.");
+        try { await drain.WaitAsync(TimeSpan.FromSeconds(5), ct); }
+        catch (IOException) { }
+    }
+
+    Task<HttpResponseMessage> slowHeaders = http.GetAsync("/n/direct-node/mcp", ct);
+    await using (Stream stream = await directMux.AcceptAsync(ct))
+    {
+        _ = await ReadHeaders(stream);
+        using HttpResponseMessage response = await slowHeaders.WaitAsync(TimeSpan.FromSeconds(7), ct);
+        Check(response.StatusCode == HttpStatusCode.GatewayTimeout, "Direct response header deadline did not return 504.");
+    }
+
+    Task<HttpResponseMessage> slowBody = http.GetAsync("/n/direct-node/mcp", HttpCompletionOption.ResponseHeadersRead, ct);
+    await using (Stream stream = await directMux.AcceptAsync(ct))
+    {
+        _ = await ReadHeaders(stream);
+        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nx"u8.ToArray(), ct);
+        using HttpResponseMessage response = await slowBody;
+        Check(response.IsSuccessStatusCode, "Direct slow response did not start.");
+        await using Stream body = await response.Content.ReadAsStreamAsync(ct);
+        byte[] firstByte = new byte[1];
+        await body.ReadExactlyAsync(firstByte, ct);
+        Check(firstByte[0] == (byte)'x', "Direct response body did not stream the first byte.");
+        try
+        {
+            await body.ReadExactlyAsync(firstByte, ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            throw new InvalidOperationException("Direct response body remained open after the idle deadline.");
+        }
+        catch (IOException) { }
+    }
+
     using JsonDocument revoke = await Command("node", "revoke", "direct-node");
     await ExpectDisconnected(directRun);
     using HttpResponseMessage revoked = await http.GetAsync("/n/direct-node/mcp", ct);
     Check(revoked.StatusCode == HttpStatusCode.NotFound, "Revoked node remained reachable.");
-    Console.WriteLine("Relay smoke passed: hashed registry, one-time enrollment, blind streams, rotation, both Direct routes, path guard, header sanitization, streaming, redirects and live revocation.");
+    TunnelPairingCode replacement = Pairing(rotated);
+    string restoredRegistry = await File.ReadAllTextAsync(registry, ct);
+    using (ClientWebSocket agent = await Connect("/tunnel/agent", replacement.AgentSecret, replacement))
+    await using (TunnelMultiplexer mux = new(agent))
+    {
+        Task run = mux.RunAsync(ct);
+        await ReplaceRegistry("""{"nodes":{"blind-node":null},"invites":{}}""");
+        await ExpectDisconnected(run);
+        var invalidRegistry = await Run("node", "list");
+        Check(invalidRegistry.ExitCode == 1 && invalidRegistry.Output.Length == 0 &&
+            invalidRegistry.Error.Contains("check registry access", StringComparison.OrdinalIgnoreCase),
+            "CLI accepted a malformed registry or produced an unexpected diagnostic.");
+        var invalidStartup = await Run("serve", "--urls", origin);
+        Check(invalidStartup.ExitCode == 1 && invalidStartup.Error.Contains("Unable to read the relay registry"),
+            "Startup did not reject the malformed registry before binding.");
+        var invalidPath = await Run("serve", "--Relay:RegistryPath", directory);
+        Check(invalidPath.ExitCode == 1 && invalidPath.Error.Contains("Invalid Relay:RegistryPath"),
+            "Startup accepted a directory as the registry file path.");
+        await ReplaceRegistry(restoredRegistry);
+    }
+    using ClientWebSocket recovered = await Connect("/tunnel/agent", replacement.AgentSecret, replacement);
+    await using TunnelMultiplexer recoveredMux = new(recovered);
+    Task recoveredRun = recoveredMux.RunAsync(ct);
+    using ClientWebSocket reconnect = await Connect("/tunnel/agent", replacement.AgentSecret, replacement);
+    await ExpectDisconnected(recoveredRun);
+    Console.WriteLine("Relay smoke passed: registry recovery, enrollment, blind streams, rotation and metadata, Direct routing, streaming and limits, and live revocation.");
 
-    async Task CheckDirect(string path, string? host, string publicOrigin, string? basePath)
+    async Task CheckDirect(string path, string? host, string publicOrigin, string? basePath, bool paced = false)
     {
         using HttpRequestMessage request = Authorized(HttpMethod.Put, path, "host-bearer-secret");
         request.Headers.Host = host;
@@ -149,7 +232,7 @@ try
         request.Headers.TryAddWithoutValidation("X-Forwarded-Host", "spoof.invalid");
         request.Headers.Connection.Add("X-Connection-Only");
         request.Headers.TryAddWithoutValidation("X-Connection-Only", "spoof.invalid");
-        request.Content = new ByteArrayContent(opaque);
+        request.Content = paced ? new PacedContent(opaque, ct) : new ByteArrayContent(opaque);
         Task<HttpResponseMessage> requestTask = http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         await using Stream upstream = await directMux.AcceptAsync(ct);
         string headers = await ReadHeaders(upstream);
@@ -170,18 +253,21 @@ try
             $"HTTP/1.1 200 OK\r\nContent-Length: {opaque.Length}\r\nConnection: close, X-Remove\r\nX-Remove: yes\r\n\r\n"), ct);
         using HttpResponseMessage response = await requestTask.WaitAsync(TimeSpan.FromSeconds(3), ct);
         Check(response.IsSuccessStatusCode && !response.Headers.Contains("X-Remove"), "Response headers were not streamed or sanitized.");
-        Task write = upstream.WriteAsync(opaque, ct).AsTask();
+        Task write = paced ? PacedContent.WriteAsync(upstream, opaque, ct) : upstream.WriteAsync(opaque, ct).AsTask();
         Check((await response.Content.ReadAsByteArrayAsync(ct)).AsSpan().SequenceEqual(opaque), "Direct response body changed.");
         await write;
     }
 }
 finally
 {
-    if (!relay.HasExited)
-        relay.Kill(entireProcessTree: true);
-    await relay.WaitForExitAsync();
-    _ = await serverErrors;
-    Directory.Delete(directory, recursive: true);
+    await StopAsync(relay, serverOutput, serverErrors);
+}
+
+async Task ReplaceRegistry(string content)
+{
+    string replacement = registry + ".smoke-tmp";
+    await File.WriteAllTextAsync(replacement, content, ct);
+    File.Move(replacement, registry, overwrite: true);
 }
 
 Process Start(params string[] commands)
@@ -198,6 +284,9 @@ Process Start(params string[] commands)
     info.Environment["Relay__AllowDirectHttp"] = "true";
     info.Environment["Relay__AllowEnrollment"] = "true";
     info.Environment["Relay__AllowInsecureLoopback"] = "false";
+    info.Environment["Relay__DirectMaxRequestBodyBytes"] = (1024 * 1024).ToString();
+    info.Environment["Relay__DirectResponseHeadersTimeoutSeconds"] = "3";
+    info.Environment["Relay__DirectBodyIdleTimeoutSeconds"] = "2";
     info.Environment["ASPNETCORE_Kestrel__Certificates__Default__Path"] = certificateFile;
     info.Environment["ASPNETCORE_Kestrel__Certificates__Default__Password"] = certificatePassword;
     return Process.Start(info) ?? throw new InvalidOperationException("Could not start relay process.");
@@ -205,12 +294,37 @@ Process Start(params string[] commands)
 
 async Task<JsonDocument> Command(params string[] command)
 {
+    var result = await Run(command);
+    Check(result.ExitCode == 0, $"Relay command failed: {result.Error}");
+    return JsonDocument.Parse(result.Output.Length == 0 ? "{}" : result.Output);
+}
+
+async Task<(int ExitCode, string Output, string Error)> Run(params string[] command)
+{
     using Process process = Start(command);
-    string output = await process.StandardOutput.ReadToEndAsync(ct);
-    string error = await process.StandardError.ReadToEndAsync(ct);
-    await process.WaitForExitAsync(ct);
-    Check(process.ExitCode == 0, $"Relay command failed: {error}");
-    return JsonDocument.Parse(output.Length == 0 ? "{}" : output);
+    Task<string> output = process.StandardOutput.ReadToEndAsync();
+    Task<string> error = process.StandardError.ReadToEndAsync();
+    try
+    {
+        await process.WaitForExitAsync(ct);
+        return (process.ExitCode, await output.WaitAsync(ct), await error.WaitAsync(ct));
+    }
+    finally
+    {
+        await StopAsync(process, output, error);
+    }
+}
+
+static async Task StopAsync(Process process, Task<string> output, Task<string> error)
+{
+    try
+    {
+        if (!process.HasExited)
+            process.Kill(entireProcessTree: true);
+    }
+    catch (InvalidOperationException) when (process.HasExited) { }
+    // Cleanup has an independent deadline even if the smoke-test deadline elapsed.
+    await Task.WhenAll(process.WaitForExitAsync(), output, error).WaitAsync(TimeSpan.FromSeconds(5));
 }
 
 async Task<HttpStatusCode> Enroll(string? token)
@@ -289,4 +403,42 @@ static void Check(bool success, string message)
 {
     if (!success)
         throw new InvalidOperationException(message);
+}
+
+sealed class TemporaryDirectory : IDisposable
+{
+    private readonly string _path;
+
+    public TemporaryDirectory(string path)
+    {
+        _path = path;
+        if (OperatingSystem.IsWindows())
+            Directory.CreateDirectory(path);
+        else
+            Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    public void Dispose() => Directory.Delete(_path, recursive: true);
+}
+
+sealed class PacedContent(byte[] bytes, CancellationToken cancellationToken) : HttpContent
+{
+    protected override bool TryComputeLength(out long length)
+    {
+        length = bytes.Length;
+        return true;
+    }
+
+    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+        WriteAsync(stream, bytes, cancellationToken);
+
+    public static async Task WriteAsync(Stream destination, byte[] bytes, CancellationToken cancellationToken)
+    {
+        int chunkSize = bytes.Length / 4;
+        for (int offset = 0; offset < bytes.Length; offset += chunkSize)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(900), cancellationToken);
+            await destination.WriteAsync(bytes.AsMemory(offset, chunkSize), cancellationToken);
+        }
+    }
 }

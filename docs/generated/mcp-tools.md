@@ -532,7 +532,7 @@ No parameters.
 
 ## `get_host_capabilities`
 
-Returns a compact host briefing: NetBIOS and DNS identity, OS build and architecture, Vestigo version, whether this process is a Windows service, process and session ids, whether API-token authentication is enabled, and TLS mode. Also returns the service account user, SID, elevation, and integrity; console lock state and session counts; which execution contexts are available; enabled and disabled modules; loaded plugin ids, versions, and module names; opt-in action gates for enabled modules; volume-root mode; and named roots as name plus access. Does not return API tokens, token counts, certificate passwords, symbol-server secrets, filesystem paths, plugin paths, or session client names and addresses.
+Returns a compact host briefing: NetBIOS and DNS identity, OS build and architecture, Vestigo version, whether this process is a Windows service, process and session ids, whether API-token authentication is enabled, and TLS and remote tunnel modes. Also returns the service account user, SID, elevation, and integrity; console lock state and session counts; which execution contexts are available; enabled and disabled modules; loaded plugin ids, versions, and module names; opt-in action gates for enabled modules; volume-root mode; and named roots as name plus access. Does not return relay addresses, node IDs, API tokens, token counts, certificate passwords, symbol-server secrets, filesystem paths, plugin paths, or session client names and addresses.
 
 No parameters.
 

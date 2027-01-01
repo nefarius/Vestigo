@@ -1,11 +1,13 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Pipelines;
+using System.Net.WebSockets;
 
 namespace Vestigo.Tunnel;
 
 public sealed class TunnelStream : Stream
 {
+    private static readonly TimeSpan ControlSendTimeout = TimeSpan.FromSeconds(1);
     private readonly TunnelMultiplexer _owner;
     private readonly Pipe _received = new(new PipeOptions(pauseWriterThreshold: 0, useSynchronizationContext: false));
     private readonly TaskCompletionSource<bool> _opened = NewSignal();
@@ -85,11 +87,15 @@ public sealed class TunnelStream : Stream
         }
     }
 
-    internal void Abort()
+    internal void Abort() => AbortLocal();
+
+    private bool AbortLocal()
     {
+        bool notify;
         lock (_gate)
         {
-            if (_aborted) return;
+            if (_aborted) return false;
+            notify = !(_endSent && _endReceived);
             _aborted = true;
             _opened.TrySetResult(false);
             _creditChanged.TrySetResult(false);
@@ -97,6 +103,7 @@ public sealed class TunnelStream : Stream
             _received.Reader.CancelPendingRead();
         }
         _owner.Remove(Id);
+        return notify;
     }
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
@@ -122,14 +129,24 @@ public sealed class TunnelStream : Stream
 
                 lock (_gate)
                 {
-                    if (_aborted) throw Closed();
-                    if (_endReceived) return count;
+                    if (_aborted || _endReceived) return count;
                     _receiveCredit += count;
                 }
                 byte[] credit = new byte[4];
                 BinaryPrimitives.WriteInt32BigEndian(credit, count);
-                // Bytes have already been consumed; cancellation must not strand their credit.
-                await _owner.SendAsync(FrameType.WindowUpdate, Id, credit, CancellationToken.None).ConfigureAwait(false);
+                // Once bytes are copied, the caller owns them. Settle the credit with its
+                // own bounded deadline, and run future reads against the closed stream
+                // if the credit could not be delivered.
+                try
+                {
+                    using CancellationTokenSource deadline = new(ControlSendTimeout);
+                    await _owner.SendAsync(FrameType.WindowUpdate, Id, credit, deadline.Token, interruptWire: true)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (IsTransportFailure(ex))
+                {
+                    await ResetAsync().ConfigureAwait(false);
+                }
                 return count;
             }
         }
@@ -183,7 +200,8 @@ public sealed class TunnelStream : Stream
                 if (_aborted) throw Closed();
                 if (_endSent) return;
             }
-            await _owner.SendAsync(FrameType.HalfClose, Id, default, cancellationToken).ConfigureAwait(false);
+            await _owner.SendAsync(FrameType.HalfClose, Id, default, cancellationToken, interruptWire: true)
+                .ConfigureAwait(false);
             lock (_gate) _endSent = true;
         }
         catch
@@ -196,17 +214,23 @@ public sealed class TunnelStream : Stream
 
     private async ValueTask ResetAsync()
     {
-        bool notify;
-        lock (_gate) notify = !_aborted && !(_endSent && _endReceived);
-        Abort();
-        if (!notify) return;
+        if (!AbortLocal()) return;
         try
         {
-            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(1));
-            await _owner.SendAsync(FrameType.Reset, Id, default, deadline.Token).ConfigureAwait(false);
+            using CancellationTokenSource deadline = new(ControlSendTimeout);
+            await _owner.SendAsync(FrameType.Reset, Id, default, deadline.Token, interruptWire: true)
+                .ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is OperationCanceledException or System.Net.WebSockets.WebSocketException or ObjectDisposedException) { }
+        catch (Exception ex) when (IsTransportFailure(ex))
+        {
+            // Even if cancellation happened before the reset reached the wire, the
+            // peer must not retain an orphaned stream and its slot indefinitely.
+            _owner.Stop();
+        }
     }
+
+    private static bool IsTransportFailure(Exception ex) =>
+        ex is IOException or OperationCanceledException or WebSocketException or InvalidOperationException;
 
     private async ValueTask DisposeCoreAsync()
     {

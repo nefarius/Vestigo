@@ -9,13 +9,19 @@ internal sealed class RelayOptions
     public RelayOptions(IConfiguration config)
     {
         IConfigurationSection settings = config.GetSection("Relay");
-        RegistryPath = Path.GetFullPath(settings["RegistryPath"] ?? "/data/nodes.json");
+        RegistryPath = NormalizeRegistryPath(settings["RegistryPath"] ?? "/data/nodes.json");
         AllowDirectHttp = Flag(settings, "AllowDirectHttp", false);
         EnablePathRouting = Flag(settings, "EnablePathRouting", true);
         AllowEnrollment = Flag(settings, "AllowEnrollment", false);
         AllowInsecureLoopback = Flag(settings, "AllowInsecureLoopback", false);
         MaxNodes = Limit(settings, "MaxNodes", 100, 1, 10_000);
         MaxConcurrentStreams = Limit(settings, "MaxConcurrentStreams", 32, 1, 256);
+        DirectMaxRequestBodyBytes = settings["DirectMaxRequestBodyBytes"] is not { } bodyLimit
+            ? 4L * 1024 * 1024 * 1024
+            : long.TryParse(bodyLimit, out long bytes) && bytes > 0
+                ? bytes : throw Invalid("DirectMaxRequestBodyBytes");
+        DirectResponseHeadersTimeout = TimeSpan.FromSeconds(Limit(settings, "DirectResponseHeadersTimeoutSeconds", 600, 1, 86_400));
+        DirectBodyIdleTimeout = TimeSpan.FromSeconds(Limit(settings, "DirectBodyIdleTimeoutSeconds", 120, 1, 86_400));
         RelaySpkiPin = settings["RelaySpkiPin"];
         if (RelaySpkiPin is { } pin && !TunnelPairingCode.IsPin(pin))
             throw Invalid("RelaySpkiPin");
@@ -42,10 +48,25 @@ internal sealed class RelayOptions
     public bool AllowInsecureLoopback { get; }
     public int MaxNodes { get; }
     public int MaxConcurrentStreams { get; }
+    public long DirectMaxRequestBodyBytes { get; }
+    public TimeSpan DirectResponseHeadersTimeout { get; }
+    public TimeSpan DirectBodyIdleTimeout { get; }
     public string? RelaySpkiPin { get; }
     public IPAddress? TrustedProxyAddress { get; }
     public string? PublicOrigin { get; }
     public string? WildcardDomain { get; }
+
+    private static string NormalizeRegistryPath(string path)
+    {
+        try
+        {
+            string fullPath = Path.GetFullPath(path);
+            if (Path.GetFileName(fullPath).Length != 0 && !Directory.Exists(fullPath))
+                return fullPath;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { }
+        throw Invalid("RegistryPath (expected a file path)");
+    }
 
     public static string NormalizeOrigin(string origin) =>
         Uri.TryCreate(origin, UriKind.Absolute, out Uri? uri) &&

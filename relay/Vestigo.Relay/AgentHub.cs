@@ -7,7 +7,9 @@ namespace Vestigo.Relay;
 internal sealed class AgentHub(RelayOptions options, NodeRegistry registry)
 {
     private readonly Dictionary<string, AgentSession> _sessions = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _upgrading = new(StringComparer.Ordinal);
     private readonly object _gate = new();
+    private readonly object _registryGate = new();
 
     public async Task HandleAsync(HttpContext context)
     {
@@ -33,28 +35,68 @@ internal sealed class AgentHub(RelayOptions options, NodeRegistry registry)
             return;
         }
 
-        using WebSocket socket = await context.WebSockets.AcceptWebSocketAsync();
-        await using TunnelMultiplexer mux = new(socket, options.MaxConcurrentStreams);
-        using AgentSession session = new(mux, node.AgentHash, mode);
-        AgentSession? previous;
+        string nodeId = id!;
         lock (_gate)
         {
-            // Recheck after the asynchronous upgrade, before this connection can
-            // replace the current one. An old agent cannot evict its replacement.
-            if (!registry.Read().Nodes.TryGetValue(id!, out NodeRecord? current) ||
-                !session.IsAuthorized(current, options) ||
-                (!_sessions.ContainsKey(id!) && _sessions.Count >= options.MaxNodes))
+            if (_upgrading.Contains(nodeId) ||
+                (!_sessions.ContainsKey(nodeId) && _sessions.Count + _upgrading.Count >= options.MaxNodes &&
+                    _sessions.Count + _upgrading.Count(key => !_sessions.ContainsKey(key)) >= options.MaxNodes))
+            {
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                 return;
-            _sessions.TryGetValue(id!, out previous);
-            _sessions[id!] = session;
+            }
+            _upgrading.Add(nodeId);
         }
-        previous?.Stop();
+        await RunReservedSessionAsync(context, nodeId, node, mode);
+    }
 
+    private async Task RunReservedSessionAsync(HttpContext context, string nodeId, NodeRecord node, string mode)
+    {
+        bool reserved = true;
+        try
+        {
+            using WebSocket socket = await context.WebSockets.AcceptWebSocketAsync();
+            await using TunnelMultiplexer mux = new(socket, options.MaxConcurrentStreams);
+            using AgentSession session = new(mux, node.AgentHash, mode);
+            AgentSession? previous;
+            // Serialize authoritative reads with the watcher, without blocking Find on disk I/O.
+            lock (_registryGate)
+            {
+                if (!registry.Read().Nodes.TryGetValue(nodeId, out NodeRecord? current) ||
+                    !session.IsAuthorized(current, options))
+                    return;
+                lock (_gate)
+                {
+                    _sessions.TryGetValue(nodeId, out previous);
+                    _sessions[nodeId] = session;
+                }
+            }
+            ReleaseReservation();
+            previous?.Stop();
+            await RunSessionAsync(context, nodeId, session);
+        }
+        finally
+        {
+            ReleaseReservation();
+        }
+
+        void ReleaseReservation()
+        {
+            if (!reserved)
+                return;
+            lock (_gate)
+                _upgrading.Remove(nodeId);
+            reserved = false;
+        }
+    }
+
+    private async Task RunSessionAsync(HttpContext context, string nodeId, AgentSession session)
+    {
         using CancellationTokenSource lifetime = CancellationTokenSource.CreateLinkedTokenSource(
             context.RequestAborted, session.Stopped, context.RequestServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping);
         try
         {
-            await mux.RunAsync(lifetime.Token);
+            await session.Multiplexer.RunAsync(lifetime.Token);
         }
         catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or IOException)
         {
@@ -64,8 +106,8 @@ internal sealed class AgentHub(RelayOptions options, NodeRegistry registry)
         {
             lock (_gate)
             {
-                if (_sessions.TryGetValue(id!, out AgentSession? current) && ReferenceEquals(current, session))
-                    _sessions.Remove(id!);
+                if (_sessions.TryGetValue(nodeId, out AgentSession? current) && ReferenceEquals(current, session))
+                    _sessions.Remove(nodeId);
             }
             session.Stop();
         }
@@ -79,31 +121,29 @@ internal sealed class AgentHub(RelayOptions options, NodeRegistry registry)
                 ? session : null;
     }
 
-    public void Recheck()
+    public bool Recheck()
     {
-        // Read inside the lock to avoid evaluating a newly connected agent against
-        // an older registry snapshot. Cancel outside the lock.
+        // A failed read revokes the same snapshot being checked; it cannot race with a
+        // freshly installed session that read a repaired registry. Cancel outside locks.
         List<AgentSession> revoked = [];
-        lock (_gate)
+        RegistryState? state;
+        lock (_registryGate)
         {
-            RegistryState state = registry.Read();
-            foreach ((string id, AgentSession session) in _sessions)
+            try { state = registry.Read(); }
+            catch (Exception ex) when (NodeRegistry.IsReadFailure(ex)) { state = null; }
+            lock (_gate)
             {
-                if (!state.Nodes.TryGetValue(id, out NodeRecord? node) || !session.IsAuthorized(node, options))
-                    revoked.Add(session);
+                foreach ((string id, AgentSession session) in _sessions)
+                {
+                    if (state is null || !state.Nodes.TryGetValue(id, out NodeRecord? node) ||
+                        !session.IsAuthorized(node, options))
+                        revoked.Add(session);
+                }
             }
         }
         foreach (AgentSession session in revoked)
             session.Stop();
-    }
-
-    public void RevokeAll()
-    {
-        AgentSession[] sessions;
-        lock (_gate)
-            sessions = _sessions.Values.ToArray();
-        foreach (AgentSession session in sessions)
-            session.Stop();
+        return state is not null;
     }
 }
 
@@ -164,18 +204,10 @@ internal sealed class RegistryWatcher(AgentHub hub) : BackgroundService
         bool reported = false;
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {
-            try
-            {
-                hub.Recheck();
-                reported = false;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
-            {
-                if (!reported)
-                    Console.Error.WriteLine("Unable to read the relay registry; active tunnel sessions were revoked.");
-                reported = true;
-                hub.RevokeAll();
-            }
+            bool failed = !hub.Recheck();
+            if (failed && !reported)
+                Console.Error.WriteLine("Unable to read the relay registry; active tunnel sessions were revoked.");
+            reported = failed;
         }
     }
 }

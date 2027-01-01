@@ -76,6 +76,123 @@ public sealed class TunnelTests
     }
 
     [Fact]
+    public async Task CancellingQueuedOpenDoesNotLeaveAnIdGap()
+    {
+        SendGate gate = new(FrameType.Data);
+        await using Pair pair = await Pair.StartAsync(wrapRelay: gate.Wrap);
+        await using Stream firstRelay = await pair.Relay.OpenAsync(pair.Token);
+        await using Stream firstHost = await pair.Host.AcceptAsync(pair.Token);
+        Task send = firstRelay.WriteAsync(new byte[] { 24 }, pair.Token).AsTask();
+        await gate.Entered.Task.WaitAsync(pair.Token);
+
+        using CancellationTokenSource cancel = new();
+        Task<Stream> queued = pair.Relay.OpenAsync(cancel.Token).AsTask();
+        await cancel.CancelAsync();
+        try
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                queued.WaitAsync(TimeSpan.FromSeconds(4), pair.Token));
+        }
+        finally
+        {
+            gate.Release.TrySetResult();
+        }
+        await send;
+
+        await using Stream next = await pair.Relay.OpenAsync(pair.Token);
+        await using Stream nextHost = await pair.Host.AcceptAsync(pair.Token);
+        await next.WriteAsync(new byte[] { 81 }, pair.Token);
+        byte[] received = new byte[1];
+        await nextHost.ReadExactlyAsync(received, pair.Token);
+        Assert.Equal(81, received[0]);
+    }
+
+    [Fact]
+    public async Task CancellingOpenOnWireStopsTheSession()
+    {
+        SendGate gate = new(FrameType.Open);
+        await using Pair pair = await Pair.StartAsync(wrapRelay: gate.Wrap, expectAbort: true);
+        using CancellationTokenSource cancel = new();
+        Task<Stream> open = pair.Relay.OpenAsync(cancel.Token).AsTask();
+        await gate.Entered.Task.WaitAsync(pair.Token);
+        await cancel.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => open.WaitAsync(TimeSpan.FromSeconds(4), pair.Token));
+        Assert.True(gate.Aborted);
+    }
+
+    [Fact]
+    public async Task CancellingOpenAwaitingAckDoesNotWaitForResetOnWire()
+    {
+        SendGate ack = new(FrameType.OpenAck);
+        SendGate reset = new(FrameType.Reset);
+        await using Pair pair = await Pair.StartAsync(wrapRelay: reset.Wrap, wrapHost: ack.Wrap);
+        using CancellationTokenSource cancel = new();
+        Task<Stream> open = pair.Relay.OpenAsync(cancel.Token).AsTask();
+        await ack.Entered.Task.WaitAsync(pair.Token);
+        await cancel.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            open.WaitAsync(TimeSpan.FromMilliseconds(500), pair.Token));
+        await reset.Entered.Task.WaitAsync(pair.Token);
+        reset.Release.TrySetResult();
+        ack.Release.TrySetResult();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FailedWindowUpdateReturnsCopiedBytes(bool stall)
+    {
+        SendGate window = new(FrameType.WindowUpdate);
+        await using Pair pair = await Pair.StartAsync(wrapHost: window.Wrap, expectAbort: true);
+        await using Stream sender = await pair.Relay.OpenAsync(pair.Token);
+        await using Stream receiver = await pair.Host.AcceptAsync(pair.Token);
+        await sender.WriteAsync(new byte[] { 19, 83 }, pair.Token);
+        byte[] received = new byte[2];
+        Task<int> read = receiver.ReadAsync(received, pair.Token).AsTask();
+        await window.Entered.Task.WaitAsync(pair.Token);
+        if (!stall)
+            window.Release.TrySetException(new IOException("Simulated send failure."));
+
+        Assert.Equal(2, await read.WaitAsync(TimeSpan.FromSeconds(4), pair.Token));
+        Assert.Equal(new byte[] { 19, 83 }, received);
+        await Assert.ThrowsAsync<IOException>(() => receiver.ReadAsync(received, pair.Token).AsTask());
+    }
+
+    [Fact]
+    public async Task DisposingDuringStalledWindowUpdateIsBounded()
+    {
+        SendGate window = new(FrameType.WindowUpdate);
+        await using Pair pair = await Pair.StartAsync(wrapHost: window.Wrap, expectAbort: true);
+        await using Stream sender = await pair.Relay.OpenAsync(pair.Token);
+        await using Stream receiver = await pair.Host.AcceptAsync(pair.Token);
+        await sender.WriteAsync(new byte[] { 42 }, pair.Token);
+        byte[] received = new byte[1];
+        Task<int> read = receiver.ReadAsync(received, pair.Token).AsTask();
+        await window.Entered.Task.WaitAsync(pair.Token);
+
+        await receiver.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(4), pair.Token);
+        Assert.Equal(1, await read);
+        Assert.Equal(42, received[0]);
+        Assert.True(window.Aborted);
+    }
+
+    [Fact]
+    public async Task DisposingDuringStalledResetIsBounded()
+    {
+        SendGate reset = new(FrameType.Reset);
+        await using Pair pair = await Pair.StartAsync(wrapRelay: reset.Wrap, expectAbort: true);
+        await using Stream sender = await pair.Relay.OpenAsync(pair.Token);
+        await using Stream receiver = await pair.Host.AcceptAsync(pair.Token);
+        Task dispose = sender.DisposeAsync().AsTask();
+        await reset.Entered.Task.WaitAsync(pair.Token);
+
+        await dispose.WaitAsync(TimeSpan.FromSeconds(4), pair.Token);
+        Assert.True(reset.Aborted);
+    }
+
+    [Fact]
     public async Task NonBinaryFrameFailsClosed()
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
@@ -118,7 +235,7 @@ public sealed class TunnelTests
     public void RouteGuard(string path, bool allowed) => Assert.Equal(allowed, TunnelPathGuard.IsAllowed(path));
 
     private sealed class Pair(TcpClient left, TcpClient right, CancellationTokenSource deadline,
-        TunnelMultiplexer relay, TunnelMultiplexer host) : IAsyncDisposable
+        TunnelMultiplexer relay, TunnelMultiplexer host, bool expectAbort) : IAsyncDisposable
     {
         public TunnelMultiplexer Relay => relay;
         public TunnelMultiplexer Host => host;
@@ -126,7 +243,9 @@ public sealed class TunnelTests
         private readonly Task _relayLoop = relay.RunAsync(deadline.Token);
         private readonly Task _hostLoop = host.RunAsync(deadline.Token);
 
-        public static async Task<Pair> StartAsync(int relayLimit = 32, int hostLimit = 32)
+        public static async Task<Pair> StartAsync(int relayLimit = 32, int hostLimit = 32,
+            Func<WebSocket, WebSocket>? wrapRelay = null, Func<WebSocket, WebSocket>? wrapHost = null,
+            bool expectAbort = false)
         {
             CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
             using TcpListener listener = new(IPAddress.Loopback, 0);
@@ -135,19 +254,72 @@ public sealed class TunnelTests
             await left.ConnectAsync((IPEndPoint)listener.LocalEndpoint, deadline.Token);
             TcpClient right = await listener.AcceptTcpClientAsync(deadline.Token);
             right.NoDelay = true;
+            WebSocket relaySocket = WebSocket.CreateFromStream(left.GetStream(), false, null, Timeout.InfiniteTimeSpan);
+            WebSocket hostSocket = WebSocket.CreateFromStream(right.GetStream(), true, null, Timeout.InfiniteTimeSpan);
             return new(left, right, deadline,
-                new(WebSocket.CreateFromStream(left.GetStream(), false, null, Timeout.InfiniteTimeSpan), relayLimit),
-                new(WebSocket.CreateFromStream(right.GetStream(), true, null, Timeout.InfiniteTimeSpan), hostLimit));
+                new(wrapRelay?.Invoke(relaySocket) ?? relaySocket, relayLimit),
+                new(wrapHost?.Invoke(hostSocket) ?? hostSocket, hostLimit), expectAbort);
         }
 
         public async ValueTask DisposeAsync()
         {
             await relay.DisposeAsync();
             await host.DisposeAsync();
-            await Task.WhenAll(_relayLoop, _hostLoop);
-            left.Dispose();
-            right.Dispose();
-            deadline.Dispose();
+            try { await Task.WhenAll(_relayLoop, _hostLoop); }
+            catch (WebSocketException ex) when (expectAbort && ex.WebSocketErrorCode == WebSocketError.ConnectionClosedPrematurely) { }
+            finally
+            {
+                left.Dispose();
+                right.Dispose();
+                deadline.Dispose();
+            }
+        }
+    }
+
+    private sealed class SendGate(FrameType frameType)
+    {
+        private readonly FrameType _frameType = frameType;
+        private int _entered;
+        private int _aborted;
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Aborted => Volatile.Read(ref _aborted) != 0;
+        public WebSocket Wrap(WebSocket inner) => new GatedWebSocket(inner, this);
+
+        private sealed class GatedWebSocket(WebSocket inner, SendGate gate) : WebSocket
+        {
+            public override WebSocketCloseStatus? CloseStatus => inner.CloseStatus;
+            public override string? CloseStatusDescription => inner.CloseStatusDescription;
+            public override WebSocketState State => inner.State;
+            public override string? SubProtocol => inner.SubProtocol;
+            public override void Abort()
+            {
+                Interlocked.Exchange(ref gate._aborted, 1);
+                inner.Abort();
+            }
+            public override void Dispose() => inner.Dispose();
+            public override Task CloseAsync(WebSocketCloseStatus closeStatus, string? statusDescription,
+                CancellationToken cancellationToken) => inner.CloseAsync(closeStatus, statusDescription, cancellationToken);
+            public override Task CloseOutputAsync(WebSocketCloseStatus closeStatus, string? statusDescription,
+                CancellationToken cancellationToken) => inner.CloseOutputAsync(closeStatus, statusDescription, cancellationToken);
+            public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer,
+                CancellationToken cancellationToken) => inner.ReceiveAsync(buffer, cancellationToken);
+            public override ValueTask<ValueWebSocketReceiveResult> ReceiveAsync(Memory<byte> buffer,
+                CancellationToken cancellationToken) => inner.ReceiveAsync(buffer, cancellationToken);
+            public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType,
+                bool endOfMessage, CancellationToken cancellationToken) =>
+                SendAsync(buffer.AsMemory(), messageType, endOfMessage, cancellationToken).AsTask();
+
+            public override async ValueTask SendAsync(ReadOnlyMemory<byte> buffer, WebSocketMessageType messageType,
+                bool endOfMessage, CancellationToken cancellationToken)
+            {
+                if ((FrameType)buffer.Span[0] == gate._frameType && Interlocked.Exchange(ref gate._entered, 1) == 0)
+                {
+                    gate.Entered.TrySetResult();
+                    await gate.Release.Task.WaitAsync(cancellationToken);
+                }
+                await inner.SendAsync(buffer, messageType, endOfMessage, cancellationToken);
+            }
         }
     }
 }

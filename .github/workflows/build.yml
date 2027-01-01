@@ -215,6 +215,7 @@ jobs:
 
   publish-relay:
     needs: [build, security, osv]
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -320,7 +321,7 @@ jobs:
           Expand-Archive tunnel-test/client/vestigo-connect-win-x64.zip tunnel-test/client
           Expand-Archive tunnel-test/relay/vestigo-relay-win-x64.zip tunnel-test/relay
           $env:PATH += ";$env:ProgramFiles\Git\usr\bin"
-          python -m pip install websockets==15.0.1
+          python -m pip install --require-hashes --only-binary=:all: -r tests/reverse-tunnel-requirements.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/test_reverse_tunnel.py --relay tunnel-test/relay/vestigo-relay.exe --host tunnel-test/server/server/Vestigo.exe --connect tunnel-test/client/vestigo-connect.exe --long-poll
 

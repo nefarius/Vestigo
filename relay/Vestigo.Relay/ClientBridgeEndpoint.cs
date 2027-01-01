@@ -43,6 +43,12 @@ internal sealed class ClientBridgeEndpoint(NodeRegistry registry, AgentHub hub)
 
         await using (upstream)
         {
+            if (stop.IsCancellationRequested)
+            {
+                if (!context.RequestAborted.IsCancellationRequested)
+                    context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return;
+            }
             WebSocket socket = await context.WebSockets.AcceptWebSocketAsync();
             using TunnelWebSocketStream client = new(socket);
             Task upload = client.CopyToAsync(upstream, 16 * 1024, stop.Token);

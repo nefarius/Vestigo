@@ -37,7 +37,7 @@ internal static class Program
             Console.Error.WriteLine(ex.Message);
             return 1;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception ex) when (NodeRegistry.IsReadFailure(ex))
         {
             Console.Error.WriteLine("Unable to read the relay registry; check its format and access permissions.");
             return 1;
@@ -57,6 +57,8 @@ internal static class Program
         app.UseWebSockets();
         ClientBridgeEndpoint bridge = new(registry, hub);
         DirectHttpProxy proxy = new(options, registry, hub);
+        // Bound total enrollment work, regardless of ingress. No client-address header
+        // is part of the relay's trust contract.
         using FixedWindowRateLimiter enrollment = new(new FixedWindowRateLimiterOptions
         {
             AutoReplenishment = true,
@@ -138,7 +140,7 @@ internal static class Program
         IssuedNode? node;
         try
         {
-            node = registry.Enroll(invite!, options.PublicOrigin!);
+            node = await registry.EnrollAsync(invite!, options.PublicOrigin!, context.RequestAborted);
         }
         catch (RelayCommandException)
         {

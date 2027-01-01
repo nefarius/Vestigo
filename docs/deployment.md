@@ -103,7 +103,7 @@ For off-site hosts using the [outbound tunnel](remote-tunnel.md), select `VESTIG
 | `VESTIGO_TUNNEL_SECRET`, `VESTIGO_TUNNEL_SECRET_FILE` | Set an inline relay agent secret or an absolute path readable by the service account, not both. `-` clears the corresponding saved value. An enabled tunnel still needs a valid secret source. |
 | `VESTIGO_TUNNEL_RELAY_PIN`, `VESTIGO_TUNNEL_RELAY_CA_CERT_PATH` | Optional pin or absolute custom CA path for the outer relay connection. |
 | `VESTIGO_TUNNEL_PUBLIC_ORIGIN` | Optional HTTPS origin override for Direct HTTPS links. |
-| `VESTIGO_TUNNEL_RECONNECT_MIN_DELAY`, `VESTIGO_TUNNEL_RECONNECT_MAX_DELAY`, `VESTIGO_TUNNEL_HEARTBEAT_INTERVAL`, `VESTIGO_TUNNEL_CONNECT_TIMEOUT`, `VESTIGO_TUNNEL_MAX_CONCURRENT_STREAMS` | Optional connection tuning: duration values in `[d.]hh:mm:ss` or an integer for the stream limit. |
+| `VESTIGO_TUNNEL_RECONNECT_MIN_DELAY`, `VESTIGO_TUNNEL_RECONNECT_MAX_DELAY`, `VESTIGO_TUNNEL_HEARTBEAT_INTERVAL`, `VESTIGO_TUNNEL_CONNECT_TIMEOUT`, `VESTIGO_TUNNEL_MAX_CONCURRENT_STREAMS` | Optional connection tuning: durations use `[d.]hh:mm:ss`. Reconnect delays must be positive and at most one hour, with minimum no greater than maximum. Heartbeat: 1 second to 5 minutes. Connect timeout: positive and at most 10 minutes. Stream limit: integer from 1 to 256. |
 
 Example (protect the staged code file and remove it after setup):
 

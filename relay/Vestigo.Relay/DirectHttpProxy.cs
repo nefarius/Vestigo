@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net;
 using System.Net.Http.Headers;
 using Microsoft.AspNetCore.Http.Features;
@@ -29,6 +30,12 @@ internal sealed class DirectHttpProxy(RelayOptions options, NodeRegistry registr
         if (HttpMethods.IsConnect(request.Method) || HttpMethods.IsTrace(request.Method) || context.WebSockets.IsWebSocketRequest)
         {
             context.Response.StatusCode = StatusCodes.Status405MethodNotAllowed;
+            return;
+        }
+
+        if (request.ContentLength > options.DirectMaxRequestBodyBytes)
+        {
+            context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
             return;
         }
 
@@ -64,6 +71,7 @@ internal sealed class DirectHttpProxy(RelayOptions options, NodeRegistry registr
 
         using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(
             context.RequestAborted, session.Stopped);
+        using CancellationTokenSource sendDeadline = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
         // A fixed synthetic authority keeps both the request URI and the upstream
         // Host independent of the caller. ConnectCallback only opens this node's stream.
         Uri target = new("http://vestigo.internal" + route.Path.ToUriComponent() + request.QueryString.ToUriComponent());
@@ -79,9 +87,10 @@ internal sealed class DirectHttpProxy(RelayOptions options, NodeRegistry registr
         };
         IHttpMaxRequestBodySizeFeature? bodySize = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
         if (bodySize is { IsReadOnly: false })
-            bodySize.MaxRequestBodySize = null;
-        if (context.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody == true)
-            upstream.Content = new StreamContent(request.Body, 64 * 1024);
+            bodySize.MaxRequestBodySize = options.DirectMaxRequestBodyBytes;
+        bool hasBody = context.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody == true;
+        if (hasBody)
+            upstream.Content = new UploadContent(request.Body, sendDeadline, options);
         else if (request.ContentLength == 0 || request.ContentType is not null)
             upstream.Content = new ByteArrayContent([]);
 
@@ -99,31 +108,94 @@ internal sealed class DirectHttpProxy(RelayOptions options, NodeRegistry registr
 
         try
         {
-            using HttpResponseMessage response = await http.SendAsync(upstream, HttpCompletionOption.ResponseHeadersRead, stop.Token);
+            // The header deadline starts after a streamed upload, so a large but
+            // progressing upload does not use up the node's response budget.
+            sendDeadline.CancelAfter(hasBody ? options.DirectBodyIdleTimeout : options.DirectResponseHeadersTimeout);
+            using HttpResponseMessage response = await http.SendAsync(upstream, HttpCompletionOption.ResponseHeadersRead,
+                sendDeadline.Token);
+            sendDeadline.CancelAfter(Timeout.InfiniteTimeSpan);
             context.Response.StatusCode = (int)response.StatusCode;
             skipped = HopByHopHeaders(response.Headers.TryGetValues("Connection", out var connections) ? connections : []);
             CopyResponseHeaders(response.Headers, context.Response.Headers, skipped);
             CopyResponseHeaders(response.Content.Headers, context.Response.Headers, skipped);
             context.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
-            await context.Response.StartAsync(stop.Token);
-            await context.Response.Body.FlushAsync(stop.Token);
+            using CancellationTokenSource downloadDeadline = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+            downloadDeadline.CancelAfter(options.DirectBodyIdleTimeout);
+            await context.Response.StartAsync(downloadDeadline.Token);
+            await context.Response.Body.FlushAsync(downloadDeadline.Token);
             if (!HttpMethods.IsHead(request.Method) && (int)response.StatusCode >= 200 &&
                 response.StatusCode is not (HttpStatusCode.NoContent or HttpStatusCode.NotModified))
             {
-                await using Stream body = await response.Content.ReadAsStreamAsync(stop.Token);
-                await body.CopyToAsync(context.Response.Body, 64 * 1024, stop.Token);
+                downloadDeadline.CancelAfter(options.DirectBodyIdleTimeout);
+                await using Stream body = await response.Content.ReadAsStreamAsync(downloadDeadline.Token);
+                await CopyWithIdleTimeoutAsync(body, context.Response.Body, downloadDeadline,
+                    options.DirectBodyIdleTimeout, downloadDeadline.Token);
             }
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or ObjectDisposedException)
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or
+            ObjectDisposedException or BadHttpRequestException)
         {
             if (context.Response.HasStarted || context.RequestAborted.IsCancellationRequested)
                 context.Abort();
             else
             {
                 context.Response.Clear();
-                context.Response.StatusCode = session.Stopped.IsCancellationRequested
-                    ? StatusCodes.Status503ServiceUnavailable : StatusCodes.Status502BadGateway;
+                context.Response.StatusCode = session.Stopped.IsCancellationRequested ? StatusCodes.Status503ServiceUnavailable :
+                    RequestBodyError(ex) ?? (sendDeadline.IsCancellationRequested ? StatusCodes.Status504GatewayTimeout :
+                        StatusCodes.Status502BadGateway);
             }
+        }
+    }
+
+    private static int? RequestBodyError(Exception? error)
+    {
+        for (; error is not null; error = error.InnerException)
+        {
+            if (error is BadHttpRequestException badRequest)
+                return badRequest.StatusCode;
+        }
+        return null;
+    }
+
+    private static async Task CopyWithIdleTimeoutAsync(Stream source, Stream destination, CancellationTokenSource deadline,
+        TimeSpan idleTimeout, CancellationToken cancellationToken)
+    {
+        const int bufferSize = 64 * 1024;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
+        try
+        {
+            while (true)
+            {
+                deadline.CancelAfter(idleTimeout);
+                int count = await source.ReadAsync(buffer.AsMemory(0, bufferSize), cancellationToken);
+                if (count == 0)
+                    return;
+                deadline.CancelAfter(idleTimeout);
+                await destination.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+    }
+
+    private sealed class UploadContent(Stream body, CancellationTokenSource deadline, RelayOptions options) : HttpContent
+    {
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            SerializeToStreamAsync(stream, context, deadline.Token);
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context,
+            CancellationToken cancellationToken)
+        {
+            await CopyWithIdleTimeoutAsync(body, stream, deadline, options.DirectBodyIdleTimeout, cancellationToken);
+            deadline.CancelAfter(options.DirectResponseHeadersTimeout);
         }
     }
 

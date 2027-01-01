@@ -84,6 +84,41 @@ public sealed class TunnelConfigurationParityTests : IDisposable
     }
 
     [Theory]
+    [InlineData("HeartbeatInterval", "00:00:00.9999999", false)]
+    [InlineData("HeartbeatInterval", "00:00:01", true)]
+    [InlineData("HeartbeatInterval", "00:05:00", true)]
+    [InlineData("HeartbeatInterval", "00:05:00.0000001", false)]
+    [InlineData("MaxConcurrentStreams", "0", false)]
+    [InlineData("MaxConcurrentStreams", "1", true)]
+    [InlineData("MaxConcurrentStreams", "256", true)]
+    [InlineData("MaxConcurrentStreams", "257", false)]
+    public void InstallerAndHostAgreeOnEnabledTunnelLimits(string field, string input, bool accepted)
+    {
+        var host = new TunnelOptions { Mode = TunnelMode.EndToEndTls, RelayUrl = RelayUrl, NodeId = Node, AgentSecret = AgentSecret };
+        if (field == nameof(TunnelOptions.HeartbeatInterval))
+            host.HeartbeatInterval = TimeSpan.ParseExact(input, "c", System.Globalization.CultureInfo.InvariantCulture);
+        else
+            host.MaxConcurrentStreams = int.Parse(input, System.Globalization.CultureInfo.InvariantCulture);
+
+        var installer = Properties((TunnelSettings.Mode, TunnelSettings.EndToEnd), (TunnelSettings.RelayUrl, RelayUrl),
+            (TunnelSettings.NodeId, Node), (TunnelSettings.Secret, AgentSecret),
+            (field == nameof(TunnelOptions.HeartbeatInterval) ? TunnelSettings.HeartbeatInterval : TunnelSettings.MaxConcurrentStreams, input));
+        if (accepted)
+        {
+            host.Validate();
+            TunnelOptions written = Bind(Write(installer, null)).Tunnel;
+            Assert.Equal(host.HeartbeatInterval, written.HeartbeatInterval);
+            Assert.Equal(host.MaxConcurrentStreams, written.MaxConcurrentStreams);
+            written.Validate();
+        }
+        else
+        {
+            Assert.Contains(field, Assert.Throws<InvalidOperationException>(host.Validate).Message);
+            Assert.Contains(field, Assert.Throws<ArgumentException>(() => Write(installer, null)).Message);
+        }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void PairingCodeMatchesSharedCodecAndDoesNotExposeSecretInDiagnostics(bool useFile)
@@ -164,6 +199,34 @@ public sealed class TunnelConfigurationParityTests : IDisposable
         SettingsHandoff.Apply(properties, null, false, false, false);
         Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
         Assert.Equal(AgentSecret, Bind(Write(properties, null)).Tunnel.AgentSecret);
+    }
+
+    [Theory]
+    [InlineData(false, "any", "token", false)]
+    [InlineData(false, "localhost", "none", false)]
+    [InlineData(false, "localhost", "token", true)]
+    [InlineData(true, "any", "token", false)]
+    [InlineData(true, "keep", "none", false)]
+    [InlineData(true, "keep", "token", true)]
+    public void WizardPairingFilePreviewValidatesKnownAccessChoicesWithoutReadingFile(
+        bool protectedSettings, string listenMode, string authMode, bool accepted)
+    {
+        var properties = Properties((TunnelSettings.PairingCodeFile, @"C:\protected\pairing.txt"),
+            (SettingsHandoff.ListenModeProperty, listenMode == "keep" ? "" : listenMode),
+            (SettingsHandoff.AuthModeProperty, authMode),
+            (SettingsHandoff.TokenProperty, ""));
+        SettingsHandoff.Load(properties, null, protectedSettings, protectedSettings, false, null);
+        properties.Set(SettingsHandoff.TunnelUiAppliedProperty, "1");
+        properties.Set(SettingsHandoff.TunnelUiModeProperty, SettingsHandoff.TunnelUiPair);
+        properties.Set(SettingsHandoff.ValidateTunnelProperty, "1");
+
+        SettingsHandoff.Apply(properties, null, protectedSettings, protectedSettings, false);
+
+        string error = properties.Get(SettingsHandoff.ErrorProperty);
+        if (accepted)
+            Assert.Empty(error);
+        else
+            Assert.Contains("bearer API token", error);
     }
 
     [Fact]

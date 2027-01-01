@@ -70,7 +70,8 @@ namespace Vestigo.Installer.Actions.Logic
         /// <summary>Returns only owned keys to change; an empty patch keeps the saved section untouched.</summary>
         public static JsonObject Resolve(Func<string, string> read, JsonObject? saved, bool preserve,
             ResolvedSettings listen, Func<string, string>? readPairingFile = null,
-            bool deferSavedValidation = false, bool preview = false)
+            bool deferSavedValidation = false, bool preview = false,
+            bool deferSavedListen = false, bool deferSavedAuth = false)
         {
             string requestedMode = read(Mode).Trim().ToLowerInvariant();
             string code = read(PairingCode).Trim();
@@ -86,7 +87,12 @@ namespace Vestigo.Installer.Actions.Logic
                     RequireAbsolute(PairingCodeFile, file);
                     if (readPairingFile == null)
                     {
-                        if (preview) return changes;
+                        if (preview)
+                        {
+                            // Every pairing code enables a tunnel, even when only elevated setup can read it.
+                            ValidateAccess(listen, deferSavedListen, deferSavedAuth);
+                            return changes;
+                        }
                         throw new ArgumentException("The tunnel pairing-code file must be read by elevated setup.");
                     }
                     code = readPairingFile(file);
@@ -147,7 +153,9 @@ namespace Vestigo.Installer.Actions.Logic
                 default: throw new ArgumentException("VESTIGO_TUNNEL_MODE must be off, e2ee, direct, or keep.");
             }
 
-            Validate(changes, saved, requestedMode == Keep ? SavedMode(saved) : requestedMode, listen, deferSavedValidation);
+            string mode = requestedMode == Keep ? SavedMode(saved) : requestedMode;
+            if (mode != Off) ValidateAccess(listen, deferSavedListen, deferSavedAuth);
+            Validate(changes, saved, mode, deferSavedValidation);
             return changes;
         }
 
@@ -166,15 +174,19 @@ namespace Vestigo.Installer.Actions.Logic
                 tunnel.SetIgnoreCase(change.Key, change.Value?.DeepClone());
         }
 
-        private static void Validate(JsonObject changes, JsonObject? saved, string mode, ResolvedSettings listen, bool deferred)
+        private static void ValidateAccess(ResolvedSettings listen, bool deferSavedListen, bool deferSavedAuth)
+        {
+            if ((!deferSavedListen && listen.BindsAny) ||
+                (!deferSavedAuth && (listen.AuthMode != ListenSettings.AuthToken || !Present(listen.Token))))
+                throw new ArgumentException("A remote tunnel requires Localhost only and bearer API token authentication.");
+        }
+
+        private static void Validate(JsonObject changes, JsonObject? saved, string mode, bool deferred)
         {
             JsonNode? Get(string name) => changes.TryGetIgnoreCase(name, out JsonNode? value) ? value :
                 saved != null && saved.TryGetIgnoreCase(name, out value) ? value : null;
             string? Text(string name) => Get(name).StringValue();
 
-            if (mode != Off && !deferred &&
-                (listen.BindsAny || listen.AuthMode != ListenSettings.AuthToken || !Present(listen.Token)))
-                throw new ArgumentException("A remote tunnel requires Localhost only and bearer API token authentication.");
             if (changes.Count == 0 || mode == Off) return;
             string? url = Text("RelayUrl"), node = Text("NodeId"), secret = Text("AgentSecret"),
                 secretFile = Text("AgentSecretFile"), pin = Text("RelaySpkiPin"), ca = Text("RelayCaCertPath"),
@@ -209,12 +221,15 @@ namespace Vestigo.Installer.Actions.Logic
             TimeSpan max = Duration("ReconnectMaxDelay", 60, TimeSpan.FromHours(1));
             if ((!deferred || (changes.ContainsKey("ReconnectMinDelay") && changes.ContainsKey("ReconnectMaxDelay"))) && min > max)
                 throw new ArgumentException("Tunnel ReconnectMinDelay cannot exceed ReconnectMaxDelay.");
-            Duration("HeartbeatInterval", 20, TimeSpan.FromMinutes(10));
+            if (Text("HeartbeatInterval") is string heartbeat &&
+                (!TimeSpan.TryParse(heartbeat, CultureInfo.InvariantCulture, out TimeSpan interval) ||
+                 interval < TimeSpan.FromSeconds(1) || interval > TimeSpan.FromMinutes(5)))
+                throw new ArgumentException("Tunnel HeartbeatInterval must be between one second and five minutes.");
             Duration("ConnectTimeout", 15, TimeSpan.FromMinutes(10));
             if (Get("MaxConcurrentStreams") is JsonNode count &&
                 (!int.TryParse(count.StringValue() ?? count.ToJsonString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int number) ||
-                 number < 1 || number > 1024))
-                throw new ArgumentException("Tunnel MaxConcurrentStreams must be between 1 and 1024.");
+                 number < 1 || number > 256))
+                throw new ArgumentException("Tunnel MaxConcurrentStreams must be between 1 and 256.");
         }
 
         // net48 cannot reference the host's .NET 10 pairing codec. Keep its v1 wire checks in sync;

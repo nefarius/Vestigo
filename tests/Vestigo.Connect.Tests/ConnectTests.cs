@@ -92,7 +92,7 @@ public class TlsPinningTests
     public void CreateHandlerDisablesAutomaticRedirects()
     {
         ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
-        using HttpMessageHandler handler = TlsPinning.CreateHandler(options, new PinProbe());
+        using HttpMessageHandler handler = TlsPinning.CreateHandler(options);
         Assert.False(((SocketsHttpHandler)handler).AllowAutoRedirect);
     }
 
@@ -101,14 +101,11 @@ public class TlsPinningTests
     {
         using X509Certificate2 certificate = CreateCert();
         string pin = TlsPinning.SpkiSha256(certificate);
-        ConnectOptions match = Options(pin);
-        PinProbe probe = new();
-        Assert.True(TlsPinning.Validate(match, probe, null, certificate, null, SslPolicyErrors.RemoteCertificateChainErrors));
-        Assert.Null(probe.Error);
+        Assert.Null(TlsPinning.GetValidationError([pin], null, certificate, null, SslPolicyErrors.RemoteCertificateChainErrors));
 
-        ConnectOptions miss = Options("sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
-        Assert.False(TlsPinning.Validate(miss, probe, null, certificate, null, SslPolicyErrors.None));
-        Assert.Contains(pin, probe.Error, StringComparison.Ordinal);
+        Assert.Contains(pin, TlsPinning.GetValidationError(
+            ["sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="], null, certificate, null, SslPolicyErrors.None),
+            StringComparison.Ordinal);
     }
 
     [Fact]
@@ -116,9 +113,9 @@ public class TlsPinningTests
     {
         using X509Certificate2 certificate = CreateCert();
         string pin = TlsPinning.SpkiSha256(certificate);
-        ConnectOptions options = Options("sha256:oldpinoldpinoldpinoldpinoldpinoldpinold=", pin);
-        PinProbe probe = new();
-        Assert.True(TlsPinning.Validate(options, probe, null, certificate, null, SslPolicyErrors.RemoteCertificateNameMismatch));
+        Assert.Null(TlsPinning.GetValidationError(
+            ["sha256:oldpinoldpinoldpinoldpinoldpinoldpinold=", pin], null, certificate, null,
+            SslPolicyErrors.RemoteCertificateNameMismatch));
     }
 
     [Fact]
@@ -129,21 +126,18 @@ public class TlsPinningTests
         caRequest.CertificateExtensions.Add(
             new X509BasicConstraintsExtension(certificateAuthority: true, hasPathLengthConstraint: false, pathLengthConstraint: 0, critical: true));
         using X509Certificate2 ca = caRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-2), DateTimeOffset.UtcNow.AddDays(30));
-        ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
-        PinProbe probe = new();
-
         using X509Certificate2 mismatch = Issue(ca, caKey, "CN=other.example.test", DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(20));
-        Assert.False(TlsPinning.Validate(options, probe, ca, mismatch, null, SslPolicyErrors.RemoteCertificateNameMismatch));
-        Assert.Contains("name", probe.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("name", TlsPinning.GetValidationError(
+            [], ca, mismatch, null, SslPolicyErrors.RemoteCertificateNameMismatch), StringComparison.OrdinalIgnoreCase);
 
         using X509Certificate2 valid = Issue(ca, caKey, "CN=lab", DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(20));
-        Assert.True(TlsPinning.Validate(options, probe, ca, valid, null, SslPolicyErrors.RemoteCertificateChainErrors));
+        Assert.Null(TlsPinning.GetValidationError([], ca, valid, null, SslPolicyErrors.RemoteCertificateChainErrors));
 
         using X509Certificate2 expired = Issue(ca, caKey, "CN=lab", DateTimeOffset.UtcNow.AddDays(-40), DateTimeOffset.UtcNow.AddDays(-10));
-        Assert.False(TlsPinning.Validate(options, probe, ca, expired, null, SslPolicyErrors.RemoteCertificateChainErrors));
+        Assert.NotNull(TlsPinning.GetValidationError([], ca, expired, null, SslPolicyErrors.RemoteCertificateChainErrors));
 
         using X509Certificate2 clientOnly = Issue(ca, caKey, "CN=lab", DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(20), ekuOid: "1.3.6.1.5.5.7.3.2");
-        Assert.False(TlsPinning.Validate(options, probe, ca, clientOnly, null, SslPolicyErrors.RemoteCertificateChainErrors));
+        Assert.NotNull(TlsPinning.GetValidationError([], ca, clientOnly, null, SslPolicyErrors.RemoteCertificateChainErrors));
     }
 
     [Fact]
@@ -169,8 +163,6 @@ public class TlsPinningTests
             serial);
         using X509Certificate2 intermediate = X509CertificateLoader.LoadCertificate(intermediateIssued.Export(X509ContentType.Cert));
 
-        ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
-        PinProbe probe = new();
         using X509Certificate2 leaf = Issue(
             intermediate,
             intermediateKey,
@@ -180,16 +172,9 @@ public class TlsPinningTests
 
         using X509Chain presented = new();
         presented.ChainPolicy.ExtraStore.Add(intermediate);
-        Assert.True(TlsPinning.Validate(options, probe, root, leaf, presented, SslPolicyErrors.RemoteCertificateChainErrors));
-        Assert.False(TlsPinning.Validate(options, probe, root, leaf, chain: null, SslPolicyErrors.RemoteCertificateChainErrors));
+        Assert.Null(TlsPinning.GetValidationError([], root, leaf, presented, SslPolicyErrors.RemoteCertificateChainErrors));
+        Assert.NotNull(TlsPinning.GetValidationError([], root, leaf, chain: null, SslPolicyErrors.RemoteCertificateChainErrors));
     }
-
-    private static ConnectOptions Options(params string[] pins) =>
-        new()
-        {
-            Url = new Uri("https://lab:5098/mcp"),
-            Pins = pins
-        };
 
     internal static X509Certificate2 CreateCert()
     {
@@ -295,7 +280,7 @@ public class McpStdioBridgeTests
         });
         using HttpClient client = new(handler);
         ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp"), Token = "tok" };
-        McpStdioBridge bridge = new(client, options.Url, options, new PinProbe(), new Uri("http://127.0.0.1:9/"));
+        McpStdioBridge bridge = new(client, options.Url, options, new Uri("http://127.0.0.1:9/"));
         using StringReader input = new("""
             {"jsonrpc":"2.0","id":1,"method":"ping"}
             {"jsonrpc":"2.0","id":2,"method":"sse"}
@@ -338,7 +323,7 @@ public class McpStdioBridgeTests
         });
         using HttpClient client = new(handler);
         ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
-        McpStdioBridge bridge = new(client, options.Url, options, new PinProbe(), rewriteOrigin: null);
+        McpStdioBridge bridge = new(client, options.Url, options, rewriteOrigin: null);
         using StringReader input = new("""
             {"jsonrpc":"2.0","id":1,"method":"ping"}
             {"jsonrpc":"2.0","id":2,"method":"sse"}
@@ -369,7 +354,7 @@ public class McpStdioBridgeTests
         using HttpClient client = new(handler);
         ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
         using StringWriter output = new();
-        await new McpStdioBridge(client, options.Url, options, new PinProbe(), null)
+        await new McpStdioBridge(client, options.Url, options, null)
             .RunAsync(new StringReader("""{"jsonrpc":"2.0","id":3,"method":"sse"}""" + "\n"), output, CancellationToken.None);
         Assert.Contains("SSE line exceeds limit", output.ToString(), StringComparison.Ordinal);
         Assert.Contains("\"id\":3", output.ToString(), StringComparison.Ordinal);
@@ -389,7 +374,7 @@ public class McpStdioBridgeTests
         using HttpClient client = new(handler);
         ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
         using StringWriter output = new();
-        await new McpStdioBridge(client, options.Url, options, new PinProbe(), null)
+        await new McpStdioBridge(client, options.Url, options, null)
             .RunAsync(new StringReader("""{"jsonrpc":"2.0","id":1,"method":"sse"}""" + "\n"), output, CancellationToken.None);
         Assert.Contains("\"ok\":true", output.ToString(), StringComparison.Ordinal);
         Assert.Contains("\"id\":1", output.ToString(), StringComparison.Ordinal);
@@ -416,7 +401,7 @@ public class McpStdioBridgeTests
         using HttpClient client = new(handler);
         ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
         using StringWriter output = new();
-        await new McpStdioBridge(client, options.Url, options, new PinProbe(), null)
+        await new McpStdioBridge(client, options.Url, options, null)
             .RunAsync(new StringReader("""{"jsonrpc":"2.0","id":4,"method":"sse"}""" + "\n"), output, CancellationToken.None);
         Assert.Contains("SSE event exceeds limit", output.ToString(), StringComparison.Ordinal);
         Assert.Contains("\"id\":4", output.ToString(), StringComparison.Ordinal);
@@ -450,7 +435,7 @@ public class McpStdioBridgeTests
         });
         using HttpClient client = new(handler);
         ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
-        await new McpStdioBridge(client, options.Url, options, new PinProbe(), null)
+        await new McpStdioBridge(client, options.Url, options, null)
             .RunAsync(new StringReader(request + "\n"), output, CancellationToken.None);
     }
 
@@ -464,7 +449,7 @@ public class McpStdioBridgeTests
         using HttpClient jsonClient = new(json);
         ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
         using StringWriter jsonOut = new();
-        await new McpStdioBridge(jsonClient, options.Url, options, new PinProbe(), null)
+        await new McpStdioBridge(jsonClient, options.Url, options, null)
             .RunAsync(new StringReader("""{"jsonrpc":"2.0","id":1,"method":"ping"}""" + "\n"), jsonOut, CancellationToken.None);
         Assert.Contains("\"nope\"", jsonOut.ToString(), StringComparison.Ordinal);
 
@@ -475,7 +460,7 @@ public class McpStdioBridgeTests
         }));
         using HttpClient htmlClient = new(html);
         using StringWriter htmlOut = new();
-        await new McpStdioBridge(htmlClient, options.Url, options, new PinProbe(), null)
+        await new McpStdioBridge(htmlClient, options.Url, options, null)
             .RunAsync(new StringReader("""{"jsonrpc":"2.0","id":7,"method":"ping"}""" + "\n"), htmlOut, CancellationToken.None);
         Assert.Contains("Upstream HTTP 502", htmlOut.ToString(), StringComparison.Ordinal);
         Assert.Contains("\"id\":7", htmlOut.ToString(), StringComparison.Ordinal);
@@ -488,7 +473,7 @@ public class McpStdioBridgeTests
         StubHandler handler = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Accepted)));
         using HttpClient client = new(handler);
         ConnectOptions options = new() { Url = new Uri("https://lab:5098/mcp") };
-        McpStdioBridge bridge = new(client, options.Url, options, new PinProbe(), rewriteOrigin: null);
+        McpStdioBridge bridge = new(client, options.Url, options, rewriteOrigin: null);
         using StringReader input = new("""{"jsonrpc":"2.0","method":"notify"}""" + "\n");
         using StringWriter output = new();
         await bridge.RunAsync(input, output, CancellationToken.None);
@@ -557,7 +542,7 @@ public class LocalProxyTests
                 LocalProxy = true,
                 LocalProxyPort = 0
             };
-            using HttpMessageHandler upstreamHandler = TlsPinning.CreateHandler(options, new PinProbe());
+            using HttpMessageHandler upstreamHandler = TlsPinning.CreateHandler(options);
             await using LocalProxy proxy = await LocalProxy.StartAsync(options, upstreamHandler, CancellationToken.None);
             using HttpClient client = new();
             using HttpResponseMessage file = await client.GetAsync(new Uri(proxy.Origin, "/files/a"));
@@ -600,15 +585,14 @@ public class LocalProxyTests
                 Url = new Uri($"https://127.0.0.1:{port}/mcp"),
                 Pins = ["sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
             };
-            PinProbe probe = new();
-            using HttpClient client = new(TlsPinning.CreateHandler(wrong, probe));
-            await Assert.ThrowsAsync<HttpRequestException>(() => client.PostAsync(wrong.Url, new StringContent("{}", Encoding.UTF8, "application/json")));
-            Assert.Contains("TLS pin mismatch", probe.Error, StringComparison.Ordinal);
-            Assert.Equal(pin, probe.ObservedPin);
+            using HttpClient client = new(TlsPinning.CreateHandler(wrong));
+            HttpRequestException error = await Assert.ThrowsAsync<HttpRequestException>(() =>
+                client.PostAsync(wrong.Url, new StringContent("{}", Encoding.UTF8, "application/json")));
+            Assert.Equal($"Vestigo host certificate rejected: TLS pin mismatch. Observed SPKI pin {pin}.",
+                CertificateValidationException.Find(error)?.Message);
 
             ConnectOptions right = new() { Url = wrong.Url, Pins = [pin] };
-            PinProbe ok = new();
-            using HttpClient pinned = new(TlsPinning.CreateHandler(right, ok));
+            using HttpClient pinned = new(TlsPinning.CreateHandler(right));
             using HttpResponseMessage response = await pinned.PostAsync(right.Url, new StringContent("{}", Encoding.UTF8, "application/json"));
             Assert.True(response.IsSuccessStatusCode);
         }
