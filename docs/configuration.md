@@ -16,7 +16,7 @@ Property defaults are generated in [generated/configuration.md](generated/config
 | `AgentSecret`, `AgentSecretFile` | Supply exactly one secret source for an enabled tunnel. The file path must be absolute and accessible to the service account. These are relay agent credentials, not client or Vestigo API tokens. |
 | `RelaySpkiPin`, `RelayCaCertPath` | Optional SPKI pin or absolute custom CA path for the outer relay TLS connection. The inner Vestigo endpoint has separate trust settings on `vestigo-connect`. |
 | `PublicOrigin` | Optional HTTPS origin override for links in `DirectHttps`; no path, query, credentials or fragment. It does not expose `/config`. |
-| `ReconnectMinDelay`, `ReconnectMaxDelay`, `HeartbeatInterval`, `MaxConcurrentStreams`, `ConnectTimeout` | Defaults: 2 seconds, 60 seconds, 20 seconds, 32 streams and 15 seconds, respectively. Leave the defaults unless the deployment needs tuning. |
+| `ReconnectMinDelay`, `ReconnectMaxDelay`, `HeartbeatInterval`, `MaxConcurrentStreams`, `ConnectTimeout` | Defaults: 2 seconds, 60 seconds, 20 seconds, 32 streams (allowed range: 1–256) and 15 seconds, respectively. Leave the defaults unless the deployment needs tuning. |
 
 ## Local configuration page
 

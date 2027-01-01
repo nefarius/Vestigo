@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -6,6 +7,9 @@ using System.Text.Json.Serialization;
 using Vestigo.Tunnel;
 
 namespace Vestigo.Relay;
+
+internal sealed class RegistryLockTimeoutException(IOException inner)
+    : TimeoutException("The relay registry is busy. Retry the command shortly.", inner);
 
 internal sealed class NodeRegistry(RelayOptions options)
 {
@@ -159,13 +163,29 @@ internal sealed class NodeRegistry(RelayOptions options)
     private async Task<FileStream> OpenWriterLockAsync(CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(_directory);
-        for (int attempt = 0; ; attempt++)
+        long start = Stopwatch.GetTimestamp();
+        TimeSpan timeout = TimeSpan.FromSeconds(5);
+        int delayMs = 25;
+        while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
             try { return new FileStream(_path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-            catch (IOException) when (attempt < 20) { await Task.Delay(25, cancellationToken).ConfigureAwait(false); }
+            catch (IOException ex) when (IsLockContention(ex))
+            {
+                TimeSpan remaining = timeout - Stopwatch.GetElapsedTime(start);
+                if (remaining <= TimeSpan.Zero)
+                    throw new RegistryLockTimeoutException(ex);
+                TimeSpan delay = TimeSpan.FromMilliseconds(delayMs);
+                await Task.Delay(delay < remaining ? delay : remaining, cancellationToken).ConfigureAwait(false);
+                delayMs = Math.Min(250, delayMs * 2);
+            }
         }
     }
+
+    private static bool IsLockContention(IOException error) =>
+        OperatingSystem.IsWindows()
+            ? error.HResult == unchecked((int)0x80070020) // ERROR_SHARING_VIOLATION
+            : error.HResult is 11 or 35; // EWOULDBLOCK on Linux or macOS/FreeBSD.
 
     private void Write(RegistryState state)
     {

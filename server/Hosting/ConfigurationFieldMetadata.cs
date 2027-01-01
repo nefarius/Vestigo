@@ -79,7 +79,7 @@ internal static class ConfigurationFieldMetadata
         "Tunnel:ReconnectMinDelay" => "Minimum retry delay after disconnect. Default: 2 seconds. Requires a restart.",
         "Tunnel:ReconnectMaxDelay" => "Maximum retry delay, at least the minimum and at most one hour. Default: 60 seconds. Requires a restart.",
         "Tunnel:HeartbeatInterval" => "Interval between heartbeat pings, from 1 second to 5 minutes. Default: 20 seconds. Requires a restart.",
-        "Tunnel:MaxConcurrentStreams" => "Allowed simultaneous tunnel streams (1–1024). Default: 32. Requires a restart.",
+        "Tunnel:MaxConcurrentStreams" => "Allowed simultaneous tunnel streams (1–256). Default: 32. Requires a restart.",
         "Tunnel:ConnectTimeout" => "Time allowed to connect to the relay, up to 10 minutes. Default: 15 seconds. Requires a restart.",
         "Devices:NefconPath" => @"Leave empty to use tools\nefconc.exe next to Vestigo.exe.",
         "DebugOutput:ExecutablePath" => @"Leave empty to use tools\DebugViewConsole.exe next to Vestigo.exe.",

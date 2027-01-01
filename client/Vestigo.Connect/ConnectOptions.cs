@@ -134,7 +134,7 @@ internal sealed class ConnectOptions
         }
 
         token = ReadToken(token, tokenFile, "--token");
-        ca = string.IsNullOrWhiteSpace(ca) ? null : ca;
+        ca = AbsolutePathOrNull(ca, "--ca-cert");
         RelayOptions? relayOptions = null;
         if (new[] { relay, node, relayToken, relayTokenFile, relayPin, relayCa }.Any(value => !string.IsNullOrWhiteSpace(value)))
         {
@@ -168,10 +168,14 @@ internal sealed class ConnectOptions
                 throw new ConnectUsageException("A tunneled --url must be the Vestigo HTTPS /mcp endpoint without credentials or fragment.");
             }
 
+            string? relayCaPath = AbsolutePathOrNull(relayCa, "--relay-ca-cert");
+            if (relayCaPath is not null && !string.IsNullOrWhiteSpace(relayPin))
+                throw new ConnectUsageException("Use either --relay-pin or --relay-ca-cert, not both.");
+
             Uri socketUri = new UriBuilder(relayUrl) { Scheme = "wss", Port = relayUrl.Port, Path = $"/tunnel/client/{node}" }.Uri;
             relayOptions = new RelayOptions(socketUri, relayToken!,
                 string.IsNullOrWhiteSpace(relayPin) ? null : NormalizePin(relayPin),
-                AbsolutePathOrNull(relayCa, "--relay-ca-cert"));
+                relayCaPath);
         }
 
         if (listen is not null && localProxy)

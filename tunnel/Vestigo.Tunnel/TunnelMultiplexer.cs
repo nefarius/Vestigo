@@ -146,7 +146,9 @@ public sealed class TunnelMultiplexer : IAsyncDisposable
                     throw TunnelFrame.Invalid();
                 _role = 2;
                 _lastId = frame.Id;
-                if (_streams.Count < _limit)
+                // Reset streams can still occupy the accept backlog until it is drained.
+                // Only this receive loop adds entries, so capacity cannot shrink before enqueue.
+                if (_streams.Count < _limit && _incoming.Reader.Count < _limit)
                 {
                     accepted = new TunnelStream(this, frame.Id, accepted: true);
                     _streams.Add(frame.Id, accepted);
@@ -241,7 +243,7 @@ public sealed class TunnelMultiplexer : IAsyncDisposable
                 await SendAsync(FrameType.Ping, 0, default, deadline.Token, interruptWire: true).ConfigureAwait(false);
             }
         }
-        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or ObjectDisposedException)
+        catch (Exception ex) when (IsTransportFailure(ex))
         {
             Stop();
         }
@@ -274,11 +276,14 @@ public sealed class TunnelMultiplexer : IAsyncDisposable
                 await SendAsync(FrameType.GoAway, 0, default, deadline.Token, interruptWire: true).ConfigureAwait(false);
             }
         }
-        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or ObjectDisposedException) { }
+        catch (Exception ex) when (IsTransportFailure(ex)) { }
         finally
         {
             Stop();
             _socket.Dispose();
         }
     }
+
+    internal static bool IsTransportFailure(Exception ex) =>
+        ex is IOException or OperationCanceledException or WebSocketException or InvalidOperationException;
 }

@@ -81,6 +81,8 @@ With token mode and no token on the command line (and none stored), the installe
 
 The **Remote tunnel** page follows the license, before Server access, Authentication, and HTTPS setup. For an off-site PC, paste the relay operator's pairing code, supply a protected UTF-8 pairing-code file, or enter the relay settings manually. Enabling a tunnel fixes access to **Localhost only** and requires an **API token**; the local port remains editable. Local HTTPS is optional and does not control tunnel encryption. Choose **Direct HTTPS** only for a trusted, explicitly enabled self-hosted relay. Localhost mode does not create an inbound Vestigo firewall rule. The Windows host needs outbound access to the configured relay. Leave the tunnel **Off** for ordinary LAN or localhost use and the usual listener and authentication choices.
 
+A pairing-code file must be on a fixed local drive, in a directory path protected from untrusted changes.
+
 A fresh install defaults to **Off**. An unmodified repair or upgrade defaults to **Keep existing tunnel settings** and preserves the saved tunnel section. Explicit tunnel changes update the selected settings without replacing unrelated settings. The localhost `/config` page can also change the tunnel settings; save and restart to apply them. See [silent MSI properties](deployment.md#remote-tunnel-properties) and the [remote tunnel guide](remote-tunnel.md).
 
 ## Modules

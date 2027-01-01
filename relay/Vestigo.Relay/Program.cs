@@ -142,6 +142,12 @@ internal static class Program
         {
             node = await registry.EnrollAsync(invite!, options.PublicOrigin!, context.RequestAborted);
         }
+        catch (RegistryLockTimeoutException)
+        {
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            context.Response.Headers.RetryAfter = "1";
+            return;
+        }
         catch (RelayCommandException)
         {
             context.Response.StatusCode = StatusCodes.Status409Conflict;

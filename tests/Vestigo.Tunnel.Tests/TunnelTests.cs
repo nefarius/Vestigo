@@ -56,6 +56,90 @@ public sealed class TunnelTests
     }
 
     [Fact]
+    public async Task WebSocketStreamSerializesOverlappingWrites()
+    {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        using TcpClient left = new();
+        await left.ConnectAsync((IPEndPoint)listener.LocalEndpoint, deadline.Token);
+        using TcpClient right = await listener.AcceptTcpClientAsync(deadline.Token);
+        SendGate gate = new(FrameType.Data);
+        await using TunnelWebSocketStream sender = new(gate.Wrap(
+            WebSocket.CreateFromStream(left.GetStream(), false, null, Timeout.InfiniteTimeSpan)));
+        await using TunnelWebSocketStream receiver = new(
+            WebSocket.CreateFromStream(right.GetStream(), true, null, Timeout.InfiniteTimeSpan));
+
+        Task first = sender.WriteAsync(new byte[] { (byte)FrameType.Data }, deadline.Token).AsTask();
+        await gate.Entered.Task.WaitAsync(deadline.Token);
+        Task second = sender.WriteAsync(new byte[] { 42 }, deadline.Token).AsTask();
+        bool waited = !second.IsCompleted;
+        gate.Release.TrySetResult();
+
+        byte[] received = new byte[2];
+        await receiver.ReadExactlyAsync(received, deadline.Token);
+        await Task.WhenAll(first, second);
+        Assert.True(waited);
+        Assert.Equal(new byte[] { (byte)FrameType.Data, 42 }, received);
+    }
+
+    [Fact]
+    public async Task DisposeToleratesTransportFailureSendingGoAway()
+    {
+        SendGate gate = new(FrameType.GoAway);
+        await using Pair pair = await Pair.StartAsync(wrapRelay: gate.Wrap, expectAbort: true);
+        Task closing = pair.Relay.DisposeAsync().AsTask();
+        await gate.Entered.Task.WaitAsync(pair.Token);
+        gate.Release.TrySetException(new IOException("Simulated closed transport."));
+        await closing.WaitAsync(pair.Token);
+    }
+
+    [Fact]
+    public async Task HeartbeatToleratesTransportFailureSendingPing()
+    {
+        SendGate gate = new(FrameType.Ping);
+        await using Pair pair = await Pair.StartAsync(wrapRelay: gate.Wrap, expectAbort: true,
+            heartbeat: TimeSpan.FromSeconds(1));
+        await gate.Entered.Task.WaitAsync(pair.Token);
+        gate.Release.TrySetException(new InvalidOperationException("Simulated closed socket."));
+        await pair.RelayLoop.WaitAsync(pair.Token);
+    }
+
+    [Fact]
+    public async Task CancellingPendingReadAllowsNextRead()
+    {
+        await using Pair pair = await Pair.StartAsync();
+        await using Stream sender = await pair.Relay.OpenAsync(pair.Token);
+        await using Stream receiver = await pair.Host.AcceptAsync(pair.Token);
+        using CancellationTokenSource cancel = new();
+        byte[] buffer = new byte[1];
+        Task<int> pending = receiver.ReadAsync(buffer, cancel.Token).AsTask();
+        await cancel.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(pair.Token));
+        await sender.WriteAsync(new byte[] { 42 }, pair.Token);
+        await receiver.ReadExactlyAsync(buffer, pair.Token);
+        Assert.Equal(42, buffer[0]);
+    }
+
+    [Fact]
+    public async Task FullAcceptBacklogRejectsNewOpenBeforeAcknowledging()
+    {
+        await using Pair pair = await Pair.StartAsync(relayLimit: 2, hostLimit: 1);
+        Stream queued = await pair.Relay.OpenAsync(pair.Token);
+        await queued.DisposeAsync();
+
+        // The reset removed the active stream, but the pending accept still holds a slot.
+        await Assert.ThrowsAsync<IOException>(() => pair.Relay.OpenAsync(pair.Token).AsTask());
+        Task<Stream> accept = pair.Host.AcceptAsync(pair.Token).AsTask();
+        await using Stream sender = await pair.Relay.OpenAsync(pair.Token);
+        await using Stream receiver = await accept;
+        await sender.WriteAsync(new byte[] { 42 }, pair.Token);
+        byte[] buffer = new byte[1];
+        await receiver.ReadExactlyAsync(buffer, pair.Token);
+        Assert.Equal(42, buffer[0]);
+    }
+
+    [Fact]
     public async Task CancellingBlockedWriterLeavesOtherStreamsUsable()
     {
         await using Pair pair = await Pair.StartAsync();
@@ -278,12 +362,13 @@ public sealed class TunnelTests
         public TunnelMultiplexer Relay => relay;
         public TunnelMultiplexer Host => host;
         public CancellationToken Token => deadline.Token;
+        public Task RelayLoop => _relayLoop;
         private readonly Task _relayLoop = relay.RunAsync(deadline.Token);
         private readonly Task _hostLoop = host.RunAsync(deadline.Token);
 
         public static async Task<Pair> StartAsync(int relayLimit = 32, int hostLimit = 32,
             Func<WebSocket, WebSocket>? wrapRelay = null, Func<WebSocket, WebSocket>? wrapHost = null,
-            bool expectAbort = false)
+            bool expectAbort = false, TimeSpan? heartbeat = null)
         {
             CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
             using TcpListener listener = new(IPAddress.Loopback, 0);
@@ -295,7 +380,7 @@ public sealed class TunnelTests
             WebSocket relaySocket = WebSocket.CreateFromStream(left.GetStream(), false, null, Timeout.InfiniteTimeSpan);
             WebSocket hostSocket = WebSocket.CreateFromStream(right.GetStream(), true, null, Timeout.InfiniteTimeSpan);
             return new(left, right, deadline,
-                new(wrapRelay?.Invoke(relaySocket) ?? relaySocket, relayLimit),
+                new(wrapRelay?.Invoke(relaySocket) ?? relaySocket, relayLimit, heartbeat),
                 new(wrapHost?.Invoke(hostSocket) ?? hostSocket, hostLimit), expectAbort);
         }
 

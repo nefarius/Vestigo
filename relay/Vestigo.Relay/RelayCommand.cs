@@ -70,6 +70,10 @@ internal static class RelayCommand
         {
             Console.Error.WriteLine(ex.Message);
         }
+        catch (RegistryLockTimeoutException ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+        }
         catch (InvalidOperationException ex) when (ex.Message.StartsWith("Invalid Relay:", StringComparison.Ordinal))
         {
             Console.Error.WriteLine(ex.Message);

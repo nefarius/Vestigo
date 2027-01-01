@@ -65,7 +65,7 @@ internal static class RelayTransport
 
     private static X509Certificate2? LoadRelayCa(RelayOptions relay)
     {
-        if (relay.Pin is not null || relay.CaCertPath is null)
+        if (relay.CaCertPath is null)
         {
             return null;
         }

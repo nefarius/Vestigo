@@ -75,7 +75,12 @@ internal static class ConnectApp
         {
             return 0;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
+        {
+            await Console.Error.WriteLineAsync("The Vestigo operation was cancelled or timed out.").ConfigureAwait(false);
+            return 1;
+        }
+        catch (Exception ex)
         {
             await Console.Error.WriteLineAsync(CertificateValidationException.Find(ex)?.Message ?? ex.Message).ConfigureAwait(false);
             return 1;

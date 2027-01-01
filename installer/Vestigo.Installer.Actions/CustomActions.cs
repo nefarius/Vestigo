@@ -317,7 +317,8 @@ namespace Vestigo.Installer.Actions
             try
             {
                 string fullPath = Path.GetFullPath(path);
-                if (fullPath.StartsWith(@"\\", StringComparison.Ordinal) || fullPath.IndexOf(':', 2) >= 0)
+                if (fullPath.StartsWith(@"\\", StringComparison.Ordinal) || fullPath.IndexOf(':', 2) >= 0 ||
+                    new DriveInfo(Path.GetPathRoot(fullPath)).DriveType != DriveType.Fixed)
                     throw new IOException();
 
                 SecurityIdentifier system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);

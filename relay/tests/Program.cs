@@ -65,6 +65,12 @@ try
     using JsonDocument invite = await Command("invite", "create", "direct-node", "--direct-http");
     string inviteToken = invite.RootElement.GetProperty("inviteToken").GetString()!;
     Check(await Enroll(null) == HttpStatusCode.Unauthorized, "Anonymous enrollment succeeded.");
+    using (FileStream held = new(registry + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    {
+        Check(await Enroll(inviteToken) == HttpStatusCode.ServiceUnavailable,
+            "Enrollment did not report registry lock contention as retryable.");
+    }
+
     using HttpRequestMessage enroll = Authorized(HttpMethod.Post, "/api/v1/enroll", inviteToken);
     using HttpResponseMessage enrolled = await http.SendAsync(enroll, ct);
     Check(enrolled.IsSuccessStatusCode && enrolled.Headers.CacheControl?.NoStore == true, "Invitation enrollment failed.");
@@ -287,8 +293,11 @@ Process Start(params string[] commands)
     info.Environment["Relay__DirectMaxRequestBodyBytes"] = (1024 * 1024).ToString();
     info.Environment["Relay__DirectResponseHeadersTimeoutSeconds"] = "3";
     info.Environment["Relay__DirectBodyIdleTimeoutSeconds"] = "2";
-    info.Environment["ASPNETCORE_Kestrel__Certificates__Default__Path"] = certificateFile;
-    info.Environment["ASPNETCORE_Kestrel__Certificates__Default__Password"] = certificatePassword;
+    if (commands is ["serve", ..])
+    {
+        info.Environment["ASPNETCORE_Kestrel__Certificates__Default__Path"] = certificateFile;
+        info.Environment["ASPNETCORE_Kestrel__Certificates__Default__Password"] = certificatePassword;
+    }
     return Process.Start(info) ?? throw new InvalidOperationException("Could not start relay process.");
 }
 

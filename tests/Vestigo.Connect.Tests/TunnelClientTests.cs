@@ -46,7 +46,7 @@ public class TunnelClientTests
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public void AcceptsRelativeHostCaPaths(bool useEnvironment, bool useRelay)
+    public void RejectsRelativeHostCaPaths(bool useEnvironment, bool useRelay)
     {
         string hostCa = Path.Combine("certs", "vestigo-test-host-ca.pem");
         Dictionary<string, string?> env = new() { ["VESTIGO_URL"] = "https://vestigo.invalid/mcp" };
@@ -63,9 +63,9 @@ public class TunnelClientTests
             env["VESTIGO_CA_CERT"] = hostCa;
         }
 
-        ConnectOptions options = ConnectOptions.Parse(useEnvironment ? [] : ["--ca-cert", hostCa], env);
-        Assert.Equal(hostCa, options.CaCertPath);
-        Assert.Equal(useRelay, options.Relay is not null);
+        var error = Assert.Throws<ConnectUsageException>(() =>
+            ConnectOptions.Parse(useEnvironment ? [] : ["--ca-cert", hostCa], env));
+        Assert.Contains("--ca-cert must be an absolute path", error.Message);
     }
 
     [Theory]
@@ -108,6 +108,17 @@ public class TunnelClientTests
         Assert.Throws<ConnectUsageException>(() => ConnectOptions.Parse(
             ["--listen", value, "--url", "https://vestigo.invalid/mcp", "--token", HostToken],
             new Dictionary<string, string?>()));
+
+    [Fact]
+    public void RejectsCombinedRelayPinAndCa()
+    {
+        var error = Assert.Throws<ConnectUsageException>(() => ConnectOptions.Parse([
+            "--url", "https://vestigo.invalid/mcp", "--token", HostToken, "--pin", WrongPin,
+            "--relay", "https://relay.invalid", "--node", "node-01", "--relay-token", RelayToken,
+            "--relay-pin", WrongPin, "--relay-ca-cert", Path.Combine(Path.GetTempPath(), "relay-ca.pem")
+        ], new Dictionary<string, string?>()));
+        Assert.Contains("not both", error.Message);
+    }
 
     [Fact]
     public void ReadsRelayTokenFileAndKeepsCaSettingsSeparate()

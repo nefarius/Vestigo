@@ -24,7 +24,7 @@ Have the MCP client launch `vestigo-connect` as a stdio subprocess. For example,
 vestigo-connect --url https://vestigo/mcp --pin <vestigo-spki-pin> --token-file <vestigo-token-file> --relay https://relay.example.com --node lab-pc --relay-token-file <relay-client-token-file>
 ```
 
-Replace the example relay origin, node ID, trust material and file paths. `--url` is the Vestigo HTTPS endpoint identity and MCP path *inside* the tunnel, not the relay URL; the workstation does not need a direct route to that endpoint. If using a CA instead of a pin, replace `--pin` with `--ca-cert <absolute-ca-file>` and use the DNS name on the Vestigo certificate in `--url`. `--relay-pin` and `--relay-ca-cert` are separate options for authenticating the outer relay connection; they do not authenticate the Vestigo endpoint.
+Replace the example relay origin, node ID, trust material and file paths. `--url` is the Vestigo HTTPS endpoint identity and MCP path *inside* the tunnel, not the relay URL; the workstation does not need a direct route to that endpoint. If using a CA instead of a pin, replace `--pin` with `--ca-cert <absolute-ca-file>` and use the DNS name on the Vestigo certificate in `--url`. For the outer relay connection, use either `--relay-pin` or `--relay-ca-cert <absolute-ca-file>`, not both. Neither authenticates the Vestigo endpoint.
 
 For an MCP client that speaks HTTP, run the same command with `--listen 127.0.0.1:5099` (or `[::1]:5099` for IPv6 loopback). Point it at `http://127.0.0.1:5099/mcp` and configure `Authorization: Bearer <Vestigo API token>` in that client. The local listener does not grant MCP access just because a caller is on loopback. `--listen` serves HTTP instead of stdio and cannot be combined with `--local-proxy`. In stdio mode, use `--local-proxy` if local browser and transfer clients need reachable file, screenshot or consent links. Short-lived ticket and consent URLs remain sensitive even when rewritten to loopback.
 
@@ -42,6 +42,8 @@ docker compose -f relay/Vestigo.Relay/docker-compose.yml exec relay /app/vestigo
 The Compose file persists `/data` in a named volume. Its Caddy profile handles the configured relay DNS name; see below for wildcard deployments.
 
 Use the same registry configuration for the running service and the administration commands. Run `vestigo-relay --help` for the supported syntax. With `Relay:PublicOrigin` set, `vestigo-relay node add lab-pc` provisions a blind-mode node. To issue a one-time invitation instead, explicitly enable `Relay:AllowEnrollment` (`RELAY_ALLOW_ENROLLMENT=true` with the bundled Compose file) and use `vestigo-relay invite create lab-pc`; enrollment is off by default. Redeem an invitation by sending `POST` to the enrollment URL returned by the command, with the invite token in the `Authorization: Bearer` header. On success the JSON response contains the pairing code and, for blind mode, a relay client credential. Treat issuance and enrollment output as credentials and distribute each credential only to its intended recipient. The node registry stores hashes of relay credentials; back it up and restrict writes to relay administrators. Use `vestigo-relay node rotate <id>` to replace relay credentials or `vestigo-relay node revoke <id>` to remove the node. Rotate any possibly exposed Vestigo API token separately.
+
+If another writer holds the registry lock for more than five seconds, enrollment returns HTTP `503` with `Retry-After` and does not consume the invitation. A CLI writer reports that the registry is busy.
 
 ### Direct HTTPS: path or wildcard
 

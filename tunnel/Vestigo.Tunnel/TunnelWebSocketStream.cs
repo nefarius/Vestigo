@@ -5,6 +5,8 @@ namespace Vestigo.Tunnel;
 /// <summary>Exposes opaque binary WebSocket messages as a byte stream; owns the socket.</summary>
 public sealed class TunnelWebSocketStream(WebSocket socket) : Stream
 {
+    private readonly SemaphoreSlim _write = new(1);
+
     public override bool CanRead => true;
     public override bool CanWrite => true;
     public override bool CanSeek => false;
@@ -35,13 +37,19 @@ public sealed class TunnelWebSocketStream(WebSocket socket) : Stream
 
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        while (!buffer.IsEmpty)
+        if (buffer.IsEmpty) return;
+        await _write.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            int count = Math.Min(buffer.Length, TunnelMultiplexer.MaxPayload);
-            await socket.SendAsync(buffer[..count], WebSocketMessageType.Binary, true, cancellationToken)
-                .ConfigureAwait(false);
-            buffer = buffer[count..];
+            while (!buffer.IsEmpty)
+            {
+                int count = Math.Min(buffer.Length, TunnelMultiplexer.MaxPayload);
+                await socket.SendAsync(buffer[..count], WebSocketMessageType.Binary, true, cancellationToken)
+                    .ConfigureAwait(false);
+                buffer = buffer[count..];
+            }
         }
+        finally { _write.Release(); }
     }
 
     protected override void Dispose(bool disposing)

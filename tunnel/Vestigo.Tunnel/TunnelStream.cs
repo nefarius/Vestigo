@@ -1,7 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Pipelines;
-using System.Net.WebSockets;
 
 namespace Vestigo.Tunnel;
 
@@ -143,7 +142,7 @@ public sealed class TunnelStream : Stream
                     await _owner.SendAsync(FrameType.WindowUpdate, Id, credit, deadline.Token, interruptWire: true)
                         .ConfigureAwait(false);
                 }
-                catch (Exception ex) when (IsTransportFailure(ex))
+                catch (Exception ex) when (TunnelMultiplexer.IsTransportFailure(ex))
                 {
                     await ResetAsync().ConfigureAwait(false);
                 }
@@ -231,16 +230,13 @@ public sealed class TunnelStream : Stream
             await _owner.SendAsync(FrameType.Reset, Id, default, deadline.Token, interruptWire: true)
                 .ConfigureAwait(false);
         }
-        catch (Exception ex) when (IsTransportFailure(ex))
+        catch (Exception ex) when (TunnelMultiplexer.IsTransportFailure(ex))
         {
             // Even if cancellation happened before the reset reached the wire, the
             // peer must not retain an orphaned stream and its slot indefinitely.
             _owner.Stop();
         }
     }
-
-    private static bool IsTransportFailure(Exception ex) =>
-        ex is IOException or OperationCanceledException or WebSocketException or InvalidOperationException;
 
     private async ValueTask DisposeCoreAsync()
     {
