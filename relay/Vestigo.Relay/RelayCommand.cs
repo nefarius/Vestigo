@@ -104,12 +104,13 @@ internal static class RelayCommand
         vestigo-relay node revoke <id>
         vestigo-relay node list
         vestigo-relay invite create <id> [--direct-http] [--relay-url <https-origin>] [--expires-in-minutes <1-1440>]
-        vestigo-relay profile create --relay-url <url> --node <id> --secret <secret> [--mode e2ee|direct]
-            [--relay-pin <pin>] [profile options] [--out <path>]
+        vestigo-relay profile create --relay-url <url> --node <id> (--secret-file <path> | --secret <secret>)
+            [--mode e2ee|direct] [--relay-pin <pin>] [profile options] [--out <path>]
         vestigo-relay profile from-pairing <code-or-file> [profile options] [--out <path>]
 
-        Profile options: [--ca-cert <path>] [--api-token <token> | --generate-api-token] [--port <1-65535>]
-            [--public-origin <https-origin>]
+        Profile options: [--ca-cert <path>] [--api-token-file <path> | --api-token <token> | --generate-api-token]
+            [--port <1-65535>] [--public-origin <https-origin>]
+        Prefer the file options: --secret, --api-token and an inline pairing code are visible to other processes.
         A tunnel profile is the .json file that Vestigo setup and /config import. Profile commands work offline
         and write to stdout unless --out is given. from-pairing also reads saved 'node add' output; use - to read it from stdin.
         An output file may replace an existing tunnel profile, but no other file.

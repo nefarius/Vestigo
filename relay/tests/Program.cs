@@ -3,7 +3,9 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
@@ -307,6 +309,16 @@ async Task CheckProfiles()
     if (!OperatingSystem.IsWindows())
         Check(File.GetUnixFileMode(profileFile) == (UnixFileMode.UserRead | UnixFileMode.UserWrite),
             "Profile file is not owner-only.");
+    else
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var security = new FileInfo(profileFile).GetAccessControl();
+        var allowed = new[] { identity.User!.Value, "S-1-5-18", "S-1-5-32-544" };
+        var rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
+        Check(security.AreAccessRulesProtected && rules.Length > 0, "Profile file ACL is inherited or empty.");
+        foreach (var rule in rules)
+            Check(Array.IndexOf(allowed, rule.IdentityReference.Value) >= 0, "Profile file ACL is too broad.");
+    }
 
     using JsonDocument rotated = await Command("node", "rotate", "profile-node", "--profile-out", profileFile,
         "--api-token", written.ApiToken!);
@@ -323,6 +335,22 @@ async Task CheckProfiles()
     Check(manual.Mode == TunnelProfile.DirectHttps && manual.RelaySpkiPin == pin && manual.ListenPort == 7000 &&
         manual.PublicOrigin == "https://public.example.test" && manual.ApiToken is null,
         "profile create produced an unexpected profile.");
+    string secretFile = Path.Combine(directory, "secret.txt");
+    string tokenFile = Path.Combine(directory, "token.txt");
+    await File.WriteAllTextAsync(secretFile, code.AgentSecret + "\r\n", new UTF8Encoding(true), ct);
+    await File.WriteAllTextAsync(tokenFile, written.ApiToken + "\n", ct);
+    string[] target = ["profile", "create", "--relay-url", "https://relay.example.test", "--node", "made-node"];
+    using (JsonDocument fromFiles = await Command([.. target, "--secret-file", secretFile, "--api-token-file", tokenFile]))
+    {
+        TunnelProfile filed = TunnelProfile.Parse(fromFiles.RootElement.GetRawText());
+        Check(filed.AgentSecret == code.AgentSecret && filed.ApiToken == written.ApiToken,
+            "profile create did not read credentials from files.");
+    }
+    await Refused([.. target, "--secret-file", secretFile, "--secret", code.AgentSecret]);
+    await Refused([.. target, "--secret-file", secretFile, "--api-token-file", tokenFile, "--generate-api-token"]);
+    await Refused([.. target, "--secret-file", secretFile + ".missing"]);
+    await File.WriteAllTextAsync(secretFile, "", ct);
+    await Refused([.. target, "--secret-file", secretFile]);
     await Refused("profile", "create", "--relay-url", "https://relay.example.test");
     await Refused("profile", "create", "--relay-url", "http://relay.example.test", "--node", "made-node", "--secret", code.AgentSecret);
     await Refused("profile", "from-pairing", code.Encode(), "--api-token", written.ApiToken!, "--generate-api-token");

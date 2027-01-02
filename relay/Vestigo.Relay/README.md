@@ -28,7 +28,7 @@ A [tunnel profile](../../docs/remote-tunnel.md#tunnel-profiles) is the `.json` f
 vestigo-relay node add office-pc --profile-out office-pc.vestigo-tunnel.json --generate-api-token
 vestigo-relay node rotate office-pc --profile-out office-pc.vestigo-tunnel.json
 vestigo-relay profile from-pairing pairing.txt --out office-pc.vestigo-tunnel.json
-vestigo-relay profile create --relay-url https://relay.example.com --node office-pc --secret <agent-secret> --out office-pc.vestigo-tunnel.json
+vestigo-relay profile create --relay-url https://relay.example.com --node office-pc --secret-file agent-secret.txt --out office-pc.vestigo-tunnel.json
 ```
 
 `node add` and `node rotate` with `--profile-out <path>` still print the usual JSON, including `clientSecret`, which is never written to the profile. Invalid profile options stop the command before any credential is issued. Inside the container, write the profile to `/data` and copy it out with `docker compose cp`:
@@ -38,17 +38,17 @@ docker compose exec -T relay /app/vestigo-relay node add office-pc --profile-out
 docker compose cp relay:/data/office-pc.vestigo-tunnel.json .
 ```
 
-The `profile` commands need no registry or network access. `profile from-pairing` takes a pairing code, a file, or `-` for stdin. The file or stdin may hold the code or the JSON from `node add`, `node rotate` or enrollment. `profile create` requires `--relay-url`, `--node` and `--secret`, and accepts `--mode e2ee|direct` (default `e2ee`) and `--relay-pin <pin>`. Both print the profile unless `--out <path>` is given.
+The `profile` commands need no registry or network access. `profile from-pairing` takes a pairing code, a file, or `-` for stdin. The file or stdin may hold the code or the JSON from `node add`, `node rotate` or enrollment. `profile create` requires `--relay-url`, `--node`, and `--secret-file` or `--secret`, and accepts `--mode e2ee|direct` (default `e2ee`) and `--relay-pin <pin>`. Both print the profile unless `--out <path>` is given. `--secret`, `--api-token` and an inline pairing code are visible in process lists and can end up in shell history. Prefer `--profile-out`, `--secret-file`, `--api-token-file` and a pairing-code file. A credential file holds one value in UTF-8, optionally followed by a line break.
 
 | Option | Profile field |
 | --- | --- |
 | `--ca-cert <path>` | `relayCaCertPem`, from one PEM or DER public certificate |
-| `--api-token <token>` | `apiToken` |
+| `--api-token-file <path>`, `--api-token <token>` | `apiToken` |
 | `--generate-api-token` | `apiToken` with 32 random bytes |
 | `--port <1-65535>` | `listenPort` |
 | `--public-origin <https-origin>` | `publicOrigin`, for direct mode only |
 
-Output files are UTF-8 without BOM, written atomically, and created with mode `0600` on Unix. An existing tunnel profile at that path is replaced; any other existing file is refused. The CLI does not set `transport` values. Add them in the [web generator](https://nefarius.github.io/Vestigo/tunnel-profile/) or by hand.
+Output files are UTF-8 without BOM, written atomically, and created with mode `0600` on Unix. On Windows each file gets its own access list for the current user, SYSTEM and Administrators. Silent MSI setup accepts only SYSTEM and Administrators, so restrict the staged copy as described in the [deployment guide](../../docs/deployment.md#remote-tunnel-properties). An existing tunnel profile at that path is replaced; any other existing file is refused. The CLI does not set `transport` values. Add them in the [web generator](https://nefarius.github.io/Vestigo/tunnel-profile/) or by hand.
 
 ## Invitation enrollment
 

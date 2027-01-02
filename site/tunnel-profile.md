@@ -26,10 +26,10 @@ Importing a profile limits Vestigo to localhost, requires an API token, and repl
 ```sh
 vestigo-relay node add lab-pc --profile-out lab-pc.vestigo-tunnel.json --generate-api-token
 vestigo-relay profile from-pairing pairing.txt --generate-api-token --out lab-pc.vestigo-tunnel.json
-vestigo-relay profile create --relay-url https://relay.example.com --node lab-pc --secret <agent-secret> --out lab-pc.vestigo-tunnel.json
+vestigo-relay profile create --relay-url https://relay.example.com --node lab-pc --secret-file agent-secret.txt --out lab-pc.vestigo-tunnel.json
 ```
 
-A secret passed with `--secret` is visible in the process list and can end up in your shell history. Prefer `--profile-out`, `profile from-pairing` with a file, or the generator above.
+`--secret`, `--api-token` and an inline pairing code are visible in process lists and can end up in shell history. Prefer `--profile-out`, `--secret-file`, `--api-token-file` and a pairing-code file.
 
 ## Profile format
 

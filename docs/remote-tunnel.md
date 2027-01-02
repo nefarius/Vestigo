@@ -28,10 +28,10 @@ Use `vestigo-relay` when you provision or rotate a node, or convert credentials 
 vestigo-relay node add lab-pc --profile-out lab-pc.vestigo-tunnel.json --generate-api-token
 vestigo-relay node rotate lab-pc --profile-out lab-pc.vestigo-tunnel.json
 vestigo-relay profile from-pairing pairing.txt --generate-api-token --out lab-pc.vestigo-tunnel.json
-vestigo-relay profile create --relay-url https://relay.example.com --node lab-pc --secret <agent-secret> --out lab-pc.vestigo-tunnel.json
+vestigo-relay profile create --relay-url https://relay.example.com --node lab-pc --secret-file agent-secret.txt --out lab-pc.vestigo-tunnel.json
 ```
 
-`--ca-cert`, `--api-token`, `--generate-api-token`, `--port` and `--public-origin` add the optional fields. The `profile` commands work offline. See the [relay CLI reference](../relay/Vestigo.Relay/README.md#tunnel-profiles).
+`--ca-cert`, `--api-token-file`, `--generate-api-token`, `--port` and `--public-origin` add the optional fields. The `profile` commands work offline. `--secret`, `--api-token` and an inline pairing code are visible in process lists and can end up in shell history. Prefer `--profile-out`, `--secret-file`, `--api-token-file` and a pairing-code file. See the [relay CLI reference](../relay/Vestigo.Relay/README.md#tunnel-profiles).
 
 The [tunnel profile generator](https://nefarius.github.io/Vestigo/tunnel-profile/) builds the same file in a browser. Paste a pairing code or `vestigo-relay node add` output, or open an existing profile, and then download the result. The generator validates input in the page, makes no network requests, and is also available as a [single offline HTML file](https://nefarius.github.io/Vestigo/tunnel-profile/offline.html). Use the generator when the profile needs custom `transport` values, which the CLI does not set.
 

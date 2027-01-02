@@ -1,4 +1,7 @@
 using System.Globalization;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Vestigo.Tunnel;
@@ -20,7 +23,7 @@ internal sealed class ProfileOptions
     public bool TryParse(string[] args, ref int index)
     {
         string flag = args[index];
-        if (flag is not ("--ca-cert" or "--api-token" or "--generate-api-token" or "--port" or "--public-origin"))
+        if (flag is not ("--ca-cert" or "--api-token" or "--api-token-file" or "--generate-api-token" or "--port" or "--public-origin"))
             return false;
         if (!_seen.Add(flag)) throw InvalidOptions();
         switch (flag)
@@ -31,6 +34,9 @@ internal sealed class ProfileOptions
                 break;
             case "--api-token" when _apiToken is null:
                 _apiToken = Value(args, ref index);
+                break;
+            case "--api-token-file" when _apiToken is null:
+                _apiToken = ProfileCommand.ReadCredential(Value(args, ref index), "API token");
                 break;
             case "--generate-api-token" when _apiToken is null:
                 _apiToken = TunnelProfile.GenerateApiToken();
@@ -45,7 +51,7 @@ internal sealed class ProfileOptions
                 _publicOrigin = Value(args, ref index);
                 break;
             default:
-                throw new RelayCommandException("Use either --api-token or --generate-api-token.");
+                throw new RelayCommandException("Use only one of --api-token, --api-token-file and --generate-api-token.");
         }
         return true;
     }
@@ -84,7 +90,7 @@ internal static class ProfileCommand
                 if (options.TryParse(args, ref i)) continue;
                 string flag = args[i];
                 bool known = flag == "--out" ||
-                    (create && flag is "--relay-url" or "--node" or "--secret" or "--mode" or "--relay-pin");
+                    (create && flag is "--relay-url" or "--node" or "--secret" or "--secret-file" or "--mode" or "--relay-pin");
                 if (!known || !values.TryAdd(flag, ProfileOptions.Value(args, ref i)))
                     throw ProfileOptions.InvalidOptions();
             }
@@ -95,8 +101,18 @@ internal static class ProfileCommand
             string mode = values.GetValueOrDefault("--mode", "e2ee");
             if (mode is not ("e2ee" or "direct"))
                 throw new RelayCommandException("--mode must be e2ee or direct.");
+            string Secret()
+            {
+                if (!values.TryGetValue("--secret-file", out string? file))
+                    return values.GetValueOrDefault("--secret") ??
+                        throw new RelayCommandException("--secret-file or --secret is required.");
+                if (values.ContainsKey("--secret"))
+                    throw new RelayCommandException("Use either --secret-file or --secret.");
+                return ReadCredential(file, "agent secret");
+            }
+
             TunnelProfile profile = create
-                ? options.Build(mode, Required("--relay-url"), Required("--node"), Required("--secret"),
+                ? options.Build(mode, Required("--relay-url"), Required("--node"), Secret(),
                     values.GetValueOrDefault("--relay-pin"))
                 : options.Build(ReadPairing(args[2]));
 
@@ -137,6 +153,19 @@ internal static class ProfileCommand
         {
             throw new RelayCommandException($"Cannot read the {what} file.");
         }
+    }
+
+    /// <summary>Reads one credential from a UTF-8 file, ignoring a BOM and one final line break.</summary>
+    public static string ReadCredential(string path, string what)
+    {
+        ReadOnlySpan<byte> bytes = ReadBounded(path, 4096, what);
+        if (bytes.StartsWith((ReadOnlySpan<byte>)[0xEF, 0xBB, 0xBF])) bytes = bytes[3..];
+        string text;
+        try { text = new UTF8Encoding(false, true).GetString(bytes); }
+        catch (DecoderFallbackException) { throw new RelayCommandException($"The {what} file must be UTF-8 text."); }
+        if (text.EndsWith("\r\n", StringComparison.Ordinal)) text = text[..^2];
+        else if (text.EndsWith('\n')) text = text[..^1];
+        return text.Length > 0 ? text : throw new RelayCommandException($"The {what} file is empty.");
     }
 
     private static byte[] ReadBounded(Stream stream, int limit, string what)
@@ -199,10 +228,31 @@ internal sealed class ProfileOutput : IDisposable
         _path = path;
         _replace = replace;
         _temporary = Path.Combine(Path.GetDirectoryName(path)!, $".vestigo-profile-{Guid.NewGuid():N}.tmp");
-        FileStreamOptions options = new() { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
-        if (!OperatingSystem.IsWindows())
-            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-        _stream = new FileStream(_temporary, options);
+        _stream = OperatingSystem.IsWindows()
+            ? CreatePrivate(_temporary)
+            : new FileStream(_temporary, new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None,
+                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+            });
+    }
+
+    /// <summary>Applies the access list at creation, so the file never inherits broader access.</summary>
+    [SupportedOSPlatform("windows")]
+    private static FileStream CreatePrivate(string path)
+    {
+        using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+        SecurityIdentifier user = identity.User ?? throw new UnauthorizedAccessException();
+        FileSecurity security = new();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        foreach (SecurityIdentifier sid in new[]
+        {
+            user, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null)
+        }.Distinct())
+            security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, AccessControlType.Allow));
+        return new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.Write, FileShare.None, 4096,
+            FileOptions.None, security);
     }
 
     public static byte[] Encode(TunnelProfile profile) => [.. profile.ToUtf8Json(), (byte)'\n'];
