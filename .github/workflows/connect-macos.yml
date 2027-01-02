@@ -21,7 +21,8 @@ permissions:
 jobs:
   build:
     runs-on: macos-latest
-    timeout-minutes: 10
+    # Longer than the 12-minute limit in optional-macos-connect.sh, so that script gives up first.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -52,6 +53,7 @@ jobs:
     needs: build
     if: inputs.attach_to_release && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

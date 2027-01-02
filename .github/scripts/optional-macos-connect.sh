@@ -13,9 +13,18 @@ poll=${POLL_SECONDS:-15}
 api="repos/${GITHUB_REPOSITORY}/actions"
 request="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 run_id=""
+dispatched=false
 finished=false
 
+find_run() {
+  run_id=$(gh api "$api/workflows/$workflow/runs?event=workflow_dispatch&per_page=30" \
+    --jq ".workflow_runs[] | select(.display_title == \"vestigo-connect macOS $request\") | .id" | head -n 1) || run_id=""
+}
+
 cancel_run() {
+  if [ -z "$run_id" ] && [ "$dispatched" = true ]; then
+    find_run
+  fi
   if [ -n "$run_id" ] && [ "$finished" = false ]; then
     finished=true
     gh api -X POST "$api/runs/$run_id/cancel" --silent || true
@@ -44,14 +53,17 @@ pause() {
   wait $! || true
 }
 
-if ! gh api -X POST "$api/workflows/$workflow/dispatches" \
-  -f ref="$GITHUB_REF_NAME" -f "inputs[request_id]=$request" --silent; then
+if ! dispatch=$(gh api -X POST "$api/workflows/$workflow/dispatches" -H 'X-GitHub-Api-Version: 2022-11-28' \
+  -f ref="$GITHUB_REF_NAME" -f "inputs[request_id]=$request" -F return_run_details=true); then
   skip "Could not start $workflow."
 fi
+dispatched=true
+run_id=$(jq -r '.workflow_run_id // empty' <<<"$dispatch" 2>/dev/null) || run_id=""
 
+# Fall back to finding the run by its title when the dispatch response has no run ID.
 for _ in $(seq 1 12); do
-  run_id=$(gh api "$api/workflows/$workflow/runs?event=workflow_dispatch&per_page=30" \
-    --jq ".workflow_runs[] | select(.display_title == \"vestigo-connect macOS $request\") | .id" | head -n 1) || run_id=""
+  [ -n "$run_id" ] && break
+  find_run
   [ -n "$run_id" ] && break
   pause
 done
