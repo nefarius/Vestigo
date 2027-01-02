@@ -4,6 +4,7 @@
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <OutputType>Exe</OutputType>
     <RootNamespace>Vestigo.Server.Tests</RootNamespace>
+    <DefineConstants>$(DefineConstants);VESTIGO_INSTALLER_LOGIC</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
@@ -29,6 +30,7 @@
   <ItemGroup>
     <!-- Pure installer logic, shared with the net48 custom action assembly. -->
     <Compile Include="..\..\installer\Vestigo.Installer.Actions\Logic\*.cs" LinkBase="InstallerLogic" />
+    <Compile Include="..\..\tunnel\Vestigo.Tunnel\TunnelProfileReader.cs" Link="InstallerLogic\TunnelProfileReader.cs" />
     <Compile Include="..\..\installer\ListenPage.cs" LinkBase="InstallerLogic" />
   </ItemGroup>
 

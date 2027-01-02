@@ -93,10 +93,21 @@ All deployment-time settings are passed as public `msiexec` properties. Invalid 
 
 ### Remote tunnel properties
 
-For off-site hosts using the [outbound tunnel](remote-tunnel.md), select `VESTIGO_LISTEN_MODE=localhost` and `VESTIGO_AUTH_MODE=token`. Keep `VESTIGO_TLS_MODE=off` if the direct loopback listener should stay HTTP; this does not disable tunnel TLS. Issue separate relay credentials and an API token for each host. Set the relay up before enrolling the fleet.
+For off-site hosts using the [outbound tunnel](remote-tunnel.md), prefer one [tunnel profile](remote-tunnel.md#tunnel-profiles) per host in `VESTIGO_TUNNEL_PROFILE`. Issue separate relay credentials and an API token for each host, and set the relay up before enrolling the fleet.
+
+```powershell
+msiexec.exe /i ".\Vestigo.msi" /qn VESTIGO_TUNNEL_PROFILE="C:\Secure\lab-pc.vestigo-tunnel.json"
+```
+
+A profile selects `127.0.0.1` and token authentication by itself and replaces all saved tunnel settings. Without `apiToken`, setup uses `VESTIGO_API_TOKEN`, the saved token, or a generated one. Without `listenPort`, it uses `VESTIGO_PORT` or the saved or default port. Local TLS is off on a fresh install and kept on repair or upgrade unless a silent install sets `VESTIGO_TLS_*` properties. Setup refuses a profile combined with any other `VESTIGO_TUNNEL_*` property, and a silent install also refuses `VESTIGO_LISTEN_MODE=any`, `VESTIGO_AUTH_MODE=none`, or a `VESTIGO_PORT` or `VESTIGO_API_TOKEN` that differs from the profile.
+
+Silent setup reads the profile elevated. The file must be on a fixed local drive without reparse points, owned by and accessible only to `SYSTEM` and `Administrators`. Its directory and parents must also be owned by `SYSTEM`, `Administrators` or `TrustedInstaller` and must not let other users replace the path. Remove the staged file after setup.
+
+The per-field properties below remain supported for silent installs. With them, select `VESTIGO_LISTEN_MODE=localhost` and `VESTIGO_AUTH_MODE=token`. Keep `VESTIGO_TLS_MODE=off` if the direct loopback listener should stay HTTP; this does not disable tunnel TLS.
 
 | Property | Behavior |
 | --- | --- |
+| `VESTIGO_TUNNEL_PROFILE` | Absolute path to a protected tunnel profile (`.json`, at most 1.25 MiB). Supplies the tunnel settings and optionally the API token and port. |
 | `VESTIGO_TUNNEL_MODE` | `off`, `e2ee`, `direct`, or `keep`; fresh setup defaults to `off` and unmodified repair/upgrade keeps the saved tunnel. |
 | `VESTIGO_TUNNEL_PAIRING_CODE`, `VESTIGO_TUNNEL_PAIRING_CODE_FILE` | Use one source: the code itself or an absolute path to a protected file containing it. Do not combine with the explicit mode or individual tunnel settings. |
 | `VESTIGO_TUNNEL_RELAY_URL`, `VESTIGO_TUNNEL_NODE_ID` | HTTPS relay origin and lowercase node ID for manual configuration. |
@@ -105,7 +116,7 @@ For off-site hosts using the [outbound tunnel](remote-tunnel.md), select `VESTIG
 | `VESTIGO_TUNNEL_PUBLIC_ORIGIN` | Optional HTTPS origin override for Direct HTTPS links. |
 | `VESTIGO_TUNNEL_RECONNECT_MIN_DELAY`, `VESTIGO_TUNNEL_RECONNECT_MAX_DELAY`, `VESTIGO_TUNNEL_HEARTBEAT_INTERVAL`, `VESTIGO_TUNNEL_CONNECT_TIMEOUT`, `VESTIGO_TUNNEL_MAX_CONCURRENT_STREAMS` | Optional connection tuning: durations use `[d.]hh:mm:ss`. Reconnect delays must be positive and at most one hour, with minimum no greater than maximum. Heartbeat: 1 second to 5 minutes. Connect timeout: positive and at most 10 minutes. Stream limit: integer from 1 to 256. |
 
-Example (protect the staged code file and remove it after setup):
+Pairing-code example (protect the staged code file and remove it after setup):
 
 ```powershell
 msiexec.exe /i ".\Vestigo.msi" /qn VESTIGO_LISTEN_MODE=localhost VESTIGO_AUTH_MODE=token VESTIGO_TUNNEL_PAIRING_CODE_FILE="C:\Secure\vestigo-pairing.txt"
@@ -115,9 +126,9 @@ msiexec.exe /i ".\Vestigo.msi" /qn VESTIGO_LISTEN_MODE=localhost VESTIGO_AUTH_MO
 
 `VESTIGO_API_TOKEN` and `VESTIGO_TLS_CERT_PASSWORD` are marked `Hidden` (`MsiHiddenProperties`), so Windows Installer omits them from MSI logs. However, **process-creation auditing (Security Event ID 4688 with command-line logging), PowerShell Script Block Logging (Event ID 4104), EDR telemetry, and deployment-tool job logs can still record the `msiexec` command line.**
 
-`VESTIGO_TUNNEL_PAIRING_CODE` and `VESTIGO_TUNNEL_SECRET` are also marked `Hidden` and have the same command-line exposure. Prefer their protected file-based alternatives for unattended enrollment. Store the pairing code in a protected UTF-8 file; it is setup input, while an agent-secret file configured as the runtime source must remain accessible to Vestigo.
+`VESTIGO_TUNNEL_PAIRING_CODE` and `VESTIGO_TUNNEL_SECRET` are also marked `Hidden` and have the same command-line exposure. Prefer `VESTIGO_TUNNEL_PROFILE` or their protected file-based alternatives for unattended enrollment. Store the pairing code in a protected UTF-8 file; it is setup input, while an agent-secret file configured as the runtime source must remain accessible to Vestigo.
 
-These are unattended properties. The full [setup wizard](windows-service.md#remote-tunnel) can import files readable by the installing user without changing the source ACL. Wizard imports require a fixed local drive, no links or other reparse points in the path, and the format and size limits listed in the wizard guide. Unlike the wizard, silent setup keeps the configured runtime file paths and requires a protected source for a pairing-code file.
+The full [setup wizard](windows-service.md#remote-tunnel) accepts only `VESTIGO_TUNNEL_PROFILE`, or `VESTIGO_TUNNEL_MODE=off` or `keep`. It reads the profile as the installing user, so an ordinary file on a fixed local drive without reparse points works, and it does not change the source ACL. Use `/qn` for the other tunnel properties. Silent setup keeps the runtime file paths given in `VESTIGO_TUNNEL_SECRET_FILE` and `VESTIGO_TUNNEL_RELAY_CA_CERT_PATH` and requires a protected source for a profile or pairing-code file.
 
 To avoid putting secrets on command lines across a fleet:
 

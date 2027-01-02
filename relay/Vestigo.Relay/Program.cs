@@ -15,6 +15,9 @@ internal static class Program
             return 0;
         }
 
+        if (args is ["profile", ..])
+            return ProfileCommand.Run(args);
+
         bool command = args.Length > 0 && args[0] is "node" or "invite";
         string[] hostArgs = command ? [] : args is ["serve", ..] ? args[1..] : args;
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder(hostArgs);

@@ -27,7 +27,7 @@ A remote agent uses Vestigo to convert WPP traces, capture ETW, move files, and 
 
 By default, the MSI listens on `[::]:5098` (dual-stack IPv4 and IPv6) over plain HTTP with a generated token — suitable for trusted internal networks or VPNs, with HTTPS (`Vestigo:Tls`) available when transport encryption is needed. Loopback still works on the same machine. `/health` is always anonymous. Binding beyond loopback without tokens logs a startup warning. File-transfer tools return short-lived `/files` URLs, and `take_screenshot` with `share: true` returns its own preview URL. Endpoint and ticket details are in [server/README.md](server/README.md). Listen modes, the firewall rule, and silent install are in [Windows service](docs/windows-service.md), and fleet rollout guides (WinRM, Intune, SCCM, Ansible, GPO, and golden images) are in [Automated and multi-machine deployment](docs/deployment.md).
 
-For an off-site PC that cannot accept inbound connections, see the [outbound tunnel guide](docs/remote-tunnel.md). Use a self-hosted relay or an invitation from a relay operator.
+For an off-site PC that cannot accept inbound connections, see the [outbound tunnel guide](docs/remote-tunnel.md). Use a self-hosted relay or an invitation from a relay operator, and set up the PC with a single [tunnel profile](docs/remote-tunnel.md#tunnel-profiles).
 
 ## Features
 

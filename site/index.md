@@ -24,7 +24,7 @@ The client speaks MCP directly over Streamable HTTP at `http://<host>:5098/mcp` 
 
 A fresh MSI install applies the preferred defaults: it binds every interface (`::`), keeps plain HTTP (no TLS), and writes a generated bearer token. An MSI upgrade or repair keeps the saved API tokens, listen address and port, and reconciles the inbound firewall rule `Vestigo MCP Server`, even when the wizard runs unelevated and cannot read the settings file. `dotnet run` from the repository uses loopback and no tokens until you add some.
 
-For off-site PCs without inbound connectivity, the opt-in [remote tunnel](https://github.com/nefarius/Vestigo/blob/master/docs/remote-tunnel.md) uses outbound secure WebSockets to a self-hosted relay or a relay that has invited you. Keep the Windows listener on loopback and require an API token; the settings page remains local.
+For off-site PCs without inbound connectivity, the opt-in [remote tunnel](https://github.com/nefarius/Vestigo/blob/master/docs/remote-tunnel.md) uses outbound secure WebSockets to a self-hosted relay or a relay that has invited you. Keep the Windows listener on loopback and require an API token; the settings page remains local. Set it up with one file from the [tunnel profile generator](tunnel-profile.md).
 
 ## Machine state and diagnostics
 

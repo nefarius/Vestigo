@@ -3,7 +3,9 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
@@ -13,7 +15,7 @@ using Vestigo.Tunnel;
 if (args.Length != 1)
     throw new ArgumentException("Supply the path to the published vestigo-relay executable or vestigo-relay.dll.");
 
-using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(45));
+using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(75));
 CancellationToken ct = deadline.Token;
 string executable = Path.GetFullPath(args[0]);
 string registry = Path.Combine(Path.GetTempPath(), "vestigo-relay-" + Guid.NewGuid().ToString("N"), "nodes.json");
@@ -269,6 +271,105 @@ finally
     await StopAsync(relay, serverOutput, serverErrors);
 }
 
+await CheckProfiles();
+
+async Task CheckProfiles()
+{
+    string caFile = Path.Combine(directory, "relay-ca.der");
+    string profileFile = Path.Combine(directory, "profile.json");
+    await File.WriteAllBytesAsync(caFile, tlsCertificate.RawData, ct);
+    TunnelProfile ReadProfile() => TunnelProfile.Parse(File.ReadAllBytes(profileFile));
+    async Task Refused(params string[] command)
+    {
+        var result = await Run(command);
+        Check(result.ExitCode == 1 && result.Output.Length == 0 && result.Error.Length > 0,
+            $"Relay command '{command[0]} {command[1]}' was not refused cleanly.");
+    }
+
+    await Refused("node", "add", "profile-node", "--generate-api-token");
+    await Refused("node", "add", "profile-node", "--profile-out", profileFile, "--public-origin", "https://public.example.test");
+    await Refused("node", "add", "profile-node", "--profile-out", registry);
+    await Refused("node", "add", "profile-node", "--profile-out", profileFile, "--ca-cert", certificateFile);
+    Check(!File.Exists(profileFile) && !(await File.ReadAllTextAsync(registry, ct)).Contains("profile-node"),
+        "A refused profile left a file or a registered node.");
+
+    using JsonDocument issued = await Command("node", "add", "profile-node", "--profile-out", profileFile,
+        "--ca-cert", caFile, "--generate-api-token", "--port", "6042");
+    TunnelPairingCode code = Pairing(issued);
+    TunnelProfile written = ReadProfile();
+    byte[] raw = await File.ReadAllBytesAsync(profileFile, ct);
+    Check(raw[0] == (byte)'{', "Profile does not start with UTF-8 JSON.");
+    Check(written.AgentSecret == code.AgentSecret && written.NodeId == "profile-node" &&
+        written.Mode == TunnelProfile.EndToEndTls && written.RelayUrl == code.RelayUrl &&
+        written.RelaySpkiPin == code.RelaySpkiPin && written.ListenPort == 6042 &&
+        written.ApiToken is { Length: 43 } && written.DecodeRelayCaDer()!.AsSpan().SequenceEqual(tlsCertificate.RawData),
+        "node add --profile-out wrote an unexpected profile.");
+    Check(!Encoding.UTF8.GetString(raw).Contains(issued.RootElement.GetProperty("clientSecret").GetString()!),
+        "Profile contains the relay client secret.");
+    if (!OperatingSystem.IsWindows())
+        Check(File.GetUnixFileMode(profileFile) == (UnixFileMode.UserRead | UnixFileMode.UserWrite),
+            "Profile file is not owner-only.");
+    else
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var security = new FileInfo(profileFile).GetAccessControl();
+        var allowed = new[] { identity.User!.Value, "S-1-5-18", "S-1-5-32-544" };
+        var rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
+        Check(security.AreAccessRulesProtected && rules.Length > 0, "Profile file ACL is inherited or empty.");
+        foreach (var rule in rules)
+            Check(Array.IndexOf(allowed, rule.IdentityReference.Value) >= 0, "Profile file ACL is too broad.");
+    }
+
+    using JsonDocument rotated = await Command("node", "rotate", "profile-node", "--profile-out", profileFile,
+        "--api-token", written.ApiToken!);
+    TunnelProfile replaced = ReadProfile();
+    Check(replaced.AgentSecret == Pairing(rotated).AgentSecret && replaced.ApiToken == written.ApiToken &&
+        replaced.RelayCaCertPem is null, "node rotate --profile-out did not replace the profile.");
+
+    string pin = "sha256:" + Convert.ToBase64String(new byte[32]);
+    var created = await Run("profile", "create", "--relay-url", "https://relay.example.test", "--node", "made-node",
+        "--secret", code.AgentSecret, "--mode", "direct", "--relay-pin", pin,
+        "--public-origin", "https://public.example.test", "--port", "7000");
+    Check(created.ExitCode == 0, $"profile create failed: {created.Error}");
+    TunnelProfile manual = TunnelProfile.Parse(created.Output);
+    Check(manual.Mode == TunnelProfile.DirectHttps && manual.RelaySpkiPin == pin && manual.ListenPort == 7000 &&
+        manual.PublicOrigin == "https://public.example.test" && manual.ApiToken is null,
+        "profile create produced an unexpected profile.");
+    string secretFile = Path.Combine(directory, "secret.txt");
+    string tokenFile = Path.Combine(directory, "token.txt");
+    await File.WriteAllTextAsync(secretFile, code.AgentSecret + "\r\n", new UTF8Encoding(true), ct);
+    await File.WriteAllTextAsync(tokenFile, written.ApiToken + "\n", ct);
+    string[] target = ["profile", "create", "--relay-url", "https://relay.example.test", "--node", "made-node"];
+    using (JsonDocument fromFiles = await Command([.. target, "--secret-file", secretFile, "--api-token-file", tokenFile]))
+    {
+        TunnelProfile filed = TunnelProfile.Parse(fromFiles.RootElement.GetRawText());
+        Check(filed.AgentSecret == code.AgentSecret && filed.ApiToken == written.ApiToken,
+            "profile create did not read credentials from files.");
+    }
+    await Refused([.. target, "--secret-file", secretFile, "--secret", code.AgentSecret]);
+    await Refused([.. target, "--secret-file", secretFile, "--api-token-file", tokenFile, "--generate-api-token"]);
+    await Refused([.. target, "--secret-file", secretFile + ".missing"]);
+    await File.WriteAllTextAsync(secretFile, "", ct);
+    await Refused([.. target, "--secret-file", secretFile]);
+    await Refused("profile", "create", "--relay-url", "https://relay.example.test");
+    await Refused("profile", "create", "--relay-url", "http://relay.example.test", "--node", "made-node", "--secret", code.AgentSecret);
+    await Refused("profile", "from-pairing", code.Encode(), "--api-token", written.ApiToken!, "--generate-api-token");
+
+    var inline = await Run("profile", "from-pairing", code.Encode());
+    Check(inline.ExitCode == 0 && TunnelProfile.Parse(inline.Output).AgentSecret == code.AgentSecret,
+        "profile from-pairing rejected an inline code.");
+    string saved = Path.Combine(directory, "issued.json");
+    await File.WriteAllTextAsync(saved, issued.RootElement.GetRawText(), ct);
+    string pemFile = Path.Combine(directory, "relay-ca.pem");
+    await File.WriteAllTextAsync(pemFile, tlsCertificate.ExportCertificatePem(), ct);
+    (await Command("profile", "from-pairing", saved, "--ca-cert", pemFile, "--out", profileFile)).Dispose();
+    TunnelProfile imported = ReadProfile();
+    Check(imported.AgentSecret == code.AgentSecret &&
+        imported.DecodeRelayCaDer()!.AsSpan().SequenceEqual(tlsCertificate.RawData),
+        "profile from-pairing did not read saved issuance output.");
+    Check(Directory.GetFiles(directory, ".vestigo-profile-*").Length == 0, "Profile output left a temporary file.");
+}
+
 async Task ReplaceRegistry(string content)
 {
     string replacement = registry + ".smoke-tmp";
@@ -293,6 +394,8 @@ Process Start(params string[] commands)
     info.Environment["Relay__DirectMaxRequestBodyBytes"] = (1024 * 1024).ToString();
     info.Environment["Relay__DirectResponseHeadersTimeoutSeconds"] = "3";
     info.Environment["Relay__DirectBodyIdleTimeoutSeconds"] = "2";
+    if (commands is ["profile", ..])
+        info.Environment["Relay__MaxNodes"] = "invalid"; // Offline commands must not read relay settings.
     if (commands is ["serve", ..])
     {
         info.Environment["ASPNETCORE_Kestrel__Certificates__Default__Path"] = certificateFile;

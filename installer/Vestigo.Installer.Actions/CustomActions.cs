@@ -7,7 +7,6 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
-using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -48,7 +47,6 @@ namespace Vestigo.Installer.Actions
 
         private const string CompanyFolder = "Nefarius Software Solutions";
         private const string ProductFolder = "Vestigo";
-        private const int MaxRelayCaBytes = 1024 * 1024;
 
         [CustomAction]
         public static ActionResult VestigoBrowseFile(Session session)
@@ -138,24 +136,29 @@ namespace Vestigo.Installer.Actions
         public static ActionResult VestigoCaptureTunnelFiles(Session session)
         {
             var properties = new SessionProperties(session);
-            foreach (string property in SettingsHandoff.TunnelFileInputs)
-                session[SettingsHandoff.FileSnapshotProperty(property)] = string.Empty;
+            SettingsHandoff.StoreProfileSnapshot(properties, null);
+            session[ErrorProperty] = string.Empty;
+            if (!SettingsHandoff.TunnelRequiresAccess(properties)) return ActionResult.Success;
 
-            foreach (string property in SettingsHandoff.TunnelFileInputs)
+            // Explorer's "Copy as path" wraps the path in quotes.
+            string path = session[TunnelSettings.Profile].Trim().Trim('"').Trim();
+            if (path.Length == 0)
             {
-                string path = SettingsHandoff.TunnelInput(properties, property).Trim();
-                if (path.Length == 0 || path == "-") continue;
-                try
-                {
-                    byte[] bytes = CaptureTunnelFile(property, path);
-                    session[SettingsHandoff.FileSnapshotProperty(property)] = Convert.ToBase64String(bytes);
-                }
-                catch (Exception ex) when (IsFileInputError(ex))
-                {
-                    session[ErrorProperty] = "Cannot import the selected tunnel file (" + property +
-                        "). Choose a readable file of the correct type on a fixed local drive, with no links.";
-                    break;
-                }
+                session[ErrorProperty] = "Choose a tunnel profile (.json) file.";
+                return ActionResult.Success;
+            }
+            try
+            {
+                SettingsHandoff.StoreProfileSnapshot(properties, CaptureTunnelProfile(path));
+                session[TunnelSettings.Profile] = path;
+            }
+            catch (ArgumentException ex)
+            {
+                session[ErrorProperty] = ex.Message;
+            }
+            catch (Exception ex) when (IsFileInputError(ex))
+            {
+                session[ErrorProperty] = "Cannot read the tunnel profile. Choose a readable .json file of at most 1.25 MiB on a fixed local drive, with no links.";
             }
             return ActionResult.Success;
         }
@@ -164,10 +167,11 @@ namespace Vestigo.Installer.Actions
             ex is IOException or UnauthorizedAccessException or ArgumentException or FormatException or
                 NotSupportedException or System.Security.SecurityException;
 
-        private static byte[] CaptureTunnelFile(string property, string path)
+        private static TunnelProfile CaptureTunnelProfile(string path)
         {
-            FileInfo file = LocalTunnelFile(path);
-            int limit = TunnelFileLimit(property);
+            FileInfo file;
+            try { file = LocalTunnelFile(path); }
+            catch (ArgumentException) { throw new IOException(); }
             using (FileStream stream = file.Open(FileMode.Open, FileAccess.Read, FileShare.Read))
             using (BinaryReader reader = new BinaryReader(stream))
             {
@@ -181,47 +185,11 @@ namespace Vestigo.Installer.Actions
                     throw new IOException("The opened file does not match the selected local path.");
                 LocalTunnelFile(file.FullName);
 
-                byte[] bytes = reader.ReadBytes(limit + 1);
-                if (bytes.Length == 0 || bytes.Length > limit) throw new IOException();
-                if (property == TunnelSettings.SecretFile)
-                {
-                    // Store the normalized credential, with no BOM or trailing newline.
-                    string secret = DecodeTunnelText(bytes).TrimEnd('\r', '\n');
-                    if (!TunnelSettings.ValidSecret(secret)) throw new FormatException();
-                    return Encoding.ASCII.GetBytes(secret);
-                }
-                if (property == TunnelSettings.PairingCodeFile)
-                    TunnelSettings.ValidatePairingCode(DecodeTunnelText(bytes).Trim());
-                if (property == TunnelSettings.RelayCaCertPath)
-                    return ReadRelayCaCertificate(bytes);
-                return bytes;
+                if (stream.Length > TunnelProfile.MaxBytes) throw new IOException();
+                byte[] bytes = reader.ReadBytes(TunnelProfile.MaxBytes + 1);
+                if (bytes.Length > TunnelProfile.MaxBytes) throw new IOException();
+                return TunnelProfile.Parse(bytes);
             }
-        }
-
-        private static byte[] ReadRelayCaCertificate(byte[] bytes)
-        {
-            try
-            {
-                // Restrict input to a public certificate before constructing X509Certificate2:
-                // the net48 constructor also accepts containers that may carry private keys.
-                if (X509Certificate2.GetCertContentType(bytes) != X509ContentType.Cert)
-                    throw new FormatException("Select an X.509 certificate in PEM or DER format.");
-                using (var certificate = new X509Certificate2(bytes))
-                    return certificate.RawData;
-            }
-            catch (global::System.Security.Cryptography.CryptographicException)
-            {
-                throw new FormatException("Select an X.509 certificate in PEM or DER format.");
-            }
-        }
-
-        private static int TunnelFileLimit(string property) => property == TunnelSettings.RelayCaCertPath
-            ? MaxRelayCaBytes : property == TunnelSettings.PairingCodeFile ? 8195 : 261;
-
-        private static string DecodeTunnelText(byte[] bytes)
-        {
-            try { return new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'); }
-            catch (DecoderFallbackException) { throw new FormatException("Tunnel credential files must be UTF-8."); }
         }
 
         private static FileInfo LocalTunnelFile(string path)
@@ -313,6 +281,12 @@ namespace Vestigo.Installer.Actions
                 SettingsFileRead file = ReadSettingsFile();
                 bool isUpgrade = IsUpgrade(session);
                 SessionProperties properties = new SessionProperties(session);
+                // The full wizard only imports profiles and would otherwise discard these choices.
+                string legacyMode = session[TunnelSettings.Mode].Trim().ToLowerInvariant();
+                if (session["UILevel"] == "5" && !IsInstalled(session) && TunnelSettings.HasLegacyInput(name =>
+                        name == TunnelSettings.Mode && (legacyMode == TunnelSettings.Off || legacyMode == TunnelSettings.Keep)
+                            ? string.Empty : session[name]))
+                    throw new ArgumentException("Per-field VESTIGO_TUNNEL_* properties and pairing codes need a silent install (/qn). In the wizard, use VESTIGO_TUNNEL_PROFILE.");
                 SettingsHandoff.Load(
                     properties,
                     file.State == SettingsFileState.Protected ? null : file.Json,
@@ -454,7 +428,9 @@ namespace Vestigo.Installer.Actions
                 string current = File.Exists(path) ? File.ReadAllText(path, Encoding.UTF8) : null;
                 ExistingSettings existing = ListenSettings.ReadExisting(current);
                 IDictionary<string, string> handoff = ReadActionData(data);
-                ResolvedSettings resolved = SettingsHandoff.ResolveWrite(handoff, existing);
+                TunnelProfile profile = SettingsHandoff.ReadProfileWrite(handoff, ReadProtectedProfile);
+                ResolvedSettings resolved = profile == null ? SettingsHandoff.ResolveWrite(handoff, existing) :
+                    SettingsHandoff.ResolveProfileWrite(handoff, existing, profile);
                 IDictionary<string, bool> modules = ModuleSelection.Parse(data["Modules"]);
                 ResolvedRootSettings roots = RootSettings.Resolve(
                     data["RootsMode"],
@@ -463,28 +439,16 @@ namespace Vestigo.Installer.Actions
                     accessIsExplicit: data["RootsAccessExplicit"] == "1");
                 ResolvedTlsSettings tls = SettingsHandoff.ResolveTlsWrite(handoff, TlsSettings.ReadExisting(current));
                 JsonObject savedTunnel = TunnelSettings.ReadExisting(current);
-                bool wizardFiles = handoff[SettingsHandoff.DataTunnelWizardFiles] == "1";
-                JsonObject tunnel = SettingsHandoff.ResolveTunnelWrite(handoff, savedTunnel, resolved,
-                    wizardFiles
-                        ? _ => DecodeTunnelText(ReadSnapshot(handoff, TunnelSettings.PairingCodeFile)).Trim()
-                        : (Func<string, string>)ReadProtectedPairingCode);
                 string tunnelDirectory = Path.Combine(Path.GetDirectoryName(path), "tunnel");
-                if (wizardFiles)
-                {
-                    SettingsHandoff.ImportWizardTunnelFiles(tunnel, property =>
+                JsonObject tunnel = profile == null
+                    ? SettingsHandoff.ResolveTunnelWrite(handoff, savedTunnel, resolved, ReadProtectedPairingCode)
+                    : SettingsHandoff.ResolveProfileTunnelWrite(profile, resolved, der =>
                     {
-                        byte[] bytes = ReadSnapshot(handoff, property);
-                        bool secret = property == TunnelSettings.SecretFile;
-                        if (secret && !TunnelSettings.ValidSecret(DecodeTunnelText(bytes)))
-                            throw new ArgumentException("The selected file does not contain a valid relay agent secret.");
-                        string name = (secret ? "agent-" : "relay-ca-") + Guid.NewGuid().ToString("N") +
-                            (secret ? ".txt" : ".cer");
-                        string destination = Path.Combine(tunnelDirectory, name);
+                        string destination = Path.Combine(tunnelDirectory, "relay-ca-" + Guid.NewGuid().ToString("N") + ".cer");
                         imported.Add(destination);
-                        WriteSecureFile(destination, bytes);
+                        WriteSecureFile(destination, der);
                         return destination;
                     });
-                }
 
                 string merged;
                 try
@@ -540,31 +504,13 @@ namespace Vestigo.Installer.Actions
             }
         }
 
-        private static byte[] ReadSnapshot(IDictionary<string, string> data, string property)
-        {
-            string value = data[SettingsHandoff.FileSnapshotProperty(property)];
-            int limit = TunnelFileLimit(property);
-            if (value.Length == 0 || value.Length > ((limit + 2) / 3) * 4)
-                throw new ArgumentException("Re-select the tunnel file in the wizard before installing.");
-            try
-            {
-                byte[] bytes = Convert.FromBase64String(value);
-                if (bytes.Length == 0 || bytes.Length > limit) throw new FormatException();
-                return bytes;
-            }
-            catch (FormatException)
-            {
-                throw new ArgumentException("Re-select the tunnel file in the wizard before installing.");
-            }
-        }
-
         private static void RemoveReplacedTunnelFiles(JsonObject saved, JsonObject patch, string directory)
         {
             if (saved == null) return;
             foreach (string key in new[] { "AgentSecretFile", "RelayCaCertPath" })
             {
                 if (!patch.TryGetPropertyValue(key, out JsonNode replacement)) continue;
-                string old = TunnelSettings.ReadPrefill(saved, key);
+                string old = TunnelSettings.ReadSaved(saved, key);
                 if (old == null || string.Equals(old, replacement.StringValue(), StringComparison.OrdinalIgnoreCase))
                     continue;
                 string stem = key == "AgentSecretFile" ? "agent-" : "relay-ca-";
@@ -589,45 +535,14 @@ namespace Vestigo.Installer.Actions
         {
             try
             {
-                string fullPath = Path.GetFullPath(path);
-                if (fullPath.StartsWith(@"\\", StringComparison.Ordinal) || fullPath.IndexOf(':', 2) >= 0 ||
-                    new DriveInfo(Path.GetPathRoot(fullPath)).DriveType != DriveType.Fixed)
-                    throw new IOException();
-
-                SecurityIdentifier system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-                SecurityIdentifier administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-                FileInfo file = new FileInfo(fullPath);
-                var parents = new Stack<DirectoryInfo>();
-                for (DirectoryInfo parent = file.Directory; parent != null; parent = parent.Parent)
-                    parents.Push(parent);
-                // Check top-down before descending through each directory.
-                while (parents.Count != 0)
+                using (FileStream stream = OpenProtectedTunnelFile(path, 8195))
+                // Bound the read even when the file is concurrently modified. The parser sees only one code.
+                using (StreamReader reader = new StreamReader(stream, new UTF8Encoding(false, true), false))
                 {
-                    DirectoryInfo parent = parents.Pop();
-                    if ((parent.Attributes & System.IO.FileAttributes.ReparsePoint) != 0 ||
-                        !IsTrustedPairingDirectory(parent.GetAccessControl(), parents.Count == 0))
-                        throw new IOException();
-                }
-                if ((file.Attributes & (System.IO.FileAttributes.ReparsePoint | System.IO.FileAttributes.Directory)) != 0)
-                    throw new IOException();
-
-                using (FileStream stream = file.Open(FileMode.Open, FileAccess.Read, FileShare.Read))
-                {
-                    FileSecurity security = stream.GetAccessControl();
-                    if (!IsTrustedOwner(security, system, administrators) || !HasDiscretionaryAcl(security) || stream.Length > 8195 ||
-                        security.GetAccessRules(true, true, typeof(SecurityIdentifier)).OfType<FileSystemAccessRule>()
-                            .Any(rule => rule.AccessControlType == AccessControlType.Allow &&
-                                         !rule.IdentityReference.Equals(system) && !rule.IdentityReference.Equals(administrators)))
-                        throw new IOException();
-
-                    // Bound the read even when the file is concurrently modified. The parser sees only one code.
-                    using (StreamReader reader = new StreamReader(stream, new UTF8Encoding(false, true), false))
-                    {
-                        char[] buffer = new char[8193];
-                        int count = reader.ReadBlock(buffer, 0, buffer.Length);
-                        if (count == buffer.Length) throw new IOException();
-                        return new string(buffer, 0, count).Trim().TrimStart('\uFEFF');
-                    }
+                    char[] buffer = new char[8193];
+                    int count = reader.ReadBlock(buffer, 0, buffer.Length);
+                    if (count == buffer.Length) throw new IOException();
+                    return new string(buffer, 0, count).Trim().TrimStart('\uFEFF');
                 }
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
@@ -635,6 +550,70 @@ namespace Vestigo.Installer.Actions
             {
                 throw new ArgumentException("Cannot read the tunnel pairing-code file. Use a local UTF-8 file owned by and accessible only to Administrators and SYSTEM, in a directory path protected from untrusted changes.");
             }
+        }
+
+        private static byte[] ReadProtectedProfile(string path)
+        {
+            try
+            {
+                using (FileStream stream = OpenProtectedTunnelFile(path, TunnelProfile.MaxBytes))
+                using (BinaryReader reader = new BinaryReader(stream))
+                {
+                    byte[] bytes = reader.ReadBytes(TunnelProfile.MaxBytes + 1);
+                    if (bytes.Length > TunnelProfile.MaxBytes) throw new IOException();
+                    return bytes;
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                ex is ArgumentException || ex is NotSupportedException || ex is System.Security.SecurityException)
+            {
+                throw new ArgumentException("Cannot read the tunnel profile. Use a local file of at most 1.25 MiB owned by and accessible only to Administrators and SYSTEM, in a directory path protected from untrusted changes.");
+            }
+        }
+
+        private static FileStream OpenProtectedTunnelFile(string path, int limit)
+        {
+            string fullPath = Path.GetFullPath(path);
+            if (fullPath.StartsWith(@"\\", StringComparison.Ordinal) || fullPath.IndexOf(':', 2) >= 0 ||
+                new DriveInfo(Path.GetPathRoot(fullPath)).DriveType != DriveType.Fixed)
+                throw new IOException();
+
+            FileInfo file = new FileInfo(fullPath);
+            var parents = new Stack<DirectoryInfo>();
+            for (DirectoryInfo parent = file.Directory; parent != null; parent = parent.Parent)
+                parents.Push(parent);
+            // Check top-down before descending through each directory.
+            while (parents.Count != 0)
+            {
+                DirectoryInfo parent = parents.Pop();
+                if ((parent.Attributes & System.IO.FileAttributes.ReparsePoint) != 0 ||
+                    !IsTrustedPairingDirectory(parent.GetAccessControl(), parents.Count == 0))
+                    throw new IOException();
+            }
+            if ((file.Attributes & (System.IO.FileAttributes.ReparsePoint | System.IO.FileAttributes.Directory)) != 0)
+                throw new IOException();
+
+            FileStream stream = file.Open(FileMode.Open, FileAccess.Read, FileShare.Read);
+            try
+            {
+                if (stream.Length > limit || !IsTrustedTunnelFile(stream.GetAccessControl())) throw new IOException();
+                return stream;
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
+        }
+
+        private static bool IsTrustedTunnelFile(FileSecurity security)
+        {
+            SecurityIdentifier system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            SecurityIdentifier administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            return IsTrustedOwner(security, system, administrators) && HasDiscretionaryAcl(security) &&
+                !security.GetAccessRules(true, true, typeof(SecurityIdentifier)).OfType<FileSystemAccessRule>()
+                    .Any(rule => rule.AccessControlType == AccessControlType.Allow &&
+                                 !rule.IdentityReference.Equals(system) && !rule.IdentityReference.Equals(administrators));
         }
 
         // Match the server's executable-path trust policy: higher ancestors may allow

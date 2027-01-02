@@ -11,9 +11,7 @@ internal sealed class FileBrowseSpec(string title, string filter)
 
     public static FileBrowseSpec? For(string property) => property switch
     {
-        TunnelSettings.PairingCodeFile => new("Select relay pairing-code file", Text),
-        TunnelSettings.SecretFile => new("Select tunnel agent secret file", Text),
-        TunnelSettings.RelayCaCertPath => new("Select relay CA certificate", "Certificates (*.pem;*.crt;*.cer;*.der)|*.pem;*.crt;*.cer;*.der"),
+        TunnelSettings.Profile => new("Select Vestigo tunnel profile", "Tunnel profiles (*.json)|*.json"),
         SettingsHandoff.TlsCertPathProperty => new("Select HTTPS certificate", "Certificates (*.pfx;*.p12;*.pem;*.crt;*.cer)|*.pfx;*.p12;*.pem;*.crt;*.cer"),
         SettingsHandoff.TlsKeyPathProperty => new("Select private key file", "Keys (*.key;*.pem)|*.key;*.pem"),
         SettingsHandoff.TlsCertPasswordFileProperty => new("Select certificate password file", Text),

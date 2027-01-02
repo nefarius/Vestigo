@@ -14,11 +14,41 @@ docker compose exec -T relay /app/vestigo-relay node add office-pc
 
 The Compose ingress network reserves `.2` for Caddy and `.3` for the relay, outside its dynamic address pool. To apply the IPAM change to an existing deployment, use `docker compose --profile https down` followed by the `up` command above; do not remove the data volumes. The .NET and Caddy images are pinned by multi-platform digest; update the tag and digest together when applying upstream fixes.
 
-Paste the returned `pairingCode` into Vestigo. Save the separate `clientSecret` in a protected file and complete `connectSnippet` with the Vestigo host's URL, SPKI pin, host token file, and relay client token file. Pairing codes contain agent credentials. Admin commands print credentials only on issuance; protect stdout and keep those values out of logs, shared terminals, and shell history.
+Add `--profile-out` to get a [tunnel profile](#tunnel-profiles) for Vestigo setup, or paste the returned `pairingCode` into Vestigo's `/config` page. Save the separate `clientSecret` in a protected file and complete `connectSnippet` with the Vestigo host's URL, SPKI pin, host token file, and relay client token file. Pairing codes contain agent credentials. Admin commands print credentials only on issuance; protect stdout and keep those values out of logs, shared terminals, and shell history.
 
 For a standalone executable, set `Relay__RegistryPath` to a protected local path and `Relay__PublicOrigin=https://relay.example.com`. Configure Kestrel HTTPS (`ASPNETCORE_URLS=https://+:443` and `ASPNETCORE_Kestrel__Certificates__Default__Path` / `__Password` for a PFX), or terminate TLS at an isolated reverse proxy. With a reverse proxy set `Relay__TrustedProxyAddress` to its exact backend IP; that proxy must overwrite `X-Forwarded-Proto` and keep the relay backend inaccessible to public clients. Do not enable route/URL logging at the ingress: file and consent requests may carry one-time tickets. Run CLI commands with the same registry path as the service. Supports one relay server process per registry; the registry is not a distributed rendezvous.
 
 `node list` shows node IDs and their configured mode only. `node rotate <id>` invalidates both credentials and issues replacements; `node revoke <id>` withdraws a registered node or outstanding invitation. Online relay sessions are stopped on the next registry check (normally within one second). Adding a node does not enable inbound Windows connectivity.
+
+## Tunnel profiles
+
+A [tunnel profile](../../docs/remote-tunnel.md#tunnel-profiles) is the `.json` file that Vestigo setup and `/config` import.
+
+```sh
+vestigo-relay node add office-pc --profile-out office-pc.vestigo-tunnel.json --generate-api-token
+vestigo-relay node rotate office-pc --profile-out office-pc.vestigo-tunnel.json
+vestigo-relay profile from-pairing pairing.txt --out office-pc.vestigo-tunnel.json
+vestigo-relay profile create --relay-url https://relay.example.com --node office-pc --secret-file agent-secret.txt --out office-pc.vestigo-tunnel.json
+```
+
+`node add` and `node rotate` with `--profile-out <path>` still print the usual JSON, including `clientSecret`, which is never written to the profile. Invalid profile options stop the command before any credential is issued. Inside the container, write the profile to `/data` and copy it out with `docker compose cp`:
+
+```sh
+docker compose exec -T relay /app/vestigo-relay node add office-pc --profile-out /data/office-pc.vestigo-tunnel.json
+docker compose cp relay:/data/office-pc.vestigo-tunnel.json .
+```
+
+The `profile` commands need no registry or network access. `profile from-pairing` takes a pairing code, a file, or `-` for stdin. The file or stdin may hold the code or the JSON from `node add`, `node rotate` or enrollment. `profile create` requires `--relay-url`, `--node`, and `--secret-file` or `--secret`, and accepts `--mode e2ee|direct` (default `e2ee`) and `--relay-pin <pin>`. Both print the profile unless `--out <path>` is given. `--secret`, `--api-token` and an inline pairing code are visible in process lists and can end up in shell history. Prefer `--profile-out`, `--secret-file`, `--api-token-file` and a pairing-code file. A credential file holds one value in UTF-8, optionally followed by a line break.
+
+| Option | Profile field |
+| --- | --- |
+| `--ca-cert <path>` | `relayCaCertPem`, from one PEM or DER public certificate |
+| `--api-token-file <path>`, `--api-token <token>` | `apiToken` |
+| `--generate-api-token` | `apiToken` with 32 random bytes |
+| `--port <1-65535>` | `listenPort` |
+| `--public-origin <https-origin>` | `publicOrigin`, for direct mode only |
+
+Output files are UTF-8 without BOM, written atomically, and created with mode `0600` on Unix. On Windows each file gets its own access list for the current user, SYSTEM and Administrators. Silent MSI setup accepts only SYSTEM and Administrators, so restrict the staged copy as described in the [deployment guide](../../docs/deployment.md#remote-tunnel-properties). An existing tunnel profile at that path is replaced; any other existing file is refused. The CLI does not set `transport` values. Add them in the [web generator](https://nefarius.github.io/Vestigo/tunnel-profile/) or by hand.
 
 ## Invitation enrollment
 
@@ -32,7 +62,7 @@ Send a bodyless `POST` to the returned `enrollmentUrl` with `Authorization: Bear
 
 ## Direct HTTPS
 
-Set `Relay__AllowDirectHttp=true` (or `RELAY_ALLOW_DIRECT_HTTP=true` for Compose), provision with `node add <id> --direct-http` or `invite create <id> --direct-http`, and apply the `direct` pairing code to Vestigo. A stock client can then use `https://relay.example.com/n/<id>/mcp` with **Vestigo's** bearer, not a relay credential. Vestigo enforces its own authentication, including endpoint-specific tickets.
+Set `Relay__AllowDirectHttp=true` (or `RELAY_ALLOW_DIRECT_HTTP=true` for Compose), provision with `node add <id> --direct-http` or `invite create <id> --direct-http`, and apply the `direct` profile or pairing code to Vestigo. A stock client can then use `https://relay.example.com/n/<id>/mcp` with **Vestigo's** bearer, not a relay credential. Vestigo enforces its own authentication, including endpoint-specific tickets.
 
 For wildcard routing, configure `Relay__WildcardDomain=relay.example.com`, wildcard DNS, and a TLS frontend that serves `*.relay.example.com`. The provided Caddy profile only obtains a certificate for the single `RELAY_DOMAIN`; wildcard TLS needs a separately configured ingress. Wildcard routes use `https://<id>.relay.example.com/mcp` on port 443. To disable path routes, set `Relay__EnablePathRouting=false`.
 

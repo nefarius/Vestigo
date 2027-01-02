@@ -1,0 +1,110 @@
+<section id="tp-tool" class="tp-tool" aria-label="Tunnel profile generator">
+  <noscript><p class="tp-warning">The generator needs JavaScript. You can also create a profile with <code>vestigo-relay profile create</code>.</p></noscript>
+  <p class="tp-privacy"><strong>Your credentials stay in this browser.</strong> This page builds the profile locally. It sends nothing over the network and stores nothing after you close the tab.</p>
+
+  <div class="card tp-section">
+    <h2>Start from existing details</h2>
+    <div class="tp-field">
+      <label for="tp-quick">Pairing code or <code>vestigo-relay node add</code> output (optional)</label>
+      <input id="tp-quick" type="password" spellcheck="false" autocomplete="new-password" autocapitalize="off" placeholder="vestigo-tunnel://v1#...">
+    </div>
+    <div class="tp-actions">
+      <button type="button" id="tp-quick-apply">Fill in fields</button>
+      <label class="tp-file-button" for="tp-upload">Open a profile (.json)</label>
+      <input type="file" id="tp-upload" class="tp-file-input" accept=".json,application/json">
+    </div>
+    <p id="tp-quick-status" class="tp-status" role="status"></p>
+  </div>
+
+  <div class="card tp-section">
+    <h2>Connection</h2>
+    <fieldset class="tp-modes">
+      <legend>Mode</legend>
+      <label><input type="radio" name="tp-mode" value="EndToEndTls" checked> <span><strong>End-to-end encrypted</strong> (recommended). The relay cannot read your traffic. Clients use <code>vestigo-connect</code>.</span></label>
+      <label><input type="radio" name="tp-mode" value="DirectHttps"> <span><strong>Direct HTTPS</strong>. Works with any HTTP MCP client.</span></label>
+    </fieldset>
+    <p id="tp-direct-warning" class="tp-warning" hidden>With Direct HTTPS the relay can read and change all traffic, including API tokens, files and passwords. Use it only with a relay you host yourself.</p>
+
+    <div class="tp-field">
+      <label for="tp-relayUrl">Relay HTTPS URL</label>
+      <input id="tp-relayUrl" type="text" inputmode="url" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="https://relay.example.com" aria-describedby="tp-relayUrl-error">
+      <p class="tp-error" id="tp-relayUrl-error"></p>
+    </div>
+    <div class="tp-field">
+      <label for="tp-nodeId">Node ID</label>
+      <input id="tp-nodeId" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="lab-pc" aria-describedby="tp-nodeId-error">
+      <p class="tp-error" id="tp-nodeId-error"></p>
+    </div>
+    <div class="tp-field">
+      <label for="tp-agentSecret">Agent secret</label>
+      <input id="tp-agentSecret" type="password" spellcheck="false" autocomplete="new-password" aria-describedby="tp-agentSecret-hint tp-agentSecret-error">
+      <p class="tp-hint" id="tp-agentSecret-hint">Issued by your relay. Filling in a pairing code above sets this for you.</p>
+      <p class="tp-error" id="tp-agentSecret-error"></p>
+    </div>
+    <div class="tp-field">
+      <label for="tp-apiToken">Vestigo API token (optional)</label>
+      <div class="tp-row">
+        <input id="tp-apiToken" type="password" spellcheck="false" autocomplete="new-password" aria-describedby="tp-apiToken-hint tp-apiToken-error">
+        <button type="button" id="tp-generate">Generate</button>
+        <button type="button" id="tp-copy-token">Copy token</button>
+      </div>
+      <p class="tp-hint" id="tp-apiToken-hint">MCP clients need this token. Include it to skip the authentication page in setup, or leave it empty to choose one during setup.</p>
+      <p class="tp-error" id="tp-apiToken-error"></p>
+    </div>
+
+    <details id="tp-advanced">
+      <summary>Advanced options</summary>
+      <div class="tp-field">
+        <label for="tp-relaySpkiPin">Relay SPKI pin</label>
+        <input id="tp-relaySpkiPin" type="text" spellcheck="false" autocomplete="off" placeholder="sha256:..." aria-describedby="tp-relaySpkiPin-error">
+        <p class="tp-error" id="tp-relaySpkiPin-error"></p>
+      </div>
+      <div class="tp-field">
+        <span class="tp-label">Relay CA certificate</span>
+        <div class="tp-row">
+          <label class="tp-file-button" for="tp-ca">Choose certificate</label>
+          <input id="tp-ca" class="tp-file-input" type="file" accept=".pem,.crt,.cer,.der" aria-describedby="tp-ca-hint tp-relayCaCertPem-error">
+          <button type="button" id="tp-ca-clear" hidden>Remove</button>
+        </div>
+        <p class="tp-hint" id="tp-ca-hint">Only for a relay with a private CA. One public certificate in PEM or DER format.</p>
+        <p class="tp-error" id="tp-relayCaCertPem-error"></p>
+      </div>
+      <div class="tp-field">
+        <label for="tp-listenPort">Local listen port</label>
+        <input id="tp-listenPort" type="text" inputmode="numeric" autocomplete="off" placeholder="5098" aria-describedby="tp-listenPort-hint tp-listenPort-error">
+        <p class="tp-hint" id="tp-listenPort-hint">Leave empty to keep the saved port, or 5098 on a new install.</p>
+        <p class="tp-error" id="tp-listenPort-error"></p>
+      </div>
+      <div class="tp-field" id="tp-origin-field" hidden>
+        <label for="tp-publicOrigin">Direct HTTPS public origin</label>
+        <input id="tp-publicOrigin" type="text" inputmode="url" spellcheck="false" autocomplete="off" placeholder="https://public.example.com" aria-describedby="tp-publicOrigin-error">
+        <p class="tp-error" id="tp-publicOrigin-error"></p>
+      </div>
+      <fieldset class="tp-transport">
+        <legend>Transport timings</legend>
+        <p class="tp-hint">Only values that differ from the defaults are written to the profile.</p>
+        <div class="tp-grid">
+          <div class="tp-field"><label for="tp-reconnectMinDelay">Minimum reconnect delay</label><input id="tp-reconnectMinDelay" type="text" value="00:00:02" autocomplete="off" aria-describedby="tp-reconnectMinDelay-error"><p class="tp-error" id="tp-reconnectMinDelay-error"></p></div>
+          <div class="tp-field"><label for="tp-reconnectMaxDelay">Maximum reconnect delay</label><input id="tp-reconnectMaxDelay" type="text" value="00:01:00" autocomplete="off" aria-describedby="tp-reconnectMaxDelay-error"><p class="tp-error" id="tp-reconnectMaxDelay-error"></p></div>
+          <div class="tp-field"><label for="tp-heartbeatInterval">Heartbeat interval</label><input id="tp-heartbeatInterval" type="text" value="00:00:20" autocomplete="off" aria-describedby="tp-heartbeatInterval-error"><p class="tp-error" id="tp-heartbeatInterval-error"></p></div>
+          <div class="tp-field"><label for="tp-maxConcurrentStreams">Concurrent streams</label><input id="tp-maxConcurrentStreams" type="text" inputmode="numeric" value="32" autocomplete="off" aria-describedby="tp-maxConcurrentStreams-error"><p class="tp-error" id="tp-maxConcurrentStreams-error"></p></div>
+          <div class="tp-field"><label for="tp-connectTimeout">Connect timeout</label><input id="tp-connectTimeout" type="text" value="00:00:15" autocomplete="off" aria-describedby="tp-connectTimeout-error"><p class="tp-error" id="tp-connectTimeout-error"></p></div>
+        </div>
+      </fieldset>
+    </details>
+  </div>
+
+  <div class="card tp-section">
+    <h2>Profile</h2>
+    <p id="tp-summary" class="tp-hint"></p>
+    <pre id="tp-preview" tabindex="0" aria-label="Profile preview"></pre>
+    <label class="tp-check"><input type="checkbox" id="tp-reveal"> Show secrets</label>
+    <div class="tp-actions">
+      <button type="button" id="tp-download" class="tp-primary" disabled>Download profile</button>
+      <button type="button" id="tp-copy" disabled>Copy JSON</button>
+      <button type="button" id="tp-copy-msi" disabled>Copy silent msiexec command</button>
+    </div>
+    <p id="tp-status" class="tp-status" role="status"></p>
+    <p class="tp-hint">Treat the file like a password and delete it after setup. For a silent install, put it in <code>C:\Secure</code> where only SYSTEM and Administrators can access it.</p>
+  </div>
+</section>

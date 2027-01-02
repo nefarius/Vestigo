@@ -23,6 +23,8 @@ Vestigo is meant to give an agent administrator-equivalent reach on a lab PC. Th
 
 The tunnel is off by default. Both modes require a loopback Windows listener and a Vestigo API token. Blind mode keeps application payloads encrypted between `vestigo-connect` and Vestigo when the endpoint pin or CA is verified independently of the relay. The relay still sees metadata such as node identity, connection timing and traffic sizes. With Direct HTTPS the self-hosted relay terminates TLS and can read or alter requests, tokens and replies. The relay does not make arbitrary routes reachable: `/config` and the configuration UI transport stay local, and MCP clients using the local `vestigo-connect --listen` endpoint must send the Vestigo bearer. See the [full tunnel threat model](https://github.com/nefarius/Vestigo/blob/master/docs/security.md#remote-tunnel).
 
+A tunnel profile holds the relay agent secret and can hold a Vestigo API token, so handle it like a password and import profiles only from people you trust. The [tunnel profile generator](tunnel-profile.md) runs in your browser and sends nothing over the network. Setup and `/config` reject unknown fields and store an embedded relay CA certificate in the protected Vestigo settings folder.
+
 ## Roots
 
 - Trace ETL, PDB, TMF, and conversion-output paths stay inside `AllowedInputRoots` or `AllowedOutputRoots` (default: the protected `traces` folder).

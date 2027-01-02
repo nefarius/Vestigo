@@ -19,6 +19,7 @@ Vestigo is a Windows lab server. The notes below are the bounds of each tool and
 - Host and relay stream limits, Vestigo's application limits, and any gateway body or idle limits still apply. Verify streaming replies, long polls and representative transfers through the exact network and ingress in use. Reconnect restores transport for new work; it does not make an interrupted operation safe to replay. Use newly minted one-time links when retrying a transfer.
 - The `vestigo-connect` loopback proxy accepts request bodies up to 4 GiB, even if the host allows larger uploads.
 - In Direct HTTPS mode, the relay defaults to a 4 GiB request limit, a 10-minute wait for response headers after upload, and a 2-minute body idle timeout. Active transfers are not subject to a total body duration limit. See the [relay settings](../relay/Vestigo.Relay/README.md) to adjust these limits.
+- A [tunnel profile](remote-tunnel.md#tunnel-profiles) is limited to 1.25 MiB and one relay CA certificate. It always carries the agent secret inline. To use `AgentSecretFile`, edit the setting in `/config` or use the per-field silent MSI properties. The MSI wizard imports profiles only.
 - A local test cannot validate a live Windows service, an MSI repair/upgrade, an organization's proxy, or wildcard DNS and public certificate provisioning. Verify the paths you deploy on the target network and Windows build.
 
 ## Local configuration

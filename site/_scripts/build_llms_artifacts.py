@@ -20,6 +20,7 @@ PAGES = (
     ("developers.md", "developers/index.md"),
     ("qa.md", "qa/index.md"),
     ("security.md", "security/index.md"),
+    ("tunnel-profile.md", "tunnel-profile/index.md"),
 )
 
 SOURCE_TO_MIRROR = {source: dest for source, dest in PAGES}
@@ -34,6 +35,11 @@ P_RE = re.compile(r"<p>(.*?)</p>", re.S)
 CODE_RE = re.compile(r"<code>(.*?)</code>", re.S)
 ANCHOR_RE = re.compile(r'<a href="([^"]+)">(.*?)</a>', re.S)
 TAG_RE = re.compile(r"<[^>]+>")
+TOOL_INCLUDE = "{% include tunnel-profile-tool.html %}"
+TOOL_MIRROR = (
+    f"The interactive generator is at <{BASE_URL}tunnel-profile/>. "
+    "It builds the profile in the browser and sends no credentials over the network."
+)
 
 
 def strip_front_matter(text: str) -> str:
@@ -114,6 +120,10 @@ def clean_page(source: Path) -> str:
     text = strip_front_matter(source.read_text(encoding="utf-8"))
     if source.name == "features.md":
         text = convert_cards(text)
+    if source.name == "tunnel-profile.md":
+        if TOOL_INCLUDE not in text:
+            raise ValueError("tunnel-profile.md is missing the generator include")
+        text = text.replace(TOOL_INCLUDE, TOOL_MIRROR)
     text = rewrite_internal_links(text)
     leftover = re.search(r"</?(?:div|article|span)\b", text, re.I)
     if leftover:
@@ -171,6 +181,30 @@ def validate_llms(llms_text: str, destination: Path, repo_root: Path) -> None:
         raise ValueError("llms.txt has missing targets:\n  " + "\n  ".join(missing))
 
 
+def build_offline_tool(source: Path) -> str:
+    """Inline the generator into one HTML file that works without a network."""
+    css = (source / "assets/css/site.css").read_text(encoding="utf-8")
+    script = (source / "assets/js/tunnel-profile.js").read_text(encoding="utf-8")
+    markup = (source / "_includes/tunnel-profile-tool.html").read_text(encoding="utf-8")
+    if re.search(r"\b(fetch|XMLHttpRequest|WebSocket|sendBeacon|localStorage|sessionStorage)\b", script):
+        raise ValueError("tunnel-profile.js must not use network or storage APIs")
+    if "</script" in script.lower() or "</style" in css.lower():
+        raise ValueError("generator assets cannot be inlined safely")
+    policy = (
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        "connect-src 'none'; form-action 'none'; base-uri 'none'"
+    )
+    return (
+        '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        f'<meta http-equiv="Content-Security-Policy" content="{policy}">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        "<title>Tunnel profile · Vestigo</title>\n"
+        f"<style>\n{css}</style>\n</head>\n<body>\n"
+        '<main class="wrap content">\n<h1>Tunnel profile generator</h1>\n'
+        f"{markup}</main>\n<script>\n{script}</script>\n</body>\n</html>\n"
+    )
+
+
 def build(source: Path, destination: Path, repo_root: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     cleaned_pages: list[tuple[str, str]] = []
@@ -178,6 +212,8 @@ def build(source: Path, destination: Path, repo_root: Path) -> None:
         cleaned = clean_page(source / src_name)
         write_utf8(destination / dest_name, cleaned)
         cleaned_pages.append((src_name, cleaned))
+
+    write_utf8(destination / "tunnel-profile/offline.html", build_offline_tool(source))
 
     llms_text = copy_llms_txt(source, destination)
     full = [header_from_llms(llms_text).rstrip(), ""]

@@ -4,6 +4,7 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>Vestigo.Installer</RootNamespace>
+    <DefineConstants>$(DefineConstants);VESTIGO_INSTALLER_LOGIC</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
@@ -22,6 +23,7 @@
   <ItemGroup>
     <!-- The pure module list is shared with the custom actions and the tests. -->
     <Compile Include="Vestigo.Installer.Actions\Logic\*.cs" LinkBase="Logic" />
+    <Compile Include="..\tunnel\Vestigo.Tunnel\TunnelProfileReader.cs" Link="Logic\TunnelProfileReader.cs" />
   </ItemGroup>
 
   <ItemGroup>

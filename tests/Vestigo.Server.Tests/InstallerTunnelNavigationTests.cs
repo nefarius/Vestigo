@@ -11,15 +11,19 @@ public sealed class InstallerTunnelNavigationTests
     private static readonly XElement Ui = ListenPage.BuildUi();
     private static readonly XNamespace Wix = Ui.Name.Namespace;
 
+    private const string Profile = SettingsHandoff.TunnelUiProfile;
+
     [Theory]
-    [InlineData(TunnelSettings.Off, false, TlsSettings.ModeOff, false)]
-    [InlineData(TunnelSettings.Keep, true, TlsSettings.UiKeep, true)]
-    [InlineData(SettingsHandoff.TunnelUiPair, false, TlsSettings.ModeOff, false)]
-    [InlineData(SettingsHandoff.TunnelUiPair, true, TlsSettings.UiCertificate, true)]
-    [InlineData(TunnelSettings.EndToEnd, false, TlsSettings.ModeCertificate, false)]
-    [InlineData(TunnelSettings.Direct, true, TlsSettings.UiAuto, false)]
+    [InlineData(TunnelSettings.Off, false, false, TlsSettings.ModeOff, false)]
+    [InlineData(TunnelSettings.Off, true, false, TlsSettings.ModeCertificate, false)]
+    [InlineData(TunnelSettings.Keep, false, true, TlsSettings.UiKeep, true)]
+    [InlineData(TunnelSettings.Keep, false, true, TlsSettings.UiCertificate, false)]
+    [InlineData(Profile, true, false, TlsSettings.ModeOff, false)]
+    [InlineData(Profile, true, true, TlsSettings.UiCertificate, true)]
+    [InlineData(Profile, false, false, TlsSettings.ModeCertificate, true)]
+    [InlineData(Profile, false, true, TlsSettings.UiAuto, false)]
     public void WizardRoutesForwardAndBackThroughOnlyTheSelectedPages(
-        string mode, bool protectedSettings, string tls, bool customRoots)
+        string mode, bool hasToken, bool protectedSettings, string tls, bool customRoots)
     {
         var properties = new DictionaryInstallerProperties
         {
@@ -27,16 +31,22 @@ public sealed class InstallerTunnelNavigationTests
             {
                 ["LicenseAccepted"] = "1",
                 [SettingsHandoff.TunnelUiModeProperty] = mode,
+                [SettingsHandoff.TunnelProfileHasTokenProperty] = hasToken ? "1" : "",
                 [SettingsHandoff.ProtectedProperty] = protectedSettings ? "1" : "",
                 [protectedSettings ? SettingsHandoff.TlsUiModeProperty : SettingsHandoff.TlsModeProperty] = tls,
                 [SettingsHandoff.RootsModeProperty] = customRoots ? RootSettings.ModeCustom : RootSettings.ModeFixed
             }
         };
         var path = new List<string> { "LicenseAgreementDlg", "VestigoTunnelDlg" };
-        if (mode == SettingsHandoff.TunnelUiPair) path.Add("VestigoTunnelPairDlg");
-        if (mode is TunnelSettings.EndToEnd or TunnelSettings.Direct) path.Add("VestigoTunnelManualDlg");
-        path.AddRange(["VestigoAccessDlg", "VestigoAuthDlg", "VestigoTlsDlg"]);
-        if (tls is TlsSettings.ModeCertificate or TlsSettings.UiCertificate) path.Add("VestigoTlsCertDlg");
+        if (mode == Profile)
+        {
+            if (!hasToken) path.Add("VestigoAuthDlg");
+        }
+        else
+        {
+            path.AddRange(["VestigoAccessDlg", "VestigoAuthDlg", "VestigoTlsDlg"]);
+            if (tls is TlsSettings.ModeCertificate or TlsSettings.UiCertificate) path.Add("VestigoTlsCertDlg");
+        }
         path.Add("VestigoRootsDlg");
         if (!customRoots) path.Add("VestigoRootsAccessDlg");
         path.Add("CustomizeDlg");
@@ -48,14 +58,24 @@ public sealed class InstallerTunnelNavigationTests
         }
     }
 
+    [Fact]
+    public void TunnelPageOffersOnlyThreeChoicesAndNoLegacyFields()
+    {
+        Assert.Equal([TunnelSettings.Off, Profile, TunnelSettings.Keep], RadioValues(Control("VestigoTunnelDlg", "TunnelMode")));
+        string[] dialogs = Ui.Elements(Wix + "Dialog").Select(dialog => (string)dialog.Attribute("Id")!).ToArray();
+        Assert.DoesNotContain("VestigoTunnelPairDlg", dialogs);
+        Assert.DoesNotContain("VestigoTunnelManualDlg", dialogs);
+        string[] bound = Ui.Descendants(Wix + "Control").Select(control => (string?)control.Attribute("Property"))
+            .OfType<string>().Where(TunnelSettings.Properties.Contains).ToArray();
+        Assert.Equal([TunnelSettings.Profile], bound);
+    }
+
     [Theory]
     [InlineData(TunnelSettings.Off, false, false)]
     [InlineData(TunnelSettings.Keep, true, false)]
-    [InlineData(SettingsHandoff.TunnelUiPair, false, true)]
-    [InlineData(SettingsHandoff.TunnelUiPair, true, true)]
-    [InlineData(TunnelSettings.EndToEnd, true, true)]
-    [InlineData(TunnelSettings.Direct, false, true)]
-    public void TunnelHidesIncompatibleControlsButKeepsPortAndTls(string mode, bool protectedSettings, bool forced)
+    [InlineData(Profile, false, true)]
+    [InlineData(Profile, true, true)]
+    public void ProfileChoiceShowsTheFilePickerAndRequiresAToken(string mode, bool protectedSettings, bool forced)
     {
         var properties = new DictionaryInstallerProperties
         {
@@ -66,11 +86,11 @@ public sealed class InstallerTunnelNavigationTests
                 [SettingsHandoff.TunnelAuthUiModeProperty] = ListenSettings.UiAuthKeep
             }
         };
-        Assert.Equal(!forced && !protectedSettings, Visible("VestigoAccessDlg", "ListenChoice", properties));
-        Assert.Equal(!forced && protectedSettings, Visible("VestigoAccessDlg", "ProtectedListenChoice", properties));
-        Assert.Equal(forced, Visible("VestigoAccessDlg", "TunnelLocalNote", properties));
-        Assert.Equal(!protectedSettings, Visible("VestigoAccessDlg", "PortEdit", properties));
-        Assert.Equal(protectedSettings, Visible("VestigoAccessDlg", "ProtectedPortEdit", properties));
+        foreach (string control in new[] { "ProfileLabel", "ProfileEdit", "ProfileBrowse", "ProfileHint" })
+            Assert.Equal(forced, Visible("VestigoTunnelDlg", control, properties));
+        Assert.Equal(!forced, Visible("VestigoTunnelDlg", "Requirements", properties));
+        Assert.Equal(!protectedSettings, Visible("VestigoAccessDlg", "ListenChoice", properties));
+        Assert.Equal(protectedSettings, Visible("VestigoAccessDlg", "ProtectedListenChoice", properties));
         Assert.Equal(!forced && !protectedSettings, Visible("VestigoAuthDlg", "AuthChoice", properties));
         Assert.Equal(!forced && protectedSettings, Visible("VestigoAuthDlg", "ProtectedAuthChoice", properties));
         Assert.Equal(forced && protectedSettings, Visible("VestigoAuthDlg", "ProtectedTunnelAuthChoice", properties));
@@ -81,12 +101,6 @@ public sealed class InstallerTunnelNavigationTests
             RadioValues(Control("VestigoAuthDlg", "ProtectedTunnelAuthChoice")));
         Assert.Equal(!protectedSettings, Visible("VestigoTlsDlg", "TlsChoice", properties));
         Assert.Equal(protectedSettings, Visible("VestigoTlsDlg", "ProtectedTlsChoice", properties));
-        Assert.Contains(protectedSettings ? TlsSettings.UiCertificate : TlsSettings.ModeCertificate,
-            RadioValues(Control("VestigoTlsDlg", protectedSettings ? "ProtectedTlsChoice" : "TlsChoice")));
-
-        XElement origin = Dialog("VestigoTunnelManualDlg").Elements(Wix + "Control")
-            .Single(control => (string?)control.Attribute("Property") == TunnelSettings.PublicOrigin);
-        Assert.Equal(mode == TunnelSettings.Direct, Visible(origin, properties));
     }
 
     [Fact]
@@ -94,7 +108,7 @@ public sealed class InstallerTunnelNavigationTests
     {
         string[] fields =
         [
-            TunnelSettings.PairingCodeFile, TunnelSettings.SecretFile, TunnelSettings.RelayCaCertPath,
+            TunnelSettings.Profile,
             SettingsHandoff.TlsCertPathProperty, SettingsHandoff.TlsKeyPathProperty,
             SettingsHandoff.TlsCertPasswordFileProperty
         ];
@@ -111,18 +125,23 @@ public sealed class InstallerTunnelNavigationTests
             Assert.Equal(FileBrowseSpec.Selection, (string?)actions[2].Attribute("Condition"));
             Assert.Equal("{}", (string?)actions[3].Attribute("Value"));
         }
+        Assert.Contains("*.json", FileBrowseSpec.For(TunnelSettings.Profile)!.Filter, StringComparison.Ordinal);
+        Assert.Null(FileBrowseSpec.For(TunnelSettings.PairingCodeFile));
         Assert.Null(FileBrowseSpec.For(TunnelSettings.Secret));
     }
 
     [Fact]
-    public void ManualPrefillRunsBeforeNavigating()
+    public void ProfileIsCapturedAndValidatedBeforeNavigating()
     {
-        var actions = Control("VestigoTunnelDlg", "Next").Elements(Wix + "Publish").ToArray();
-        Assert.Equal(SettingsHandoff.PrefillTunnelDetails, (string?)actions[1].Attribute("Value"));
-        Assert.Equal("VestigoApplyUiChoice", (string?)actions[2].Attribute("Value"));
-        Assert.Equal("0", (string?)actions[3].Attribute("Value"));
-        Assert.True(Order(actions[3]) < Order(actions.Single(a =>
-            (string?)a.Attribute("Value") == "VestigoTunnelManualDlg")));
+        var actions = Control("VestigoTunnelDlg", "Next").Elements(Wix + "Publish").OrderBy(Order).ToArray();
+        Assert.Equal(SettingsHandoff.TunnelUiAppliedProperty, (string?)actions[0].Attribute("Property"));
+        Assert.Equal(SettingsHandoff.ValidateTunnelDetails, (string?)actions[1].Attribute("Value"));
+        Assert.Equal("VestigoCaptureTunnelFiles", (string?)actions[2].Attribute("Value"));
+        Assert.Equal("VestigoApplyUiChoice", (string?)actions[3].Attribute("Value"));
+        Assert.Equal("VESTIGO_INPUT_ERROR = \"\"", (string?)actions[3].Attribute("Condition"));
+        Assert.Equal("SpawnDialog", (string?)actions[4].Attribute("Event"));
+        Assert.All(actions.Skip(5), item =>
+            Assert.Contains("VESTIGO_INPUT_ERROR = \"\"", (string?)item.Attribute("Condition"), StringComparison.Ordinal));
     }
 
     [Fact]

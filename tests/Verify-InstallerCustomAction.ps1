@@ -126,31 +126,27 @@ try {
     if ($null -eq $actions.GetMethod('VestigoBrowseFile') -or $null -eq $actions.GetMethod('VestigoCaptureTunnelFiles')) {
         throw 'Missing packaged tunnel picker or capture action.'
     }
-    $capture = $actions.GetMethod('CaptureTunnelFile', [Reflection.BindingFlags]'Static, NonPublic')
-    $ordinaryPairing = Join-Path $extracted 'pairing file.txt'
-    [IO.File]::WriteAllText($ordinaryPairing, $pairingCode, (New-Object Text.UTF8Encoding($true)))
-    $beforeAcl = (Get-Acl -LiteralPath $ordinaryPairing).Sddl
-    # Windows PowerShell wraps Join-Path output; CLR reflection needs the underlying string.
-    $snapshot = $capture.Invoke($null, @('VESTIGO_TUNNEL_PAIRING_CODE_FILE', $ordinaryPairing.PSObject.BaseObject))
-    if ([Text.Encoding]::UTF8.GetString($snapshot).TrimStart([char]0xFEFF) -ne $pairingCode -or
-        (Get-Acl -LiteralPath $ordinaryPairing).Sddl -ne $beforeAcl) {
-        throw 'Wizard could not capture an ordinary pairing file without changing its ACL.'
+    $capture = $actions.GetMethod('CaptureTunnelProfile', [Reflection.BindingFlags]'Static, NonPublic')
+    $readProtected = $actions.GetMethod('ReadProtectedProfile', [Reflection.BindingFlags]'Static, NonPublic')
+    $trustFile = $actions.GetMethod('IsTrustedTunnelFile', [Reflection.BindingFlags]'Static, NonPublic')
+    if ($null -eq $capture -or $null -eq $readProtected -or $null -eq $trustFile) {
+        throw 'Missing packaged tunnel profile readers.'
     }
-    $ordinarySecret = Join-Path $extracted 'agent file.txt'
-    [IO.File]::WriteAllText($ordinarySecret, "$tunnelSecret`r`n", (New-Object Text.UTF8Encoding($false)))
-    $snapshot = $capture.Invoke($null, @('VESTIGO_TUNNEL_SECRET_FILE', $ordinarySecret.PSObject.BaseObject))
-    if ([Text.Encoding]::ASCII.GetString($snapshot) -ne $tunnelSecret) {
-        throw 'Wizard did not normalize the captured agent secret.'
+    $profileToken = 'net48-fixture-api-token'
+    function Assert-Refused([Reflection.MethodInfo]$Method, [string]$Path, [type]$Expected, [string]$Label) {
+        $refused = $false
+        try { [void]$Method.Invoke($null, [object[]]@($Path)) }
+        catch {
+            $cause = $_.Exception
+            while ($cause -and -not $Expected.IsInstanceOfType($cause)) { $cause = $cause.InnerException }
+            if (-not $cause) { throw }
+            if ($cause.Message.Contains($tunnelSecret) -or $cause.Message.Contains($profileToken)) {
+                throw "Refusal for $Label exposed credential material."
+            }
+            $refused = $true
+        }
+        if (-not $refused) { throw "Tunnel profile check accepted $Label." }
     }
-    $relativeRefused = $false
-    try { [void]$capture.Invoke($null, @('VESTIGO_TUNNEL_PAIRING_CODE_FILE', 'pairing file.txt')) }
-    catch {
-        $cause = $_.Exception
-        while ($cause -and $cause -isnot [IO.IOException]) { $cause = $cause.InnerException }
-        if (-not $cause) { throw }
-        $relativeRefused = $true
-    }
-    if (-not $relativeRefused) { throw 'Wizard capture accepted a relative path.' }
 
     $caPath = Join-Path $extracted 'relay-ca.cer'
     $key = [Security.Cryptography.RSACng]::new(2048)
@@ -162,27 +158,88 @@ try {
         try { $der = $certificate.RawData } finally { $certificate.Dispose() }
     } finally { $key.Dispose() }
     $expectedCa = [Convert]::ToBase64String($der)
-    [IO.File]::WriteAllBytes($caPath, $der)
-    $caArguments = @('VESTIGO_TUNNEL_RELAY_CA_CERT_PATH', $caPath.PSObject.BaseObject)
-    if ([Convert]::ToBase64String($capture.Invoke($null, $caArguments)) -ne $expectedCa) {
-        throw 'Wizard could not capture a DER relay certificate.'
-    }
     $pem = "-----BEGIN CERTIFICATE-----`r`n" +
         [Convert]::ToBase64String($der, [Base64FormattingOptions]::InsertLineBreaks) + "`r`n-----END CERTIFICATE-----`r`n"
-    [IO.File]::WriteAllText($caPath, $pem, [Text.Encoding]::ASCII)
-    if ([Convert]::ToBase64String($capture.Invoke($null, $caArguments)) -ne $expectedCa) {
-        throw 'Wizard could not capture a PEM relay certificate.'
+    $profileCore = '{"schema":"vestigo-tunnel-profile","version":1,"mode":"EndToEndTls",' +
+        '"relayUrl":"https://relay.example.test","nodeId":"offsite-pc","agentSecret":"' + $tunnelSecret + '"'
+    $profileJson = $profileCore + ',"relayCaCertPem":"' + $pem.Replace("`r`n", '\r\n') + '","apiToken":"' + $profileToken +
+        '","listenPort":6042,"transport":{"heartbeatInterval":"00:00:30","maxConcurrentStreams":8}}'
+    [string]$profilePath = Join-Path $extracted 'tunnel profile.json'
+    [IO.File]::WriteAllText($profilePath, $profileJson, (New-Object Text.UTF8Encoding($true)))
+    $beforeAcl = (Get-Acl -LiteralPath $profilePath).Sddl
+    $captured = $capture.Invoke($null, [object[]]@($profilePath))
+    if ($captured.AgentSecret -ne $tunnelSecret -or $captured.ApiToken -ne $profileToken -or $captured.ListenPort -ne 6042 -or
+        [Convert]::ToBase64String($captured.DecodeRelayCaDer()) -ne $expectedCa) {
+        throw 'Wizard could not capture a tunnel profile with an embedded PEM certificate.'
     }
-    [IO.File]::WriteAllText($caPath, 'Not a certificate')
-    $invalidCaRefused = $false
-    try { [void]$capture.Invoke($null, $caArguments) }
-    catch {
-        $cause = $_.Exception
-        while ($cause -and $cause -isnot [FormatException]) { $cause = $cause.InnerException }
-        if (-not $cause) { throw }
-        $invalidCaRefused = $true
+    if ((Get-Acl -LiteralPath $profilePath).Sddl -ne $beforeAcl) { throw 'Wizard capture changed the profile ACL.' }
+    if ($captured.ToString().Contains($tunnelSecret) -or $captured.ToString().Contains($profileToken)) {
+        throw 'Tunnel profile text exposed credential material.'
     }
-    if (-not $invalidCaRefused) { throw 'Wizard capture accepted a malformed relay certificate.' }
+
+    $handoff = [Vestigo.Installer.Actions.Logic.SettingsHandoff]
+    $wizardProps = New-Object Vestigo.Installer.Actions.Logic.DictionaryInstallerProperties
+    $handoff::Load($wizardProps, $null, $false, $false, $false, $writeLog)
+    $wizardProps.Set('VESTIGO_TUNNEL_UI_APPLIED', '1')
+    $wizardProps.Set('VESTIGO_TUNNEL_UI_MODE', 'profile')
+    $wizardProps.Set('VESTIGO_TUNNEL_PROFILE', $profilePath)
+    $wizardProps.Set('VESTIGO_VALIDATE_TUNNEL', 'details')
+    $handoff::StoreProfileSnapshot($wizardProps, $captured)
+    $handoff::Apply($wizardProps, $null, $false, $false, $false)
+    if ($wizardProps.Get('VESTIGO_INPUT_ERROR') -ne '' -or $wizardProps.Get('VESTIGO_TUNNEL_PROFILE_HAS_TOKEN') -ne '1') {
+        throw "Packaged wizard rejected a valid tunnel profile: $($wizardProps.Get('VESTIGO_INPUT_ERROR'))"
+    }
+    $wizardData = $handoff::Prepare($wizardProps, $false, $false, '')
+    # The elevated write must use the captured snapshot, so no file reader is needed.
+    $wizardProfile = $handoff::ReadProfileWrite($wizardData, $null)
+    $wizardListen = $handoff::ResolveProfileWrite($wizardData, $null, $wizardProfile)
+    $profileMerged = [Vestigo.Installer.Actions.Logic.ListenSettings]::Merge($null, $wizardListen, $null, $null, $null,
+        $wizardProfile.ToSettingsPatch($caPath)) | ConvertFrom-Json
+    if ($profileMerged.Vestigo.ListenAddress -ne '127.0.0.1' -or $profileMerged.Vestigo.ListenPort -ne 6042 -or
+        $profileMerged.Vestigo.ApiTokens[0] -ne $profileToken -or $profileMerged.Vestigo.Tunnel.Mode -ne 'EndToEndTls' -or
+        $profileMerged.Vestigo.Tunnel.AgentSecret -ne $tunnelSecret -or $profileMerged.Vestigo.Tunnel.RelayCaCertPath -ne $caPath -or
+        $profileMerged.Vestigo.Tunnel.MaxConcurrentStreams -ne 8) {
+        throw 'Packaged installer did not save authenticated loopback settings from the tunnel profile.'
+    }
+
+    Assert-Refused $capture 'tunnel profile.json' ([IO.IOException]) 'a relative path'
+    Assert-Refused $capture '\\localhost\share\profile.json' ([IO.IOException]) 'a UNC path'
+    [string]$invalidPath = Join-Path $extracted 'invalid profile.json'
+    $invalidProfiles = @(
+        @{ Label = 'malformed JSON'; Text = '{"schema":' }
+        @{ Label = 'an unknown field'; Text = $profileCore + ',"listenAddress":"0.0.0.0"}' }
+        @{ Label = 'a plain HTTP relay'; Text = $profileCore.Replace('https://', 'http://') + ',"apiToken":"' + $profileToken + '"}' }
+        @{ Label = 'an API token with a space'; Text = $profileCore + ',"apiToken":"' + $profileToken + ' x"}' }
+        @{ Label = 'a short API token'; Text = $profileCore + ',"apiToken":"short"}' }
+        @{ Label = 'text in place of a certificate'; Text = $profileCore + ',"relayCaCertPem":"Not a certificate"}' }
+        @{ Label = 'a malformed certificate'; Text = $profileCore + ',"relayCaCertPem":"-----BEGIN CERTIFICATE-----\nMAQwAgAA\n-----END CERTIFICATE-----"}' }
+    )
+    foreach ($case in $invalidProfiles) {
+        [IO.File]::WriteAllText($invalidPath, $case.Text, (New-Object Text.UTF8Encoding($false)))
+        Assert-Refused $capture $invalidPath ([ArgumentException]) $case.Label
+    }
+    [IO.File]::WriteAllBytes($invalidPath, (New-Object byte[] (1280 * 1024 + 1)))
+    Assert-Refused $capture $invalidPath ([IO.IOException]) 'an oversized file'
+
+    # Silent installs read the file elevated, so an ordinary readable file must be refused.
+    $openAcl = Get-Acl -LiteralPath $profilePath
+    $openAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+        (New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')), 'Read', 'Allow')))
+    [IO.File]::SetAccessControl($profilePath, $openAcl)
+    Assert-Refused $readProtected $profilePath ([ArgumentException]) 'an unprotected silent profile'
+    Assert-Refused $readProtected '\\localhost\share\profile.json' ([ArgumentException]) 'a UNC silent profile'
+    $fileAclCases = @(
+        @{ Label = 'administrators and SYSTEM only'; Sddl = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'; Trusted = $true }
+        @{ Label = 'untrusted owner'; Sddl = 'O:BUD:P(A;;FA;;;SY)(A;;FA;;;BA)'; Trusted = $false }
+        @{ Label = 'untrusted reader'; Sddl = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)'; Trusted = $false }
+    )
+    foreach ($case in $fileAclCases) {
+        $security = New-Object System.Security.AccessControl.FileSecurity
+        $security.SetSecurityDescriptorSddlForm($case.Sddl)
+        if ($trustFile.Invoke($null, @($security.PSObject.BaseObject)) -ne $case.Trusted) {
+            throw "Unexpected packaged profile file trust decision: $($case.Label)"
+        }
+    }
 
     $trustDirectory = $actions.GetMethod('IsTrustedPairingDirectory', [Reflection.BindingFlags]'Static, NonPublic')
     $directoryAclCases = @(
@@ -246,7 +303,7 @@ try {
     }
 
     foreach ($line in $handoffLog) {
-        if ($line.Contains('existing-test-token') -or $line.Contains($tunnelSecret) -or $line.Contains($pairingCode)) {
+        if ($line.Contains('existing-test-token') -or $line.Contains($tunnelSecret) -or $line.Contains($pairingCode) -or $line.Contains($profileToken)) {
             throw 'Installer log contains credential material.'
         }
     }

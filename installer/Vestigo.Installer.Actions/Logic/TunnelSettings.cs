@@ -12,6 +12,7 @@ namespace Vestigo.Installer.Actions.Logic
     public static class TunnelSettings
     {
         public const string Prefix = "VESTIGO_TUNNEL_";
+        public const string Profile = Prefix + "PROFILE";
         public const string Mode = Prefix + "MODE";
         public const string PairingCode = Prefix + "PAIRING_CODE";
         public const string PairingCodeFile = Prefix + "PAIRING_CODE_FILE";
@@ -48,28 +49,33 @@ namespace Vestigo.Installer.Actions.Logic
             (ConnectTimeout, "ConnectTimeout")
         };
 
-        public static IEnumerable<string> Properties =>
+        public static IEnumerable<string> Properties => new[] { Profile }.Concat(LegacyProperties);
+
+        private static IEnumerable<string> LegacyProperties =>
             new[] { Mode, PairingCode, PairingCodeFile }.Concat(Fields.Select(entry => entry.Property));
 
-        internal static IEnumerable<(string Property, string Setting, string? Default)> ManualPrefills =>
-            Fields.Where(entry => entry.Property != Secret).Select(entry =>
-                (entry.Property, entry.Setting, entry.Property switch
-                {
-                    ReconnectMinDelay => "00:00:02",
-                    ReconnectMaxDelay => "00:01:00",
-                    HeartbeatInterval => "00:00:20",
-                    MaxConcurrentStreams => "32",
-                    ConnectTimeout => "00:00:15",
-                    _ => null
-                }));
+        /// <summary>True when a per-field or pairing-code property is set; these are for silent installs only.</summary>
+        public static bool HasLegacyInput(Func<string, string> read) => LegacyProperties.Any(name => Present(read(name)));
 
-        internal static string PrefillProperty(string property) => property + "_PREFILL";
+        internal static string? ReadSaved(JsonObject? saved, string setting) =>
+            saved != null && saved.TryGetIgnoreCase(setting, out JsonNode? value) ? value.StringValue() : null;
 
-        internal static string? ReadPrefill(JsonObject? saved, string setting)
+        /// <summary>Validates the profile path and its exclusivity. Returns null when no profile was supplied.</summary>
+        public static string? ProfilePath(Func<string, string> read)
         {
-            if (saved == null || !saved.TryGetIgnoreCase(setting, out JsonNode? value)) return null;
-            return value.StringValue() ?? (setting == "MaxConcurrentStreams" && value is JsonValue count &&
-                count.TryGetValue(out int number) ? number.ToString(CultureInfo.InvariantCulture) : null);
+            string path = read(Profile).Trim();
+            if (!Present(path)) return null;
+            if (HasLegacyInput(read))
+                throw new ArgumentException(Profile + " cannot be combined with other VESTIGO_TUNNEL_* properties.");
+            RequireAbsolute(Profile, path);
+            return path;
+        }
+
+        public static JsonObject ResolveProfile(TunnelProfile profile, ResolvedSettings listen, Func<byte[], string> storeRelayCa)
+        {
+            ValidateAccess(listen, false, false);
+            byte[]? der = profile.DecodeRelayCaDer();
+            return profile.ToSettingsPatch(der == null ? null : storeRelayCa(der));
         }
 
         public static JsonObject? ReadExisting(string? json)
@@ -85,15 +91,14 @@ namespace Vestigo.Installer.Actions.Logic
             return null;
         }
 
-        public static bool HasPairing(Func<string, string> read) =>
-            Present(read(PairingCode)) || Present(read(PairingCodeFile));
-
         /// <summary>Returns only owned keys to change; an empty patch keeps the saved section untouched.</summary>
         public static JsonObject Resolve(Func<string, string> read, JsonObject? saved, bool preserve,
             ResolvedSettings listen, Func<string, string>? readPairingFile = null,
             bool deferSavedValidation = false, bool preview = false,
             bool deferSavedListen = false, bool deferSavedAuth = false)
         {
+            if (Present(read(Profile)))
+                throw new ArgumentException(Profile + " must be read by elevated setup.");
             string requestedMode = read(Mode).Trim().ToLowerInvariant();
             string code = read(PairingCode).Trim();
             string file = read(PairingCodeFile).Trim();
@@ -253,8 +258,6 @@ namespace Vestigo.Installer.Actions.Logic
                 throw new ArgumentException("Tunnel MaxConcurrentStreams must be between 1 and 256.");
         }
 
-        internal static void ValidatePairingCode(string code) => ReadPairingCode(code, new JsonObject(), out _);
-
         // net48 cannot reference the host's .NET 10 pairing codec. Keep its v1 wire checks in sync;
         // parity tests feed this reader a code emitted by Vestigo.Tunnel.
         private static void ReadPairingCode(string code, JsonObject changes, out string mode)
@@ -312,7 +315,7 @@ namespace Vestigo.Installer.Actions.Logic
             !value.Substring("https://".Length).TrimEnd('/').Contains("/") && !value.EndsWith("//", StringComparison.Ordinal) &&
             new Uri(value).HostNameType is UriHostNameType.Dns or UriHostNameType.IPv4 or UriHostNameType.IPv6;
         private static bool ValidNodeId(string? value) => value != null && Regex.IsMatch(value, @"\A[a-z][a-z0-9-]{1,62}[a-z0-9]\z");
-        internal static bool ValidSecret(string? value) => value != null && value.Length >= 32 && value.Length <= 256 && value.All(IsBase64Url);
+        private static bool ValidSecret(string? value) => value != null && value.Length >= 32 && value.Length <= 256 && value.All(IsBase64Url);
         private static bool ValidPin(string value)
         {
             if (value.Length != 51 || !value.StartsWith("sha256:", StringComparison.Ordinal)) return false;

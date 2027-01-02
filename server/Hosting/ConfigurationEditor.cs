@@ -64,7 +64,8 @@ internal sealed class ConfigurationEditor(VestigoOptions running, IReadOnlyList<
         }
     }
 
-    public ConfigurationSnapshot Save(ConfigurationSnapshot snapshot)
+    /// <param name="pendingRelayCa">Imported certificate, written only if the saved settings still reference it.</param>
+    public ConfigurationSnapshot Save(ConfigurationSnapshot snapshot, PendingRelayCa? pendingRelayCa = null)
     {
         lock (_gate)
         {
@@ -93,14 +94,27 @@ internal sealed class ConfigurationEditor(VestigoOptions running, IReadOnlyList<
             }
             string output = document.ToJsonString(JsonOptions) + "\n";
             string temporary = Path.Combine(VestigoPaths.SettingsDirectory, $".config-{Guid.NewGuid():N}.tmp");
+            string? writtenCa = null;
+            bool published = false;
             try
             {
+                if (pendingRelayCa is not null && string.Equals(candidate.Tunnel.RelayCaCertPath, pendingRelayCa.Path, StringComparison.Ordinal))
+                {
+                    TunnelProfileImport.Write(pendingRelayCa);
+                    writtenCa = pendingRelayCa.Path;
+                }
                 File.WriteAllText(temporary, output, new UTF8Encoding(false));
                 // Replace preserves the destination ACL. The temporary file inherits the secured state directory ACL.
                 if (File.Exists(VestigoPaths.SettingsFilePath)) File.Replace(temporary, VestigoPaths.SettingsFilePath, null);
                 else File.Move(temporary, VestigoPaths.SettingsFilePath);
+                published = true;
             }
-            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+            finally
+            {
+                if (!published && writtenCa is not null) TunnelProfileImport.TryDelete(writtenCa);
+                if (File.Exists(temporary)) File.Delete(temporary);
+            }
+            TunnelProfileImport.RemoveUnused(candidate.Tunnel.RelayCaCertPath, running.Tunnel.RelayCaCertPath);
             return new(values.DeepClone().AsObject(), Revision(output));
         }
     }
