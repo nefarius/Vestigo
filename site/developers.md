@@ -11,7 +11,7 @@ Point an MCP client at a lab PC and let the agent do the install, capture, and a
 
 ## Work on an off-site lab PC
 
-Use the [outbound tunnel](https://github.com/nefarius/Vestigo/blob/master/docs/remote-tunnel.md) for Vestigo MCP calls and supported file, screenshot and consent links. With end-to-end TLS, use `vestigo-connect` as a stdio subprocess or run its authenticated loopback HTTP listener for a Streamable HTTP client. A separate debugger or application port still requires its own network path; the Vestigo tunnel does not forward arbitrary TCP.
+Use the [outbound tunnel](https://github.com/nefarius/Vestigo/blob/master/docs/remote-tunnel.md) for Vestigo MCP calls and supported file, screenshot and consent links. With end-to-end TLS, use `vestigo-connect` as a stdio subprocess or run its authenticated loopback HTTP listener for a Streamable HTTP client. A separate debugger or application port still requires its own network path; the Vestigo tunnel does not forward arbitrary TCP. The [tunnel profile generator](tunnel-profile.md) prepares the settings file for setup.
 
 ## Install a driver
 

@@ -18,7 +18,9 @@ Property defaults are generated in [generated/configuration.md](generated/config
 | `PublicOrigin` | Optional HTTPS origin override for links in `DirectHttps`; no path, query, credentials or fragment. It does not expose `/config`. |
 | `ReconnectMinDelay`, `ReconnectMaxDelay`, `HeartbeatInterval`, `MaxConcurrentStreams`, `ConnectTimeout` | Defaults: 2 seconds, 60 seconds, 20 seconds, 32 streams (allowed range: 1–256) and 15 seconds, respectively. Leave the defaults unless the deployment needs tuning. |
 
-When the full MSI wizard imports a new agent secret or relay CA file, the saved path points to the protected ProgramData copy. `/config`, host JSON, and silent MSI properties still accept explicitly managed paths; the service account must be able to read those files.
+A [tunnel profile](remote-tunnel.md#tunnel-profiles) sets all of these keys at once. Import it with **Import tunnel profile (.json)** on `/config`, in the MSI wizard, or with `VESTIGO_TUNNEL_PROFILE`. Omitted optional keys are cleared and omitted transport keys return to their defaults. The import stores the secret in `AgentSecret`, writes an embedded CA certificate to `<settings directory>/tunnel/relay-ca-<id>.cer`, and applies the profile's optional `apiToken` and `listenPort`. It adds no configuration keys of its own and takes effect on restart.
+
+The import paths differ in a few details. Setup always sets `ListenAddress` to `127.0.0.1` and generates a token when none is available. `/config` keeps an existing loopback address and requires you to supply a missing token. `/config` writes the CA file only on save. It removes unused managed CA files on each save, but keeps the one the running service uses until a save after the next restart. `/config`, host JSON and silent MSI properties still accept explicitly managed paths; the service account must be able to read those files.
 
 ## Local configuration page
 

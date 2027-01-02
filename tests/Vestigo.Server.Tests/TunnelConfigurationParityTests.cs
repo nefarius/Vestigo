@@ -1,7 +1,10 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json.Nodes;
 using Bunit;
+using Microsoft.AspNetCore.Components.Forms;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -13,6 +16,8 @@ using Vestigo.Installer.Actions.Logic;
 using Vestigo.Modules;
 using Vestigo.Security;
 using Vestigo.Tunnel;
+using InstallerProfile = Vestigo.Installer.Actions.Logic.TunnelProfile;
+using TunnelProfile = Vestigo.Tunnel.TunnelProfile;
 
 namespace Vestigo.Server.Tests;
 
@@ -184,108 +189,142 @@ public sealed class TunnelConfigurationParityTests : IDisposable
         Assert.Contains("bearer API token", Assert.Throws<ArgumentException>(() => Write(settings, null)).Message);
     }
 
-    [Fact]
-    public void WizardPairingRequiresInputAndCarriesOnlyTheSelectedSource()
+    public static TheoryData<string, bool> ProfileDocuments()
     {
-        var properties = Properties();
-        SettingsHandoff.Load(properties, null, false, false, false, null);
-        properties.Set(SettingsHandoff.TunnelUiAppliedProperty, "1");
-        properties.Set(SettingsHandoff.TunnelUiModeProperty, SettingsHandoff.TunnelUiPair);
-        properties.Set(SettingsHandoff.ValidateTunnelProperty, SettingsHandoff.ValidateTunnelDetails);
-        properties.Set(TunnelSettings.Secret, "discarded-manual-draft");
-        SettingsHandoff.Apply(properties, null, false, false, false);
-        Assert.Contains("pairing code", properties.Get(SettingsHandoff.ErrorProperty), StringComparison.OrdinalIgnoreCase);
-
-        properties.Set(TunnelSettings.PairingCode, new TunnelPairingCode(RelayUrl, Node, AgentSecret, "e2ee").Encode());
-        SettingsHandoff.Apply(properties, null, false, false, false);
-        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
-        Assert.Equal(AgentSecret, Bind(Write(properties, null)).Tunnel.AgentSecret);
+        string valid = FullProfile().ToJson();
+        string minimal = MinimalProfile().ToJson();
+        string Edit(string key, JsonNode? value)
+        {
+            JsonObject document = JsonNode.Parse(minimal)!.AsObject();
+            document[key] = value;
+            return document.ToJsonString();
+        }
+        return new()
+        {
+            { valid, true },
+            { minimal, true },
+            { Edit("relayUrl", "https://[2001:db8::1]:8443/relay"), true },
+            { Edit("transport", new JsonObject { ["connectTimeout"] = "00:00:00.5" }), true },
+            { Edit("extra", 1), false },
+            { Edit("version", 2), false },
+            { Edit("mode", "direct"), false },
+            { Edit("relayUrl", "http://relay.example.test"), false },
+            { Edit("apiToken", "too-short"), false },
+            { Edit("apiToken", new string('t', 201)), false },
+            { Edit("listenPort", 65536), false },
+            { Edit("publicOrigin", "https://public.example.test"), false },
+            { Edit("relayCaCertPem", "-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----"), false },
+            { Edit("relayCaCertPem", "-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----\n" + "x"), false },
+            { Edit("relayCaCertPem", "-----BEGIN CERTIFICATE-----\nMAUwAwIBAA==\n-----END CERTIFICATE-----"), false },
+            { Edit("transport", new JsonObject { ["heartbeatInterval"] = "00:06:00" }), false },
+            { "not json", false }
+        };
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void WizardPairingFileUsesTunnelAccessWithoutReadingFileUntilElevatedWrite(bool protectedSettings)
+    [MemberData(nameof(ProfileDocuments))]
+    public void InstallerAndHostAgreeOnProfileDocuments(string json, bool accepted)
     {
-        var properties = Properties((TunnelSettings.PairingCodeFile, @"C:\protected\pairing.txt"),
-            (SettingsHandoff.ListenModeProperty, "any"),
-            (SettingsHandoff.AuthModeProperty, "none"),
-            (SettingsHandoff.TokenProperty, ""));
-        SettingsHandoff.Load(properties, null, protectedSettings, protectedSettings, false, null);
-        properties.Set(SettingsHandoff.TunnelUiAppliedProperty, "1");
-        properties.Set(SettingsHandoff.TunnelUiModeProperty, SettingsHandoff.TunnelUiPair);
-        properties.Set(SettingsHandoff.ValidateTunnelProperty, SettingsHandoff.ValidateTunnelDetails);
-
-        SettingsHandoff.Apply(properties, null, protectedSettings, protectedSettings, false);
-        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
-        Assert.Equal("any", properties.Get(SettingsHandoff.ListenModeProperty));
-        Assert.Equal("none", properties.Get(SettingsHandoff.AuthModeProperty));
-
-        properties.Set(SettingsHandoff.ValidateTunnelProperty, "1");
-        properties.Set(SettingsHandoff.ValidateTokenProperty, "1");
-        SettingsHandoff.Apply(properties, null, protectedSettings, protectedSettings, false);
-        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
-        Dictionary<string, string> data = SettingsHandoff.Prepare(properties, protectedSettings, false, null);
-        ResolvedSettings listen = SettingsHandoff.ResolveWrite(data, null);
-        Assert.False(listen.BindsAny);
-        Assert.Equal("token", listen.AuthMode);
-        Assert.NotEmpty(listen.Token);
-        Assert.Throws<ArgumentException>(() => SettingsHandoff.ResolveTunnelWrite(data, null, listen));
-        string code = new TunnelPairingCode(RelayUrl, Node, AgentSecret, "e2ee").Encode();
-        JsonObject tunnel = SettingsHandoff.ResolveTunnelWrite(data, null, listen, path =>
+        if (!accepted)
         {
-            Assert.Equal(@"C:\protected\pairing.txt", path);
-            return code;
-        });
-        Assert.Equal("EndToEndTls", tunnel["Mode"]!.GetValue<string>());
+            string host = Assert.Throws<FormatException>(() => TunnelProfile.Parse(json)).Message;
+            Assert.Equal(host, Assert.Throws<ArgumentException>(() => InstallerProfile.ParseText(json)).Message);
+            return;
+        }
+
+        TunnelProfile profile = TunnelProfile.Parse(json);
+        InstallerProfile installer = InstallerProfile.Parse(Encoding.UTF8.GetBytes(json));
+        Assert.Equal(profile.ToJson(), TunnelProfile.Parse(installer.ToUtf8Json()).ToJson());
+        Assert.Equal(profile.DecodeRelayCaDer(), installer.DecodeRelayCaDer());
+        Assert.Equal(profile.ApiToken, installer.ApiToken);
+        Assert.Equal(profile.ListenPort, installer.ListenPort);
+        Assert.DoesNotContain(AgentSecret, installer.ToString(), StringComparison.Ordinal);
+
+        // Both importers produce the same tunnel settings.
+        string caPath = Path.Combine(_directory, "ca.cer");
+        JsonObject values = new ConfigurationEditor(new VestigoOptions(), ModuleRegistry.All).Load().Values;
+        TunnelProfileImport.Apply(values, profile);
+        JsonObject patch = installer.ToSettingsPatch(caPath);
+        if (patch["RelayCaCertPath"] is not null) values["Tunnel"]!["RelayCaCertPath"] = caPath;
+        Assert.True(JsonNode.DeepEquals(patch, values["Tunnel"]), $"{patch} != {values["Tunnel"]}");
+        Bind(new JsonObject { ["Vestigo"] = values }.ToJsonString()).Tunnel.Validate();
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public void WizardImportsProfile(bool upgrade, bool protectedSettings, bool full)
+    {
+        string? saved = upgrade ? StaleSettings() : null;
+        TunnelProfile profile = full ? FullProfile() : MinimalProfile();
+        var properties = new DictionaryInstallerProperties();
+        OpenWizard(properties, saved, protectedSettings, upgrade);
+        SelectProfile(properties, profile, saved, protectedSettings, upgrade);
+        Assert.Equal(full ? "1" : "0", properties.Get(SettingsHandoff.TunnelProfileHasTokenProperty));
+        FinishWizard(properties, saved, protectedSettings, upgrade);
+        Assert.DoesNotContain(AgentSecret, SettingsHandoff.Describe(properties), StringComparison.Ordinal);
+        Assert.DoesNotContain(ProfileToken, SettingsHandoff.Describe(properties), StringComparison.Ordinal);
+
+        byte[]? storedCa = null;
+        string json = Write(properties, saved, upgrade, storeCa: der => { storedCa = der; return CaPath; });
+        VestigoOptions options = Bind(json);
+        options.Validate();
+        Assert.Equal("127.0.0.1", options.ListenAddress);
+        Assert.Equal(full ? 6042 : upgrade ? 6012 : 5098, options.ListenPort);
+        Assert.Equal(upgrade ? TlsMode.AutoSelfSigned : TlsMode.Off, options.Tls.Mode);
+        string token = Assert.Single(options.ApiTokens);
+        if (full) Assert.Equal(ProfileToken, token);
+        else if (upgrade) Assert.Equal(ApiToken, token);
+        else Assert.Equal(properties.Get(SettingsHandoff.TunnelTokenProperty), token);
+
+        TunnelOptions defaults = new();
+        Assert.Equal(full ? TunnelMode.DirectHttps : TunnelMode.EndToEndTls, options.Tunnel.Mode);
+        Assert.Equal(Node, options.Tunnel.NodeId);
+        Assert.Equal(AgentSecret, options.Tunnel.AgentSecret);
+        Assert.Null(options.Tunnel.AgentSecretFile);
+        Assert.Equal(profile.RelaySpkiPin, options.Tunnel.RelaySpkiPin);
+        Assert.Equal(profile.PublicOrigin, options.Tunnel.PublicOrigin);
+        Assert.Equal(full ? CaPath : null, options.Tunnel.RelayCaCertPath);
+        Assert.Equal(profile.DecodeRelayCaDer(), storedCa);
+        Assert.Equal(full ? 64 : defaults.MaxConcurrentStreams, options.Tunnel.MaxConcurrentStreams);
+        Assert.Equal(defaults.ReconnectMinDelay, options.Tunnel.ReconnectMinDelay);
+        Assert.Equal(defaults.ConnectTimeout, options.Tunnel.ConnectTimeout);
+        if (upgrade) Assert.True(TunnelSettings.ReadExisting(json)!["FutureOption"]!.GetValue<bool>());
     }
 
     [Fact]
-    public void WizardManualModeSwitchDropsDirectOriginButKeepsPortAndCertificate()
+    public void WizardRequiresACapturedProfileAndIgnoresSkippedDrafts()
     {
         var properties = new DictionaryInstallerProperties();
-        SettingsHandoff.Load(properties, null, false, false, false, null);
-        Assert.Equal("any", properties.Get(SettingsHandoff.ListenModeProperty));
-        Assert.Equal("off", properties.Get(SettingsHandoff.TlsModeProperty));
-        properties.Set(SettingsHandoff.TunnelUiAppliedProperty, "1");
-        properties.Set(SettingsHandoff.TunnelUiModeProperty, TunnelSettings.Direct);
+        OpenWizard(properties, null, false, false);
+        properties.Set(SettingsHandoff.TunnelUiModeProperty, SettingsHandoff.TunnelUiProfile);
         properties.Set(SettingsHandoff.ValidateTunnelProperty, SettingsHandoff.ValidateTunnelDetails);
-        properties.Set(TunnelSettings.RelayUrl, RelayUrl);
-        properties.Set(TunnelSettings.NodeId, Node);
-        properties.Set(TunnelSettings.Secret, AgentSecret);
-        properties.Set(TunnelSettings.PublicOrigin, "https://public.example.test");
         SettingsHandoff.Apply(properties, null, false, false, false);
-        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
-        string direct = Write(properties, null);
-        Assert.Equal("https://public.example.test", Bind(direct).Tunnel.PublicOrigin);
+        Assert.Contains("Choose a tunnel profile", properties.Get(SettingsHandoff.ErrorProperty));
+        properties.Set(TunnelSettings.Profile, ProfilePath);
+        SettingsHandoff.Apply(properties, null, false, false, false);
+        Assert.Contains("Select the tunnel profile again", properties.Get(SettingsHandoff.ErrorProperty));
+        Assert.Throws<ArgumentException>(() => Write(properties, null));
 
-        properties.Set(SettingsHandoff.TunnelUiModeProperty, TunnelSettings.EndToEnd);
-        properties.Set(TunnelSettings.PairingCode, "discarded-pairing-draft");
-        SettingsHandoff.Apply(properties, null, false, false, false);
-        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
-        properties.Set(SettingsHandoff.PortProperty, "6042");
+        // Drafts left on the skipped pages must not leak into the profile route.
+        properties.Set(SettingsHandoff.PortProperty, "7000");
+        properties.Set(SettingsHandoff.PortExplicitProperty, "1");
         properties.Set(SettingsHandoff.TlsModeProperty, TlsSettings.ModeCertificate);
-        properties.Set(SettingsHandoff.TlsCertPathProperty, @"C:\certs\server.pfx");
-        properties.Set(SettingsHandoff.ValidateTunnelProperty, "1");
-        properties.Set(SettingsHandoff.ValidateTokenProperty, "1");
-        properties.Set(SettingsHandoff.ValidateTlsProperty, "1");
-        SettingsHandoff.Apply(properties, null, false, false, false);
-        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
+        properties.Set(SettingsHandoff.TlsModeExplicitProperty, "1");
+        SelectProfile(properties, MinimalProfile(), null, false, false);
+        FinishWizard(properties, null, false, false);
+        VestigoOptions options = Bind(Write(properties, null));
+        Assert.Equal(5098, options.ListenPort);
+        Assert.Equal(TlsMode.Off, options.Tls.Mode);
 
-        Dictionary<string, string> data = SettingsHandoff.Prepare(properties, false, false, null);
-        Assert.Empty(data[TunnelSettings.PublicOrigin]);
-        Assert.Empty(data[TunnelSettings.PairingCode]);
-        string updated = Write(properties, direct, upgrade: true);
-        VestigoOptions options = Bind(updated);
-        Assert.Equal(TunnelMode.EndToEndTls, options.Tunnel.Mode);
-        Assert.Null(options.Tunnel.PublicOrigin);
-        Assert.Equal("127.0.0.1", options.ListenAddress);
-        Assert.Equal(6042, options.ListenPort);
-        Assert.Equal(@"C:\certs\server.pfx", options.Tls.CertificatePath);
-
-        properties.Set(TunnelSettings.RelayUrl, "invalid-relay-url");
-        SettingsHandoff.Apply(properties, null, false, false, false);
-        Assert.Contains("absolute HTTPS URL", properties.Get(SettingsHandoff.ErrorProperty));
+        properties.Set(SettingsHandoff.TunnelUiModeProperty, TunnelSettings.Off);
+        var data = SettingsHandoff.Prepare(properties, false, false, null);
+        Assert.Empty(data[TunnelSettings.Profile]);
+        Assert.Empty(data[SettingsHandoff.TunnelProfileSnapshotProperty]);
     }
 
     [Fact]
@@ -297,18 +336,9 @@ public sealed class TunnelConfigurationParityTests : IDisposable
             """;
         const string replacement = "replacement_token_1234567890";
         var properties = new DictionaryInstallerProperties();
-        SettingsHandoff.Load(properties, null, true, true, false, null);
-        properties.Set(SettingsHandoff.TunnelUiAppliedProperty, "1");
-        properties.Set(SettingsHandoff.TunnelUiModeProperty, SettingsHandoff.TunnelUiPair);
-        properties.Set(TunnelSettings.PairingCode, new TunnelPairingCode(RelayUrl, Node, AgentSecret, "e2ee").Encode());
-        properties.Set(SettingsHandoff.ValidateTunnelProperty, SettingsHandoff.ValidateTunnelDetails);
-        SettingsHandoff.Apply(properties, null, true, true, false);
-        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
-
-        properties.Set(SettingsHandoff.ValidateTunnelProperty, "1");
-        properties.Set(SettingsHandoff.ValidateTokenProperty, "1");
-        SettingsHandoff.Apply(properties, null, true, true, false);
-        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
+        OpenWizard(properties, saved, true, true);
+        SelectProfile(properties, MinimalProfile(), saved, true, true);
+        FinishWizard(properties, saved, true, true);
         VestigoOptions keptToken = Bind(Write(properties, saved, upgrade: true));
         Assert.Equal("127.0.0.1", keptToken.ListenAddress);
         Assert.Equal(6012, keptToken.ListenPort);
@@ -317,16 +347,20 @@ public sealed class TunnelConfigurationParityTests : IDisposable
         properties.Set(SettingsHandoff.TunnelAuthUiModeProperty, ListenSettings.UiAuthReplace);
         SettingsHandoff.Apply(properties, null, true, true, false);
         Assert.Contains("Enter an API token", properties.Get(SettingsHandoff.ErrorProperty));
+        // An abandoned empty draft does not matter once the profile supplies a token.
+        SelectProfile(properties, FullProfile(), saved, true, true);
+        FinishWizard(properties, saved, true, true);
+        Assert.Equal([ProfileToken], Bind(Write(properties, saved, upgrade: true)).ApiTokens);
+
+        SelectProfile(properties, MinimalProfile(), saved, true, true);
         properties.Set(SettingsHandoff.TunnelTokenProperty, replacement);
-        SettingsHandoff.Apply(properties, null, true, true, false);
-        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
+        FinishWizard(properties, saved, true, true);
         Assert.Equal([replacement], Bind(Write(properties, saved, upgrade: true)).ApiTokens);
 
         foreach (string mode in new[] { TunnelSettings.Off, TunnelSettings.Keep })
         {
             properties.Set(SettingsHandoff.TunnelUiModeProperty, mode);
-            SettingsHandoff.Apply(properties, null, true, true, false);
-            Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
+            FinishWizard(properties, saved, true, true);
             string result = Write(properties, saved, upgrade: true);
             VestigoOptions normalAccess = Bind(result);
             Assert.Equal("::", normalAccess.ListenAddress);
@@ -369,91 +403,216 @@ public sealed class TunnelConfigurationParityTests : IDisposable
     }
 
     [Fact]
-    public void FreshManualWizardShowsHostDefaultsWithoutAddingOverrides()
+    public void SilentProfileForcesLoopbackAndTokenAuth()
     {
-        var properties = Properties();
-        PrefillManual(properties, null, false, false);
-        var host = new TunnelOptions();
-        Assert.Equal(host.ReconnectMinDelay.ToString("c", CultureInfo.InvariantCulture), properties.Get(TunnelSettings.ReconnectMinDelay));
-        Assert.Equal(host.ReconnectMaxDelay.ToString("c", CultureInfo.InvariantCulture), properties.Get(TunnelSettings.ReconnectMaxDelay));
-        Assert.Equal(host.HeartbeatInterval.ToString("c", CultureInfo.InvariantCulture), properties.Get(TunnelSettings.HeartbeatInterval));
-        Assert.Equal(host.MaxConcurrentStreams.ToString(CultureInfo.InvariantCulture), properties.Get(TunnelSettings.MaxConcurrentStreams));
-        Assert.Equal(host.ConnectTimeout.ToString("c", CultureInfo.InvariantCulture), properties.Get(TunnelSettings.ConnectTimeout));
-        Assert.Empty(SettingsHandoff.Prepare(properties, false, false, null)[TunnelSettings.ConnectTimeout]);
-        Assert.Empty(properties.Get(TunnelSettings.Secret));
-    }
-
-    [Theory]
-    [InlineData(false, "12", "00:00:27")]
-    [InlineData(true, "32", "00:00:15")]
-    public void UntouchedManualPrefillPreservesSavedSettingsButEditsWin(bool protectedSettings,
-        string shownStreams, string shownTimeout)
-    {
-        const string saved = """
-            {"Vestigo":{"ListenAddress":"127.0.0.1","ApiTokens":["old_test_token_12345"],
-              "Tunnel":{"Mode":"EndToEndTls","RelayUrl":"https://relay.example.test","NodeId":"test-node",
-                "AgentSecret":"agent_TestSecret_0123456789abcdefghijk","MaxConcurrentStreams":12,"ConnectTimeout":"00:00:27"}}}
-            """;
-        var properties = Properties();
-        PrefillManual(properties, protectedSettings ? null : saved, protectedSettings, true);
-        Assert.Equal(shownStreams, properties.Get(TunnelSettings.MaxConcurrentStreams));
-        Assert.Equal(shownTimeout, properties.Get(TunnelSettings.ConnectTimeout));
-        Assert.Empty(properties.Get(TunnelSettings.Secret));
-        properties.Set(TunnelSettings.MaxConcurrentStreams, "64");
-        PrefillManual(properties, protectedSettings ? null : saved, protectedSettings, true);
-        var data = SettingsHandoff.Prepare(properties, true, false, null);
-        var listen = SettingsHandoff.ResolveWrite(data, ListenSettings.ReadExisting(saved));
-        var patch = SettingsHandoff.ResolveTunnelWrite(data, TunnelSettings.ReadExisting(saved), listen);
-        Assert.Equal(64, patch["MaxConcurrentStreams"]!.GetValue<int>());
-        Assert.False(patch.ContainsKey("ConnectTimeout"));
-        Assert.Equal("00:00:27", TunnelSettings.ReadExisting(ListenSettings.Merge(saved, listen, tunnel: patch))!
-            ["ConnectTimeout"]!.GetValue<string>());
-    }
-
-    [Fact]
-    public void WizardImportsOnlyExplicitRuntimeFileChanges()
-    {
-        var patch = new JsonObject
+        DictionaryInstallerProperties Silent(params (string, string)[] extra)
         {
-            ["Mode"] = "EndToEndTls", ["AgentSecretFile"] = @"C:\Users\alice\agent.txt",
-            ["RelayCaCertPath"] = @"C:\Users\alice\ca.pem"
-        };
-        SettingsHandoff.ImportWizardTunnelFiles(patch, property => @"C:\ProgramData\tunnel\" + property);
-        Assert.Equal(@"C:\ProgramData\tunnel\" + TunnelSettings.SecretFile, patch["AgentSecretFile"]!.GetValue<string>());
-        Assert.Equal(@"C:\ProgramData\tunnel\" + TunnelSettings.RelayCaCertPath, patch["RelayCaCertPath"]!.GetValue<string>());
-        patch.Remove("RelayCaCertPath");
-        patch["AgentSecretFile"] = null;
-        SettingsHandoff.ImportWizardTunnelFiles(patch, _ => throw new InvalidOperationException("Unexpected file import"));
+            var properties = new DictionaryInstallerProperties();
+            properties.Set(TunnelSettings.Profile, ProfilePath);
+            foreach ((string key, string value) in extra) properties.Set(key, value);
+            return properties;
+        }
+
+        VestigoOptions fresh = Bind(Write(Silent(), null, profile: MinimalProfile()));
+        fresh.Validate();
+        Assert.Equal("127.0.0.1", fresh.ListenAddress);
+        Assert.Single(fresh.ApiTokens);
+        Assert.Equal(TlsMode.Off, fresh.Tls.Mode);
+
+        const string open = """{"Vestigo":{"ListenAddress":"::","ListenPort":6012,"ApiTokens":[]}}""";
+        VestigoOptions upgraded = Bind(Write(Silent((SettingsHandoff.PortProperty, "6100")), open, upgrade: true, profile: MinimalProfile()));
+        upgraded.Validate();
+        Assert.Equal(6100, upgraded.ListenPort);
+
+        VestigoOptions full = Bind(Write(Properties((TunnelSettings.Profile, ProfilePath), (SettingsHandoff.TokenProperty, ProfileToken)),
+            StaleSettings(), installed: true, profile: FullProfile(), storeCa: _ => CaPath));
+        full.Validate();
+        Assert.Equal([ProfileToken], full.ApiTokens);
+        Assert.Equal(6042, full.ListenPort);
+        Assert.Equal(TlsMode.AutoSelfSigned, full.Tls.Mode);
+        Assert.Equal(CaPath, full.Tunnel.RelayCaCertPath);
+
+        foreach ((string key, string value) in new[]
+        {
+            (SettingsHandoff.ListenModeProperty, "any"), (SettingsHandoff.AuthModeProperty, "none"),
+            (SettingsHandoff.PortProperty, "6100"), (SettingsHandoff.TokenProperty, ApiToken)
+        })
+        {
+            string error = Assert.Throws<ArgumentException>(() => Write(Silent((key, value)), null, profile: FullProfile())).Message;
+            Assert.Contains(key + " conflicts", error);
+            Assert.DoesNotContain(ApiToken, error);
+        }
+        Assert.Contains("cannot be combined", Assert.Throws<ArgumentException>(() =>
+            Write(Silent((TunnelSettings.Mode, "e2ee")), null, profile: FullProfile())).Message);
+        Assert.Contains("absolute path", Assert.Throws<ArgumentException>(() =>
+            Write(Silent((TunnelSettings.Profile, "profile.json")), null, profile: FullProfile())).Message);
+
+        // A snapshot supplied on the command line is never trusted by a silent install.
+        var forged = Silent((SettingsHandoff.TunnelProfileSnapshotProperty, Convert.ToBase64String(FullProfile().ToUtf8Json())));
+        Assert.Equal(TunnelMode.EndToEndTls, Bind(Write(forged, null, profile: MinimalProfile())).Tunnel.Mode);
     }
 
     [Fact]
-    public void WizardSnapshotsDoNotFollowAnInactiveFileSource()
+    public async Task ConfigPageImportsProfileAndWritesCaOnlyOnSave()
     {
-        var properties = Properties((TunnelSettings.SecretFile, @"C:\Users\alice\agent.txt"));
-        string snapshot = SettingsHandoff.FileSnapshotProperty(TunnelSettings.SecretFile);
-        properties.Set(snapshot, Convert.ToBase64String(Encoding.UTF8.GetBytes(AgentSecret)));
-        var silent = SettingsHandoff.Prepare(properties, false, false, null);
-        Assert.Empty(silent[snapshot]);
-        Assert.NotEmpty(silent[TunnelSettings.SecretFile]);
+        string stale = StaleSettings();
+        File.WriteAllText(VestigoPaths.SettingsFilePath, stale);
+        VestigoOptions running = Bind(stale);
+        var editor = new ConfigurationEditor(running, ModuleRegistry.All);
+        await using BunitContext context = ConfigContext(editor, running, new TunnelRuntimeStatus(null));
+        IRenderedComponent<ConfigPage> cut = context.Render<ConfigPage>();
+        Assert.Contains("Import tunnel profile (.json)", cut.Markup, StringComparison.Ordinal);
 
-        PrefillManual(properties, null, false, false);
-        var manual = SettingsHandoff.Prepare(properties, false, false, null);
-        Assert.NotEmpty(manual[snapshot]);
-        properties.Set(SettingsHandoff.TunnelUiModeProperty, SettingsHandoff.TunnelUiPair);
-        var pairing = SettingsHandoff.Prepare(properties, false, false, null);
-        Assert.Empty(pairing[snapshot]);
-        Assert.Empty(pairing[TunnelSettings.SecretFile]);
+        Upload(cut, MinimalProfile().ToJson().Replace(AgentSecret, AgentSecret + "!"));
+        cut.WaitForAssertion(() => Assert.Contains("Invalid tunnel profile", cut.Markup, StringComparison.Ordinal));
+        Assert.DoesNotContain(AgentSecret, cut.Markup, StringComparison.Ordinal);
+
+        Upload(cut, FullProfile().ToJson());
+        cut.WaitForAssertion(() => Assert.Contains($"Tunnel profile for {Node} imported", cut.Markup, StringComparison.Ordinal));
+        Assert.False(Directory.Exists(TunnelProfileImport.Directory));
+        Click(cut, "Reload saved settings");
+        Click(cut, "Save settings");
+        Assert.False(Directory.Exists(TunnelProfileImport.Directory));
+        Assert.Equal("old-node", Bind(File.ReadAllText(VestigoPaths.SettingsFilePath)).Tunnel.NodeId);
+
+        Upload(cut, FullProfile().ToJson());
+        cut.WaitForAssertion(() => Assert.Contains($"Tunnel profile for {Node} imported", cut.Markup, StringComparison.Ordinal));
+        Click(cut, "Save settings");
+        Assert.Contains("Saved. Restart Vestigo", cut.Markup, StringComparison.Ordinal);
+        string savedJson = File.ReadAllText(VestigoPaths.SettingsFilePath);
+        VestigoOptions saved = Bind(savedJson);
+        saved.Validate();
+        Assert.Equal("127.0.0.1", saved.ListenAddress);
+        Assert.Equal(6042, saved.ListenPort);
+        Assert.Equal([ProfileToken], saved.ApiTokens);
+        Assert.Equal(TlsMode.AutoSelfSigned, saved.Tls.Mode);
+        Assert.Equal(TunnelMode.DirectHttps, saved.Tunnel.Mode);
+        Assert.Null(saved.Tunnel.AgentSecretFile);
+        Assert.Equal(64, saved.Tunnel.MaxConcurrentStreams);
+        string ca = saved.Tunnel.RelayCaCertPath!;
+        Assert.Matches(@"relay-ca-[0-9a-f]{32}\.cer$", ca);
+        Assert.Equal(CaDer, File.ReadAllBytes(ca));
+        Assert.True(JsonNode.DeepEquals(TunnelSettings.ReadExisting(savedJson),
+            TunnelSettings.ReadExisting(Write(new DictionaryInstallerProperties(), savedJson, installed: true))));
+
+        Upload(cut, MinimalProfile().ToJson());
+        cut.WaitForAssertion(() => Assert.Contains($"Tunnel profile for {Node} imported", cut.Markup, StringComparison.Ordinal));
+        Click(cut, "Save settings");
+        TunnelOptions replaced = Bind(File.ReadAllText(VestigoPaths.SettingsFilePath)).Tunnel;
+        Assert.Null(replaced.RelayCaCertPath);
+        Assert.Null(replaced.RelaySpkiPin);
+        Assert.Null(replaced.PublicOrigin);
+        Assert.Equal(32, replaced.MaxConcurrentStreams);
+        Assert.False(File.Exists(ca));
     }
 
-    private static void PrefillManual(DictionaryInstallerProperties properties, string? json, bool protectedSettings, bool upgrade)
+    [Fact]
+    public void EditorKeepsTheRunningCaAndLeavesNoFileAfterAFailedSave()
     {
-        SettingsHandoff.Load(properties, json, protectedSettings, upgrade, false, null);
-        properties.Set(SettingsHandoff.TunnelUiModeProperty, TunnelSettings.EndToEnd);
+        var editor = new ConfigurationEditor(new VestigoOptions(), ModuleRegistry.All);
+        ConfigurationSnapshot snapshot = editor.Load();
+        PendingRelayCa pending = TunnelProfileImport.Apply(snapshot.Values, FullProfile())!;
+        snapshot.Values["ListenPort"] = 0;
+        Assert.Throws<InvalidOperationException>(() => editor.Save(snapshot, pending));
+        Assert.False(File.Exists(pending.Path));
+        snapshot.Values["ListenPort"] = 5098;
+        editor.Save(snapshot, pending);
+        Assert.True(File.Exists(pending.Path));
+
+        var restarted = new ConfigurationEditor(Bind(File.ReadAllText(VestigoPaths.SettingsFilePath)), ModuleRegistry.All);
+        snapshot = restarted.Load();
+        Assert.Null(TunnelProfileImport.Apply(snapshot.Values, MinimalProfile()));
+        restarted.Save(snapshot);
+        Assert.True(File.Exists(pending.Path)); // The running tunnel reloads it on reconnect.
+
+        var later = new ConfigurationEditor(Bind(File.ReadAllText(VestigoPaths.SettingsFilePath)), ModuleRegistry.All);
+        later.Save(later.Load());
+        Assert.False(File.Exists(pending.Path));
+    }
+
+    private const string ProfileToken = "profile_api_token_0123456789";
+    private const string ProfilePath = @"C:\Secure\lab.vestigo-tunnel.json";
+    private static readonly byte[] CaDer = CreateCa();
+    private string CaPath => Path.Combine(_directory, "stored-ca.cer");
+
+    private static byte[] CreateCa()
+    {
+        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using X509Certificate2 certificate = new CertificateRequest("CN=Vestigo test CA", key, HashAlgorithmName.SHA256)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        return certificate.RawData;
+    }
+
+    private static TunnelProfile MinimalProfile() => new(TunnelProfile.EndToEndTls, RelayUrl, Node, AgentSecret);
+
+    private static TunnelProfile FullProfile() => new(TunnelProfile.DirectHttps, RelayUrl, Node, AgentSecret, Pin,
+        TunnelProfile.CertificateToPem(CaDer), "https://public.example.test", ProfileToken, 6042,
+        new TunnelProfileTransport(HeartbeatInterval: TimeSpan.FromSeconds(30), MaxConcurrentStreams: 64));
+
+    private string StaleSettings() => new JsonObject
+    {
+        ["Vestigo"] = new JsonObject
+        {
+            ["ListenAddress"] = "::",
+            ["ListenPort"] = 6012,
+            ["ApiTokens"] = new JsonArray(ApiToken),
+            ["Tls"] = new JsonObject { ["Mode"] = "AutoSelfSigned" },
+            ["Tunnel"] = new JsonObject
+            {
+                ["Mode"] = "DirectHttps", ["RelayUrl"] = "https://old.example.test", ["NodeId"] = "old-node",
+                ["AgentSecretFile"] = Path.Combine(_directory, "old.txt"), ["RelaySpkiPin"] = Pin,
+                ["RelayCaCertPath"] = Path.Combine(_directory, "old.cer"), ["PublicOrigin"] = "https://old.example.test",
+                ["ReconnectMinDelay"] = "00:00:05", ["MaxConcurrentStreams"] = 8, ["ConnectTimeout"] = "00:00:40",
+                ["FutureOption"] = true
+            }
+        }
+    }.ToJsonString();
+
+    private static void OpenWizard(DictionaryInstallerProperties properties, string? saved, bool protectedSettings, bool upgrade)
+    {
+        SettingsHandoff.Load(properties, protectedSettings ? null : saved, protectedSettings, upgrade, false, null);
         properties.Set(SettingsHandoff.TunnelUiAppliedProperty, "1");
-        properties.Set(SettingsHandoff.ValidateTunnelProperty, SettingsHandoff.PrefillTunnelDetails);
-        SettingsHandoff.Apply(properties, json, protectedSettings, upgrade, false);
+    }
+
+    private static void SelectProfile(DictionaryInstallerProperties properties, TunnelProfile profile, string? saved,
+        bool protectedSettings, bool upgrade)
+    {
+        properties.Set(SettingsHandoff.TunnelUiModeProperty, SettingsHandoff.TunnelUiProfile);
+        properties.Set(TunnelSettings.Profile, ProfilePath);
+        properties.Set(SettingsHandoff.ValidateTunnelProperty, SettingsHandoff.ValidateTunnelDetails);
+        SettingsHandoff.StoreProfileSnapshot(properties, InstallerProfile.Parse(profile.ToUtf8Json()));
+        SettingsHandoff.Apply(properties, protectedSettings ? null : saved, protectedSettings, upgrade, false);
         Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
     }
+
+    private static void FinishWizard(DictionaryInstallerProperties properties, string? saved, bool protectedSettings, bool upgrade)
+    {
+        properties.Set(SettingsHandoff.ValidateTunnelProperty, "1");
+        properties.Set(SettingsHandoff.ValidateTokenProperty, "1");
+        properties.Set(SettingsHandoff.ValidateTlsProperty, "1");
+        SettingsHandoff.Apply(properties, protectedSettings ? null : saved, protectedSettings, upgrade, false);
+        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
+    }
+
+    private static BunitContext ConfigContext(ConfigurationEditor editor, VestigoOptions running, ITunnelRuntimeStatus status)
+    {
+        BunitContext context = new();
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        context.Services.AddMudServices();
+        context.Services.AddSingleton(editor);
+        context.Services.AddSingleton(running);
+        context.Services.AddSingleton<ITlsRuntimeInfo>(TlsRuntimeInfo.Disabled);
+        context.Services.AddSingleton(status);
+        context.Services.AddSingleton<IHostApplicationLifetime, TestLifetime>();
+        context.Services.AddSingleton<ServiceRestart>();
+        return context;
+    }
+
+    private static void Upload(IRenderedComponent<ConfigPage> cut, string json) =>
+        cut.FindComponent<InputFile>().UploadFiles(InputFileContent.CreateFromText(json, "profile.json"));
+
+    private static void Click(IRenderedComponent<ConfigPage> cut, string label) =>
+        cut.FindAll("button").Single(button => button.TextContent.Trim() == label).Click();
 
     [Fact]
     public async Task ConfigPageLoadsMsiSettingsAppliesPairingAndSavesWithoutLeakingClientCredentials()
@@ -469,15 +628,7 @@ public sealed class TunnelConfigurationParityTests : IDisposable
         var status = new TunnelRuntimeStatus(Pin);
         status.Transition(TunnelConnectionState.Connected);
 
-        await using BunitContext context = new();
-        context.JSInterop.Mode = JSRuntimeMode.Loose;
-        context.Services.AddMudServices();
-        context.Services.AddSingleton(editor);
-        context.Services.AddSingleton(running);
-        context.Services.AddSingleton<ITlsRuntimeInfo>(TlsRuntimeInfo.Disabled);
-        context.Services.AddSingleton<ITunnelRuntimeStatus>(status);
-        context.Services.AddSingleton<IHostApplicationLifetime, TestLifetime>();
-        context.Services.AddSingleton<ServiceRestart>();
+        await using BunitContext context = ConfigContext(editor, running, status);
         IRenderedComponent<ConfigPage> cut = context.Render<ConfigPage>();
 
         Assert.Contains("Status: Connected", cut.Markup, StringComparison.Ordinal);
@@ -557,12 +708,23 @@ public sealed class TunnelConfigurationParityTests : IDisposable
     }
 
     private static string Write(DictionaryInstallerProperties properties, string? json, bool upgrade = false,
-        bool installed = false, Func<string, string>? readFile = null)
+        bool installed = false, Func<string, string>? readFile = null, TunnelProfile? profile = null,
+        Func<byte[], string>? storeCa = null)
     {
         SettingsHandoff.Load(properties, json, settingsProtected: false, isUpgrade: upgrade, isInstalled: installed, log: null);
         IDictionary<string, string> data = SettingsHandoff.Prepare(properties, upgrade, installed, null);
-        ResolvedSettings resolved = SettingsHandoff.ResolveWrite(data, ListenSettings.ReadExisting(json));
-        JsonObject patch = SettingsHandoff.ResolveTunnelWrite(data, TunnelSettings.ReadExisting(json), resolved, readFile);
+        InstallerProfile? imported = SettingsHandoff.ReadProfileWrite(data, path =>
+        {
+            Assert.Equal(ProfilePath, path);
+            return (profile ?? throw new InvalidOperationException("Unexpected profile read.")).ToUtf8Json();
+        });
+        ExistingSettings? existing = ListenSettings.ReadExisting(json);
+        ResolvedSettings resolved = imported is null ? SettingsHandoff.ResolveWrite(data, existing) :
+            SettingsHandoff.ResolveProfileWrite(data, existing, imported);
+        JsonObject patch = imported is null
+            ? SettingsHandoff.ResolveTunnelWrite(data, TunnelSettings.ReadExisting(json), resolved, readFile)
+            : SettingsHandoff.ResolveProfileTunnelWrite(imported, resolved,
+                storeCa ?? (_ => Path.Combine(Path.GetTempPath(), "stored-ca.cer")));
         return ListenSettings.Merge(json, resolved, tls: SettingsHandoff.ResolveTlsWrite(data, TlsSettings.ReadExisting(json)), tunnel: patch);
     }
 

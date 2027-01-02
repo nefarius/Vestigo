@@ -11,7 +11,7 @@ Treat the lab PC as a remote pair of hands. The agent installs the build, puts t
 
 ## Reach an off-site test rig
 
-For a machine that cannot accept an inbound connection, use the [outbound tunnel](https://github.com/nefarius/Vestigo/blob/master/docs/remote-tunnel.md) with a loopback Windows listener and a Vestigo API token. Check tool discovery and run a representative screenshot or file transfer before scheduling a long test. Verify on the network the rig actually uses: a proxy that allows ordinary HTTPS may still block WebSocket upgrades or terminate an idle stream. Open `/config` on the rig itself if you need to change settings.
+For a machine that cannot accept an inbound connection, use the [outbound tunnel](https://github.com/nefarius/Vestigo/blob/master/docs/remote-tunnel.md) with a loopback Windows listener and a Vestigo API token. Check tool discovery and run a representative screenshot or file transfer before scheduling a long test. Verify on the network the rig actually uses: a proxy that allows ordinary HTTPS may still block WebSocket upgrades or terminate an idle stream. Open `/config` on the rig itself if you need to change settings. Prepare a [tunnel profile](tunnel-profile.md) for each rig ahead of time so setup only needs that file.
 
 ## Install and uninstall a build
 

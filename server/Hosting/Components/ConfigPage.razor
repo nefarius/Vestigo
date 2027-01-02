@@ -18,6 +18,7 @@
     <MudText Class="mb-4">Edit machine settings, then save and restart Vestigo to apply them. Restart interrupts active jobs and client connections.</MudText>
     <MudAlert Severity="Severity.Warning" Class="mb-4">This page exposes credentials and privileged settings to local users. Keep this route private and never forward it through a proxy.</MudAlert>
     <ConfigTunnel @key="_tunnelCardKey" ApplyPairing="@(_snapshot is null ? default : EventCallback.Factory.Create<string>(this, ApplyPairingCode))"
+                  ImportProfile="@(_snapshot is null ? default : EventCallback.Factory.Create<byte[]?>(this, ImportTunnelProfile))"
                   Disabled="_restarting" />
     @if (Tls.Enabled)
     {
@@ -39,7 +40,7 @@
         <MudTextField T="string" @bind-Value="_search" Label="Find a setting" Immediate="true" Variant="Variant.Outlined" Class="mb-4" />
         <MudExpansionPanels MultiExpansion="true" @key="_panelsKey">
             <MudExpansionPanel Text="Host, paths and capture limits" Expanded="true" KeepContentAlive="true">
-                <ConfigFields Values="_snapshot.Values" ScalarsOnly="true" Search="@_search" ValidityChanged="FieldValidity" />
+                <ConfigFields @key="_hostFieldsRevision" Values="_snapshot.Values" ScalarsOnly="true" Search="@_search" ValidityChanged="FieldValidity" />
             </MudExpansionPanel>
             @foreach (var group in _snapshot.Values)
             {
@@ -85,6 +86,8 @@
     private bool _confirmRestart;
     private bool _restarting;
     private int _tunnelFieldsRevision;
+    private int _hostFieldsRevision;
+    private PendingRelayCa? _pendingRelayCa;
     private readonly HashSet<string> _invalidFields = [];
     private string ConnectSnippet
     {
@@ -138,10 +141,42 @@
             _severity = Severity.Error;
         }
     }
+    private void ImportTunnelProfile(byte[]? content)
+    {
+        if (_snapshot is null || _restarting) return;
+        if (content is null)
+        {
+            _message = "Could not read the tunnel profile. Choose a .json file of at most 1.25 MiB.";
+            _severity = Severity.Error;
+            return;
+        }
+        try
+        {
+            TunnelProfile profile = TunnelProfile.Parse(content);
+            _pendingRelayCa = TunnelProfileImport.Apply(_snapshot.Values, profile);
+            _tunnelFieldsRevision++;
+            _hostFieldsRevision++;
+            _invalidFields.RemoveWhere(path => !path.Contains(':') || path.StartsWith("Tunnel:", StringComparison.OrdinalIgnoreCase));
+            string summary = $"Tunnel profile for {profile.NodeId} imported. Save and restart to apply it.";
+            if (profile.Mode == TunnelProfile.DirectHttps)
+                summary += " Direct HTTPS lets the relay see plaintext requests.";
+            bool missingToken = !TunnelProfileImport.Tokens(_snapshot.Values).Any();
+            if (missingToken) summary += " Add a bearer token to ApiTokens before saving.";
+            _message = summary;
+            _severity = missingToken ? Severity.Warning : Severity.Info;
+        }
+        catch (FormatException exception)
+        {
+            // Profile errors are fixed messages and never contain supplied values.
+            _message = exception.Message;
+            _severity = Severity.Error;
+        }
+    }
     protected override void OnInitialized() => Load();
     private void ReplaceSnapshot(ConfigurationSnapshot snapshot)
     {
         _snapshot = snapshot;
+        _pendingRelayCa = null;
         _panelsKey = new();
         _tunnelCardKey = new();
     }
@@ -156,7 +191,7 @@
         if (_invalidFields.Count > 0) return;
         try
         {
-            ReplaceSnapshot(Editor.Save(_snapshot!));
+            ReplaceSnapshot(Editor.Save(_snapshot!, _pendingRelayCa));
             _message = "Saved. Restart Vestigo to apply the configuration.";
             _severity = Severity.Success;
         }

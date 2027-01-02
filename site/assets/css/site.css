@@ -307,3 +307,48 @@ a {
 @media (max-width: 640px) {
   .content h1 { font-size: 1.7rem; }
 }
+
+.tp-tool [hidden] { display: none !important; }
+.tp-section { margin: 0 0 1.2rem; padding: 1.2rem 1.3rem; }
+.tp-tool .tp-privacy,
+.tp-tool .tp-warning { padding: 0.7rem 1rem; border-radius: 8px; border-left: 4px solid var(--on); background: #d7eee0; }
+.tp-tool .tp-warning { border-left-color: var(--gated); background: #f6dede; }
+.tp-field { margin: 0 0 0.9rem; min-width: 0; }
+.tp-field > label, .tp-label, .tp-tool legend { display: block; font-weight: 600; margin-bottom: 0.25rem; padding: 0; }
+.tp-tool fieldset { border: 0; margin: 0 0 0.9rem; padding: 0; min-width: 0; }
+.tp-modes label { display: flex; gap: 0.6rem; align-items: baseline; margin: 0.3rem 0; cursor: pointer; }
+.tp-tool input[type="text"], .tp-tool input[type="password"], .tp-tool textarea {
+  width: 100%; min-width: 0; padding: 0.5rem 0.65rem; font: inherit; color: var(--ink);
+  background: #fff; border: 1px solid #a9a290; border-radius: 6px;
+}
+.tp-tool textarea { font-family: "Cascadia Mono", "Consolas", monospace; font-size: 0.9rem; resize: vertical; }
+.tp-tool input[type="file"] { max-width: 100%; font: inherit; font-size: 0.92rem; }
+.tp-tool input[aria-invalid="true"] { border-color: var(--gated); box-shadow: 0 0 0 1px var(--gated); }
+.tp-tool :is(input, textarea, button, summary, pre):focus-visible,
+.tp-tool div:has(.tp-file-input:focus-visible) .tp-file-button { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tp-masked { -webkit-text-security: disc; }
+.tp-masked::placeholder { -webkit-text-security: none; }
+.tp-row, .tp-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; position: relative; }
+.tp-row input[type="password"], .tp-row input[type="text"] { flex: 1 1 16rem; }
+.tp-tool button, .tp-file-button {
+  padding: 0.45rem 0.9rem; font: inherit; font-weight: 600; color: var(--ink); background: var(--paper);
+  border: 1px solid #a9a290; border-radius: 6px; cursor: pointer; overflow-wrap: anywhere; max-width: 100%;
+}
+.tp-tool button:hover:not(:disabled), .tp-file-button:hover { border-color: var(--accent); color: var(--accent); }
+.tp-tool button.tp-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.tp-tool button.tp-primary:hover:not(:disabled) { background: #963a16; }
+.tp-tool button:disabled { opacity: 0.5; cursor: not-allowed; }
+.tp-file-input { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
+.tp-tool .tp-hint { color: var(--muted); font-size: 0.88rem; margin: 0.3rem 0 0; }
+.tp-tool #tp-summary, .tp-transport .tp-hint { margin-bottom: 0.7rem; }
+.tp-tool .tp-error, .tp-tool .tp-status-error { color: var(--gated); }
+.tp-tool .tp-error { font-size: 0.88rem; margin: 0.3rem 0 0; }
+.tp-tool .tp-status { margin: 0.7rem 0; color: var(--on); overflow-wrap: anywhere; }
+.tp-tool .tp-status.tp-status-error { color: var(--gated); }
+.tp-tool .tp-error:empty, .tp-tool .tp-status:empty { margin: 0; }
+.tp-tool details { border-top: 1px solid var(--line); padding-top: 0.8rem; }
+.tp-tool summary { font-weight: 600; cursor: pointer; }
+.tp-tool details[open] summary { margin-bottom: 0.9rem; }
+.tp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0 1rem; }
+.tp-tool pre { max-height: 24rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: "Cascadia Mono", "Consolas", monospace; font-size: 0.85rem; }
+.tp-check { display: inline-block; margin-bottom: 0.8rem; cursor: pointer; }

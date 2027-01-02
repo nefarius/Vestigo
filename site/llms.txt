@@ -11,7 +11,7 @@ Key facts:
 - When setting up Vestigo for a user, ask what they need it for before installing so the relevant default-off modules and action gates (`Devices`, `Processes`, `RemoteDebugger`, `Desktop`/`Input`, `Diagnostics`, `Performance`, `WindowsServicing`, `Registry`, `ConfigSnapshots`, `Audio`, `DebugOutput`, and reboot/uninstall/logon gates) can be activated on install.
 - Opt-in `ConfigSnapshots` needs `Files`. `create_config_snapshot`, `list_config_snapshots`, `delete_config_snapshot`, `diff_config_snapshot`, and `restore_config_snapshot` keep named snapshots of files in a Read and Write root: exact bytes and encoding, attributes, and NTFS SDDL, plus drift inspection, conflict-checked rollback with verification, and TTL retention. Copies stay in the protected spool. File snapshots only; no registry writes.
 - `/mcp` is the MCP endpoint. `/health` is anonymous. `/config` is localhost-only local administration and must never be proxied.
-- The opt-in outbound tunnel requires a loopback Windows listener and a Vestigo API token. Blind mode uses independently authenticated end-to-end TLS through a self-hosted or invite-only relay; self-hosted Direct HTTPS instead exposes payloads to the relay. The tunnel does not expose `/config` or arbitrary HTTP routes.
+- The opt-in outbound tunnel requires a loopback Windows listener and a Vestigo API token. Blind mode uses independently authenticated end-to-end TLS through a self-hosted or invite-only relay; self-hosted Direct HTTPS instead exposes payloads to the relay. The tunnel does not expose `/config` or arbitrary HTTP routes. Set it up by importing a `vestigo-tunnel-profile` JSON file in the MSI wizard, with `VESTIGO_TUNNEL_PROFILE`, or on `/config`.
 - Powerful modules stay off until enabled. Individual actions have separate gates even after a module is on. Full HTTPS/TLS (`Vestigo:Tls` + `vestigo-connect`) is optional and reserved for power users; Vestigo assumes most users operate on their own internal (V)LANs and know when they need a VPN or similar.
 - This file covers the project site. Follow Booklet links for agent-oriented workflows, then Documentation for tool contracts and security.
 
@@ -24,6 +24,7 @@ Short GitHub Pages booklet for developers and QA operators pointing an MCP clien
 - [Developers](developers/index.md): Driver and application workflows: install, capture, inspect, attach
 - [QA](qa/index.md): Test-rig workflows: install, screenshot, drive the UI, config snapshots, servicing, collect evidence
 - [Security](security/index.md): Tokens, roots, modules that stay off, separate gates, and plugin trust
+- [Tunnel profile](tunnel-profile/index.md): Browser-local generator, CLI commands, and format for remote tunnel profiles
 
 ## Documentation
 
@@ -35,7 +36,7 @@ Primary reference from the public repository. These are the source Markdown file
 - [Limitations](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/limitations.md): Bounds, refusals, elevation, and session context
 - [Windows service](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/windows-service.md): MSI, listen modes, firewall, and silent install
 - [Automated and multi-machine deployment](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/deployment.md): Fleet rollouts via WinRM, Intune, SCCM, Ansible, GPO, and golden images
-- [Remote tunnel](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/remote-tunnel.md): Invite-only pairing, self-hosted relay, and stdio or authenticated loopback HTTP access
+- [Remote tunnel](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/remote-tunnel.md): Tunnel profiles, invite-only pairing, self-hosted relay, and stdio or authenticated loopback HTTP access
 - [Architecture](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/architecture.md): Host, modules, and MCP pipeline
 - [External plugins](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/plugins.md): Manifests, trust, API 1.1 providers, and deployment
 - [Windows servicing diagnostics](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/windows-servicing.md): Opt-in read-only Windows Update and CBS/DISM tools
@@ -47,7 +48,7 @@ Primary reference from the public repository. These are the source Markdown file
 
 Skip these unless you need generated catalogs, build/release detail, or the full booklet in one file.
 
-- [Full booklet](llms-full.txt): Concatenated Markdown of the five booklet pages
+- [Full booklet](llms-full.txt): Concatenated Markdown of all booklet pages
 - [MCP tool catalog](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/generated/mcp-tools.md): Generated parameter catalog (large)
 - [Configuration defaults](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/generated/configuration.md): Generated configuration catalog
 - [Building](https://raw.githubusercontent.com/nefarius/Vestigo/master/docs/building.md): Local build, WiX, and tests

@@ -55,16 +55,24 @@ internal sealed class NodeRegistry(RelayOptions options)
 
     private static bool IsHash(string? value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigit);
 
-    public IssuedNode Add(string id, bool direct, string origin)
+    /// <param name="beforeCommit">Runs under the registry lock. Throwing leaves the registry unchanged.</param>
+    public IssuedNode Add(string id, bool direct, string origin, Action<IssuedNode>? beforeCommit = null)
     {
         ValidateId(id);
-        return Update(state => Issue(state, id, direct, origin, rotate: false));
+        return Update(state => Prepared(Issue(state, id, direct, origin, rotate: false), beforeCommit));
     }
 
-    public IssuedNode Rotate(string id, string origin)
+    public IssuedNode Rotate(string id, string origin, Action<IssuedNode>? beforeCommit = null)
     {
         ValidateId(id);
-        return Update(state => Issue(state, id, GetNode(state, id).AllowDirectHttp, origin, rotate: true));
+        return Update(state => Prepared(
+            Issue(state, id, GetNode(state, id).AllowDirectHttp, origin, rotate: true), beforeCommit));
+    }
+
+    private static IssuedNode Prepared(IssuedNode node, Action<IssuedNode>? beforeCommit)
+    {
+        beforeCommit?.Invoke(node);
+        return node;
     }
 
     public void Revoke(string id)

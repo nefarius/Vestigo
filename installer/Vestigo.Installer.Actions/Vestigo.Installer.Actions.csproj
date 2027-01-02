@@ -8,7 +8,13 @@
     <Platforms>AnyCPU</Platforms>
     <ImplicitUsings>disable</ImplicitUsings>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <DefineConstants>$(DefineConstants);VESTIGO_INSTALLER_LOGIC</DefineConstants>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The strict tunnel profile reader is shared with Vestigo.Tunnel. -->
+    <Compile Include="..\..\tunnel\Vestigo.Tunnel\TunnelProfileReader.cs" Link="Logic\TunnelProfileReader.cs" />
+  </ItemGroup>
 
   <ItemGroup>
     <Reference Include="System.Windows.Forms" />

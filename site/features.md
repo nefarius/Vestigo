@@ -7,7 +7,7 @@ description: Vestigo feature booklet for developers and QA personnel.
 
 ## Off-site access
 
-The opt-in outbound tunnel reaches a relay over secure WebSockets without opening an inbound Vestigo port. With `vestigo-connect` and an independently trusted Vestigo endpoint pin or CA, the relay cannot read the application payload. For a trusted self-hosted relay, opt into Direct HTTPS to use a standard HTTP MCP client with path or wildcard DNS routing. Only selected Vestigo routes are tunneled. [Set up a remote tunnel](https://github.com/nefarius/Vestigo/blob/master/docs/remote-tunnel.md).
+The opt-in outbound tunnel reaches a relay over secure WebSockets without opening an inbound Vestigo port. With `vestigo-connect` and an independently trusted Vestigo endpoint pin or CA, the relay cannot read the application payload. For a trusted self-hosted relay, opt into Direct HTTPS to use a standard HTTP MCP client with path or wildcard DNS routing. Only selected Vestigo routes are tunneled. [Set up a remote tunnel](https://github.com/nefarius/Vestigo/blob/master/docs/remote-tunnel.md). Prepare the connection once with the [tunnel profile generator](tunnel-profile.md) or `vestigo-relay`, then import that single file in setup or on `/config`.
 
 ## Local settings
 

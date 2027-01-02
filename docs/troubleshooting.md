@@ -9,6 +9,9 @@
 
 ## Remote tunnel
 
+- **A tunnel profile is rejected:** the message names the field to fix. Check it against the [profile schema](remote-tunnel.md#tunnel-profiles). Omit unused optional fields, because `null` is rejected. A relay CA must be one certificate, so extract the root from a bundle.
+- **Setup cannot read the tunnel profile:** in the wizard, copy the file to a regular folder on a fixed local drive. For `/qn`, the file must be owned by and accessible only to SYSTEM and Administrators in a protected directory; see [remote tunnel properties](deployment.md#remote-tunnel-properties).
+- **Setup reports that `VESTIGO_TUNNEL_*` properties need a silent install:** the wizard imports only profiles. Add `/qn` or convert the settings to a profile.
 - **The service does not start after enabling the tunnel:** verify that the TCP listener is loopback-only, a Vestigo API token is configured, and the tunnel has one usable agent-secret source. In End-to-end TLS mode, also check whether the service can load its Vestigo certificate.
 - **The tunnel does not connect:** open `/config` directly on the Windows host to check the running status. Check the relay origin, node ID, relay agent credential, TLS trust and outbound WebSocket support for the service account. If the relay uses Direct HTTPS, check all three opt-ins (relay, node and Vestigo).
 - **`vestigo-connect` fails TLS verification:** distinguish the outer relay certificate from the inner Vestigo certificate. Verify the inner pin through a trusted channel independent of the relay before updating it. For CA validation, use the correct endpoint DNS name in `--url`. Do not bypass either TLS check.
