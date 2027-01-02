@@ -144,10 +144,43 @@ try {
     $relativeRefused = $false
     try { [void]$capture.Invoke($null, @('VESTIGO_TUNNEL_PAIRING_CODE_FILE', 'pairing file.txt')) }
     catch {
-        if ($_.Exception.InnerException -isnot [IO.IOException]) { throw }
+        $cause = $_.Exception
+        while ($cause -and $cause -isnot [IO.IOException]) { $cause = $cause.InnerException }
+        if (-not $cause) { throw }
         $relativeRefused = $true
     }
     if (-not $relativeRefused) { throw 'Wizard capture accepted a relative path.' }
+
+    $caPath = Join-Path $extracted 'relay-ca.cer'
+    $key = [Security.Cryptography.RSACng]::new(2048)
+    try {
+        $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
+            'CN=Vestigo installer test', $key, [Security.Cryptography.HashAlgorithmName]::SHA256,
+            [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $certificate = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddMinutes(-1), [DateTimeOffset]::UtcNow.AddDays(1))
+        try { $der = $certificate.RawData } finally { $certificate.Dispose() }
+    } finally { $key.Dispose() }
+    $expectedCa = [Convert]::ToBase64String($der)
+    [IO.File]::WriteAllBytes($caPath, $der)
+    if ([Convert]::ToBase64String($capture.Invoke($null, @('VESTIGO_TUNNEL_RELAY_CA_CERT_PATH', $caPath))) -ne $expectedCa) {
+        throw 'Wizard could not capture a DER relay certificate.'
+    }
+    $pem = "-----BEGIN CERTIFICATE-----`r`n" +
+        [Convert]::ToBase64String($der, [Base64FormattingOptions]::InsertLineBreaks) + "`r`n-----END CERTIFICATE-----`r`n"
+    [IO.File]::WriteAllText($caPath, $pem, [Text.Encoding]::ASCII)
+    if ([Convert]::ToBase64String($capture.Invoke($null, @('VESTIGO_TUNNEL_RELAY_CA_CERT_PATH', $caPath))) -ne $expectedCa) {
+        throw 'Wizard could not capture a PEM relay certificate.'
+    }
+    [IO.File]::WriteAllText($caPath, 'Not a certificate')
+    $invalidCaRefused = $false
+    try { [void]$capture.Invoke($null, @('VESTIGO_TUNNEL_RELAY_CA_CERT_PATH', $caPath)) }
+    catch {
+        $cause = $_.Exception
+        while ($cause -and $cause -isnot [FormatException]) { $cause = $cause.InnerException }
+        if (-not $cause) { throw }
+        $invalidCaRefused = $true
+    }
+    if (-not $invalidCaRefused) { throw 'Wizard capture accepted a malformed relay certificate.' }
 
     $trustDirectory = $actions.GetMethod('IsTrustedPairingDirectory', [Reflection.BindingFlags]'Static, NonPublic')
     $directoryAclCases = @(

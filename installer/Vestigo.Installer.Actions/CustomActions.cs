@@ -7,6 +7,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -14,6 +15,7 @@ using System.Threading;
 using System.Windows.Forms;
 
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 using Vestigo.Installer.Actions.Logic;
 
@@ -75,8 +77,10 @@ namespace Vestigo.Installer.Actions
                             selected = dialog.FileName;
                     }
                 }
-                catch (Exception ex) when (!(ex is OutOfMemoryException))
+                catch (Exception)
                 {
+                    // This callback can run on a worker thread; an escaping managed exception
+                    // would terminate msiexec rather than return failure to the wizard.
                     failed = true;
                 }
             }
@@ -121,6 +125,13 @@ namespace Vestigo.Installer.Actions
         [DllImport("user32.dll", ExactSpelling = true)]
         private static extern IntPtr GetForegroundWindow();
 
+        // The net48 DTF project does not use the server's generated Win32 bindings.
+        // The caller owns the stream/handle; the API writes at most capacity UTF-16 characters.
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path,
+            uint capacity, uint flags);
+
         // Only published by the client-side wizard. The elevated action consumes bytes,
         // never the wizard's source path, even if the file is replaced after clicking Next.
         [CustomAction]
@@ -160,6 +171,16 @@ namespace Vestigo.Installer.Actions
             using (FileStream stream = file.Open(FileMode.Open, FileAccess.Read, FileShare.Read))
             using (BinaryReader reader = new BinaryReader(stream))
             {
+                // Path checks before open provide early feedback but do not identify
+                // the opened file if a directory entry changes in the meantime.
+                string expected = @"\\?\" + file.FullName;
+                var target = new StringBuilder(expected.Length + 1);
+                uint length = GetFinalPathNameByHandleW(stream.SafeFileHandle, target, (uint)target.Capacity, 0);
+                if (length == 0 || length >= target.Capacity ||
+                    !string.Equals(expected, target.ToString(), StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("The opened file does not match the selected local path.");
+                LocalTunnelFile(file.FullName);
+
                 byte[] bytes = reader.ReadBytes(limit + 1);
                 if (bytes.Length == 0 || bytes.Length > limit) throw new IOException();
                 if (property == TunnelSettings.SecretFile)
@@ -171,7 +192,26 @@ namespace Vestigo.Installer.Actions
                 }
                 if (property == TunnelSettings.PairingCodeFile)
                     TunnelSettings.ValidatePairingCode(DecodeTunnelText(bytes).Trim());
+                if (property == TunnelSettings.RelayCaCertPath)
+                    return ReadRelayCaCertificate(bytes);
                 return bytes;
+            }
+        }
+
+        private static byte[] ReadRelayCaCertificate(byte[] bytes)
+        {
+            try
+            {
+                // Restrict input to a public certificate before constructing X509Certificate2:
+                // the net48 constructor also accepts containers that may carry private keys.
+                if (X509Certificate2.GetCertContentType(bytes) != X509ContentType.Cert)
+                    throw new FormatException("Select an X.509 certificate in PEM or DER format.");
+                using (var certificate = new X509Certificate2(bytes))
+                    return certificate.RawData;
+            }
+            catch (global::System.Security.Cryptography.CryptographicException)
+            {
+                throw new FormatException("Select an X.509 certificate in PEM or DER format.");
             }
         }
 

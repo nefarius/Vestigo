@@ -804,7 +804,7 @@ static class ListenPage
                 ("Property", TunnelSettings.PairingCodeFile), ("Text", "{260}")),
             Browse("PairingFileBrowse", TunnelSettings.PairingCodeFile, 298, 110),
             Control("PairingHint", "Text", 20, 137, 330, 50,
-                "Setup imports the code into protected settings without changing your file. Use a pairing code from a relay you trust."));
+                "Choose a file on a fixed local drive, without links. Setup imports the code without changing your file. Use a code from a relay you trust."));
 
         (string Property, string Label, string Limit)[] inputs =
         [
@@ -837,7 +837,7 @@ static class ListenPage
             if (browse) controls.Add(Browse("Browse" + i, property, 298, y));
         }
         controls.Add(Control("ManualHint", "Text", 20, 216, 332, 17,
-            "Selected files are copied into protected settings storage. Blank keeps saved values; - clears optional text."));
+            "Fixed local drive, no links. Blank keeps; - clears optional text."));
         XElement details = WizardDialog(TunnelManualDialogId, "Remote tunnel settings",
             "Configure the relay, credentials, and optional transport settings.", controls.ToArray());
         foreach (XElement dialog in new[] { pairing, details })

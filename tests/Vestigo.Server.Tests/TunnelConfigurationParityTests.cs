@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
 using Bunit;
@@ -96,9 +97,9 @@ public sealed class TunnelConfigurationParityTests : IDisposable
     {
         var host = new TunnelOptions { Mode = TunnelMode.EndToEndTls, RelayUrl = RelayUrl, NodeId = Node, AgentSecret = AgentSecret };
         if (field == nameof(TunnelOptions.HeartbeatInterval))
-            host.HeartbeatInterval = TimeSpan.ParseExact(input, "c", System.Globalization.CultureInfo.InvariantCulture);
+            host.HeartbeatInterval = TimeSpan.ParseExact(input, "c", CultureInfo.InvariantCulture);
         else
-            host.MaxConcurrentStreams = int.Parse(input, System.Globalization.CultureInfo.InvariantCulture);
+            host.MaxConcurrentStreams = int.Parse(input, CultureInfo.InvariantCulture);
 
         var installer = Properties((TunnelSettings.Mode, TunnelSettings.EndToEnd), (TunnelSettings.RelayUrl, RelayUrl),
             (TunnelSettings.NodeId, Node), (TunnelSettings.Secret, AgentSecret),
@@ -373,11 +374,11 @@ public sealed class TunnelConfigurationParityTests : IDisposable
         var properties = Properties();
         PrefillManual(properties, null, false, false);
         var host = new TunnelOptions();
-        Assert.Equal(host.ReconnectMinDelay.ToString("c"), properties.Get(TunnelSettings.ReconnectMinDelay));
-        Assert.Equal(host.ReconnectMaxDelay.ToString("c"), properties.Get(TunnelSettings.ReconnectMaxDelay));
-        Assert.Equal(host.HeartbeatInterval.ToString("c"), properties.Get(TunnelSettings.HeartbeatInterval));
-        Assert.Equal(host.MaxConcurrentStreams.ToString(), properties.Get(TunnelSettings.MaxConcurrentStreams));
-        Assert.Equal(host.ConnectTimeout.ToString("c"), properties.Get(TunnelSettings.ConnectTimeout));
+        Assert.Equal(host.ReconnectMinDelay.ToString("c", CultureInfo.InvariantCulture), properties.Get(TunnelSettings.ReconnectMinDelay));
+        Assert.Equal(host.ReconnectMaxDelay.ToString("c", CultureInfo.InvariantCulture), properties.Get(TunnelSettings.ReconnectMaxDelay));
+        Assert.Equal(host.HeartbeatInterval.ToString("c", CultureInfo.InvariantCulture), properties.Get(TunnelSettings.HeartbeatInterval));
+        Assert.Equal(host.MaxConcurrentStreams.ToString(CultureInfo.InvariantCulture), properties.Get(TunnelSettings.MaxConcurrentStreams));
+        Assert.Equal(host.ConnectTimeout.ToString("c", CultureInfo.InvariantCulture), properties.Get(TunnelSettings.ConnectTimeout));
         Assert.Empty(SettingsHandoff.Prepare(properties, false, false, null)[TunnelSettings.ConnectTimeout]);
         Assert.Empty(properties.Get(TunnelSettings.Secret));
     }
