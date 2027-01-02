@@ -70,6 +70,15 @@ public sealed class InstallerTunnelNavigationTests
         Assert.Equal([TunnelSettings.Profile], bound);
     }
 
+    [Fact]
+    public void TunnelPageIsMarkedAsBeta()
+    {
+        Assert.EndsWith("Remote tunnel (Beta)", (string)Control("VestigoTunnelDlg", "Title").Attribute("Text")!);
+        string style = (string)Assert.Single(Ui.Elements(Wix + "TextStyle")).Attribute("Id")!;
+        Assert.Equal("{\\" + style + "}Beta feature", (string?)Control("VestigoTunnelDlg", "BetaTitle").Attribute("Text"));
+        Assert.Contains("in beta", (string?)Control("VestigoTunnelDlg", "BetaNote").Attribute("Text"), StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(TunnelSettings.Off, false, false)]
     [InlineData(TunnelSettings.Keep, true, false)]
@@ -89,6 +98,9 @@ public sealed class InstallerTunnelNavigationTests
         foreach (string control in new[] { "ProfileLabel", "ProfileEdit", "ProfileBrowse", "ProfileHint" })
             Assert.Equal(forced, Visible("VestigoTunnelDlg", control, properties));
         Assert.Equal(!forced, Visible("VestigoTunnelDlg", "Requirements", properties));
+        Assert.True(Visible("VestigoTunnelDlg", "BetaTitle", properties));
+        Assert.True(Visible("VestigoTunnelDlg", "BetaNote", properties));
+        AssertBodyFitsWithoutOverlap("VestigoTunnelDlg", properties);
         Assert.Equal(!protectedSettings, Visible("VestigoAccessDlg", "ListenChoice", properties));
         Assert.Equal(protectedSettings, Visible("VestigoAccessDlg", "ProtectedListenChoice", properties));
         Assert.Equal(!forced && !protectedSettings, Visible("VestigoAuthDlg", "AuthChoice", properties));
@@ -191,6 +203,24 @@ public sealed class InstallerTunnelNavigationTests
         bool visible = Matches(show, properties);
         Assert.NotEqual(visible, Matches(hide, properties));
         return visible;
+    }
+
+    private static void AssertBodyFitsWithoutOverlap(string dialog, IInstallerProperties properties)
+    {
+        int top = (int)Control(dialog, "BannerLine").Attribute("Y")!;
+        int bottom = (int)Control(dialog, "BottomLine").Attribute("Y")!;
+        var body = Dialog(dialog).Elements(Wix + "Control")
+            .Where(control => Visible(control, properties))
+            .Select(control => (Id: (string)control.Attribute("Id")!, X: (int)control.Attribute("X")!,
+                Y: (int)control.Attribute("Y")!, W: (int)control.Attribute("Width")!, H: (int)control.Attribute("Height")!))
+            .Where(box => box.Y > top && box.Y < bottom).ToArray();
+        foreach (var a in body)
+        {
+            Assert.True(a.Y + a.H <= bottom, $"{a.Id} extends past the dialog body.");
+            foreach (var b in body.Where(b => b.Id != a.Id))
+                Assert.False(a.X < b.X + b.W && b.X < a.X + a.W && a.Y < b.Y + b.H && b.Y < a.Y + a.H,
+                    $"{a.Id} overlaps {b.Id}.");
+        }
     }
 
     private static int Order(XElement publish) => (int)publish.Attribute("Order")!;

@@ -79,7 +79,7 @@ With token mode and no token on the command line (and none stored), the installe
 
 ## Remote tunnel
 
-The **Remote tunnel** page follows the license and offers three choices: **Off (LAN / localhost only)**, **Set up using a tunnel profile (.json)** and **Keep existing tunnel settings**. Leave the tunnel **Off** for ordinary LAN or localhost use and the usual listener and authentication choices. For an off-site PC, prepare a [tunnel profile](remote-tunnel.md#tunnel-profiles) with `vestigo-relay` or the [tunnel profile generator](https://nefarius.github.io/Vestigo/tunnel-profile/) first.
+The **Remote tunnel (Beta)** page follows the license. It marks remote tunnel support as a beta feature and offers three choices: **Off (LAN / localhost only)**, **Set up using a tunnel profile (.json)** and **Keep existing tunnel settings**. Leave the tunnel **Off** for ordinary LAN or localhost use and the usual listener and authentication choices. For an off-site PC, prepare a [tunnel profile](remote-tunnel.md#tunnel-profiles) with `vestigo-relay` or the [tunnel profile generator](https://nefarius.github.io/Vestigo/tunnel-profile/) first.
 
 Select the profile with **Browse...** or paste its path. The file must be readable by your Windows account, at most 1.25 MiB, and on a fixed local drive with no links or other reparse points in the path. Copy files from network shares or removable drives to a regular local folder first. You do not need to change file permissions. Setup reads and validates the file when you select **Next** and leaves the original and its permissions unchanged.
 

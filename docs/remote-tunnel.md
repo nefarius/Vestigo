@@ -1,5 +1,7 @@
 # Remote tunnel
 
+> **Beta:** Remote tunnel support is in beta. It may not work reliably yet and can change in future releases.
+
 Vestigo can reach a relay from a Windows lab machine behind NAT, CGNAT, or an outbound-only firewall. The Windows host opens an outbound secure WebSocket (WSS); it does not need an inbound Vestigo port or a VPN driver. The tunnel is off by default. When enabled, Vestigo requires a loopback listener and at least one API token. Local HTTP can remain on: the local setting `Vestigo:Tls:Mode = Off` does not turn off either the outbound WSS encryption or the inner TLS in `EndToEndTls`.
 
 | Mode | MCP client | Trust boundary |
@@ -12,7 +14,7 @@ Neither mode exposes `/config` or is a general-purpose proxy. See the [security 
 ## Invite-only quick start
 
 1. Get an invitation from the operator of a relay you can reach, or [run your own relay](#self-host-a-relay). The software can be used with an operator-hosted relay; this release does not deploy a public relay or provide anonymous enrollment. Redeem an operator-issued invite according to that operator's instructions, or accept credentials for a node the operator provisioned for you.
-2. Get a [tunnel profile](#tunnel-profiles) for the node, or create one from its pairing code. In Windows setup, choose **Set up using a tunnel profile (.json)** on the **Remote tunnel** page and select the file. Setup limits access to localhost and requires an API token. On an existing installation, open `/config` directly on the host, choose **Import tunnel profile (.json)**, then save and restart. You can still paste a pairing code there and select **Use pairing code** after configuring a loopback listener and API token. Keep profiles and pairing codes private: they contain the agent secret, and they carry no trust information for the Vestigo endpoint.
+2. Get a [tunnel profile](#tunnel-profiles) for the node, or create one from its pairing code. In Windows setup, choose **Set up using a tunnel profile (.json)** on the **Remote tunnel (Beta)** page and select the file. Setup limits access to localhost and requires an API token. On an existing installation, open `/config` directly on the host, choose **Import tunnel profile (.json)**, then save and restart. You can still paste a pairing code there and select **Use pairing code** after configuring a loopback listener and API token. Keep profiles and pairing codes private: they contain the agent secret, and they carry no trust information for the Vestigo endpoint.
 3. Check the running connection status on the **Remote tunnel** card in `/config`. Obtain the Vestigo endpoint SPKI pin from the same card and convey it to the MCP workstation over a trusted channel independent of the relay. If using a CA-issued endpoint certificate instead, use a CA you independently trust and an endpoint name matching the certificate.
 4. Configure `vestigo-connect` with the relay URL, node ID and **relay client credential**, plus the endpoint URL, endpoint pin or CA and a **Vestigo API token**. These are separate credentials: the relay client credential is not the Vestigo API token, and the Windows host's relay agent secret is not a client credential. Test MCP tool discovery before relying on the connection for lab automation.
 
@@ -37,7 +39,7 @@ The [tunnel profile generator](https://nefarius.github.io/Vestigo/tunnel-profile
 
 ### Import a profile
 
-- **Setup wizard:** on the **Remote tunnel** page, choose **Set up using a tunnel profile (.json)** and select the file.
+- **Setup wizard:** on the **Remote tunnel (Beta)** page, choose **Set up using a tunnel profile (.json)** and select the file.
 - **Silent setup:** pass the absolute path of a protected file in `VESTIGO_TUNNEL_PROFILE`.
 - **`/config`:** open the page directly on the host, choose **Import tunnel profile (.json)** on the **Remote tunnel** card, review the pending values, then save and restart. Nothing is written before you save. The pairing-code field and the individual tunnel settings remain available there.
 

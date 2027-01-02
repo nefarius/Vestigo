@@ -16,7 +16,7 @@ Prefer to work disconnected? [Download the offline copy](https://nefarius.github
 
 1. Get a pairing code or relay credentials from your relay operator. The [remote tunnel guide](https://github.com/nefarius/Vestigo/blob/master/docs/remote-tunnel.md) explains how to run your own relay.
 2. Create the profile with the generator or with `vestigo-relay`.
-3. In Vestigo setup, choose **Set up using a tunnel profile (.json)** on the **Remote tunnel** page and select the file. On an installed PC, open `/config` locally, choose **Import tunnel profile (.json)**, then save and restart.
+3. In Vestigo setup, choose **Set up using a tunnel profile (.json)** on the **Remote tunnel (Beta)** page and select the file. On an installed PC, open `/config` locally, choose **Import tunnel profile (.json)**, then save and restart.
 4. Delete the file when setup is done.
 
 Importing a profile limits Vestigo to localhost, requires an API token, and replaces all earlier tunnel settings. Local HTTPS is left as it is.

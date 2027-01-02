@@ -616,6 +616,9 @@ static class ListenPage
         // Order 10 overrides the stock WixUI publish events for the same controls.
         return new XElement(
             Wix + "UI",
+            new XElement(Wix + "TextStyle", new XAttribute("Id", BetaStyle), new XAttribute("FaceName", "Tahoma"),
+                new XAttribute("Size", 9), new XAttribute("Bold", "yes"),
+                new XAttribute("Red", 160), new XAttribute("Green", 70), new XAttribute("Blue", 0)),
             tunnelDialog,
             accessDialog,
             authDialog,
@@ -749,6 +752,7 @@ static class ListenPage
             Publish("NewDialog", AuthDialogId, 4, ProfileSelected + " AND NOT (" + ProfileHasToken + ")"));
     }
 
+    const string BetaStyle = "Vestigo_Font_Beta";
     const string ProfileSelected = SettingsHandoff.TunnelUiModeProperty + "=\"" + SettingsHandoff.TunnelUiProfile + "\"";
     const string ProfileHasToken = SettingsHandoff.TunnelProfileHasTokenProperty + "=\"1\"";
 
@@ -757,24 +761,29 @@ static class ListenPage
         const string noError = "VESTIGO_INPUT_ERROR = \"\"";
         const string hasError = "VESTIGO_INPUT_ERROR <> \"\"";
         const string noProfile = "NOT (" + ProfileSelected + ")";
-        XElement choices = Control("TunnelMode", "RadioButtonGroup", 20, 56, 330, 60, null,
+        XElement choices = Control("TunnelMode", "RadioButtonGroup", 20, 94, 330, 54, null,
             ("Property", SettingsHandoff.TunnelUiModeProperty));
         choices.Add(new XElement(Wix + "RadioButtonGroup", new XAttribute("Property", SettingsHandoff.TunnelUiModeProperty),
             Radio(TunnelSettings.Off, 0, "Off (LAN / localhost only)"),
-            Radio(SettingsHandoff.TunnelUiProfile, 20, "Set up using a tunnel profile (.json)"),
-            Radio(TunnelSettings.Keep, 40, "Keep existing tunnel settings (recommended on upgrade)")));
-        XElement dialog = WizardDialog(TunnelDialogId, "Remote tunnel",
+            Radio(SettingsHandoff.TunnelUiProfile, 18, "Set up using a tunnel profile (.json)"),
+            Radio(TunnelSettings.Keep, 36, "Keep existing tunnel settings (recommended on upgrade)")));
+        XElement dialog = WizardDialog(TunnelDialogId, "Remote tunnel (Beta)",
             "Reach Vestigo from outside your network through your relay.", choices,
-            WithShow(Control("ProfileLabel", "Text", 20, 124, 330, 13, "Tunnel profile file",
+            Control("BetaTitle", "Text", 20, 52, 330, 13, "{\\" + BetaStyle + "}Beta feature",
+                ("Transparent", "yes"), ("NoPrefix", "yes")),
+            Control("BetaNote", "Text", 20, 66, 330, 24,
+                "Remote tunnel support is in beta. It may not work reliably yet and can change in future releases.",
+                ("Transparent", "yes"), ("NoPrefix", "yes")),
+            WithShow(Control("ProfileLabel", "Text", 20, 154, 330, 12, "Tunnel profile file",
                 ("Transparent", "yes"), ("NoPrefix", "yes")), ProfileSelected),
-            WithShow(Control("ProfileEdit", "Edit", 20, 139, 274, 15, null,
+            WithShow(Control("ProfileEdit", "Edit", 20, 167, 274, 15, null,
                 ("Property", TunnelSettings.Profile), ("Text", "{260}")), ProfileSelected),
-            WithShow(Browse("ProfileBrowse", TunnelSettings.Profile, 298, 139), ProfileSelected),
-            WithShow(Control("ProfileHint", "Text", 20, 164, 330, 64,
+            WithShow(Browse("ProfileBrowse", TunnelSettings.Profile, 298, 167), ProfileSelected),
+            WithShow(Control("ProfileHint", "Text", 20, 188, 330, 42,
                 "Choose a profile on a fixed local drive, without links. Setup imports it without changing your file. " +
                 "Vestigo will listen on localhost only and require an API token. Use a profile only from a source you trust.",
                 ("Transparent", "yes"), ("NoPrefix", "yes")), ProfileSelected),
-            WithShow(Control("Requirements", "Text", 20, 128, 330, 64,
+            WithShow(Control("Requirements", "Text", 20, 156, 330, 60,
                 "A remote tunnel connects outward to your relay, so no inbound firewall rule is needed. " +
                 "Create a profile with vestigo-relay or the tunnel profile generator on the Vestigo website.",
                 ("Transparent", "yes"), ("NoPrefix", "yes")), noProfile, startHidden: false));
