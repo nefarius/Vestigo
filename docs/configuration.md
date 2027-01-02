@@ -280,7 +280,7 @@ Preferred remote-access setup (any interface `::`, plain HTTP with no TLS, and a
 
 `vestigo-connect` is a cross-platform Native AOT stdio-to-HTTPS MCP bridge for the **optional power-user HTTPS setup** (`Tls:Mode` is not `Off`). For the preferred plain HTTP setup on an internal (V)LAN or VPN (`Tls:Mode` is `Off`), you do not need `vestigo-connect` — connect MCP clients directly to `http://<host>:5098/mcp` with `Authorization: Bearer <token>`.
 
-GitHub Releases attach `win-x64`, `linux-x64`, and `osx-arm64` archives; the MSI does not install it. When `Tls:Mode` is not `Off`, point an MCP agent at the binary instead of `https://host:5098/mcp` and copy the SPKI SHA-256 pin from `/config` (or the service startup log). The snippet on that page does not assign `VESTIGO_TOKEN`; the child process inherits it from the environment.
+GitHub Releases attach `win-x64`, `linux-x64`, and usually `osx-arm64` archives; the MSI does not install it. When `Tls:Mode` is not `Off`, point an MCP agent at the binary instead of `https://host:5098/mcp` and copy the SPKI SHA-256 pin from `/config` (or the service startup log). The snippet on that page does not assign `VESTIGO_TOKEN`; the child process inherits it from the environment.
 
 ```json
 {

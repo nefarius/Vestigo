@@ -292,7 +292,7 @@ public class UpdateFeedTests
         Assert.Contains("publish-connect:", workflow, StringComparison.Ordinal);
         Assert.Contains("relay/Vestigo.Relay/packages.lock.json", workflow, StringComparison.Ordinal);
         Assert.Contains("publish-relay:", workflow, StringComparison.Ordinal);
-        Assert.Contains("needs: [build-installer, publish-connect, publish-relay, tunnel-integration]", workflow,
+        Assert.Contains("needs: [build-installer, publish-connect, publish-connect-macos, publish-relay, tunnel-integration]", workflow,
             StringComparison.Ordinal);
         Assert.Contains("vestigo-connect-win-x64.zip", workflow, StringComparison.Ordinal);
         Assert.Contains("publish-x64/input-helper/Vestigo.InputHelper.exe", workflow, StringComparison.Ordinal);

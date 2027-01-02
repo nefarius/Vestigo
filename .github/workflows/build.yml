@@ -160,9 +160,6 @@ jobs:
           - os: ubuntu-latest
             rid: linux-x64
             binary: vestigo-connect
-          - os: macos-latest
-            rid: osx-arm64
-            binary: vestigo-connect
     runs-on: ${{ matrix.os }}
     env:
       SIGN_RELAY_SERVER: ${{ vars.SIGN_RELAY_SERVER }}
@@ -210,6 +207,35 @@ jobs:
         with:
           name: vestigo-connect-${{ matrix.rid }}
           path: dist/vestigo-connect-${{ matrix.rid }}.*
+          if-no-files-found: error
+          retention-days: 3
+
+  # macOS runners are often unavailable. This job waits a bounded time and then continues without the build.
+  publish-connect-macos:
+    needs: [build, security, osv]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Build vestigo-connect for macOS
+        id: macos
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/optional-macos-connect.sh
+
+      - name: Upload vestigo-connect
+        if: steps.macos.outputs.built == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: vestigo-connect-osx-arm64
+          path: dist/vestigo-connect-osx-arm64.tar.gz
           if-no-files-found: error
           retention-days: 3
 
@@ -624,7 +650,7 @@ jobs:
           artifact-name: ${{ github.event.repository.name }}-msi
 
   release:
-    needs: [build-installer, publish-connect, publish-relay, tunnel-integration]
+    needs: [build-installer, publish-connect, publish-connect-macos, publish-relay, tunnel-integration]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -650,6 +676,15 @@ jobs:
           pattern: vestigo-relay-*
           path: dist
           merge-multiple: true
+
+      - name: Select optional assets
+        id: optional
+        run: |
+          if [ -f dist/vestigo-connect-osx-arm64.tar.gz ]; then
+            echo "macos=dist/vestigo-connect-osx-arm64.tar.gz" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Releasing without vestigo-connect for macOS."
+          fi
 
       - name: Assert release classification
         env:
@@ -679,7 +714,7 @@ jobs:
             dist/updates.json.minisig
             dist/vestigo-connect-win-x64.zip
             dist/vestigo-connect-linux-x64.tar.gz
-            dist/vestigo-connect-osx-arm64.tar.gz
+            ${{ steps.optional.outputs.macos }}
             dist/vestigo-relay-win-x64.zip
             dist/vestigo-relay-linux-x64.tar.gz
             dist/vestigo-relay-linux-arm64.tar.gz
@@ -695,7 +730,7 @@ jobs:
             dist/Vestigo-v*.msi
             dist/vestigo-connect-win-x64.zip
             dist/vestigo-connect-linux-x64.tar.gz
-            dist/vestigo-connect-osx-arm64.tar.gz
+            ${{ steps.optional.outputs.macos }}
             dist/vestigo-relay-win-x64.zip
             dist/vestigo-relay-linux-x64.tar.gz
             dist/vestigo-relay-linux-arm64.tar.gz
