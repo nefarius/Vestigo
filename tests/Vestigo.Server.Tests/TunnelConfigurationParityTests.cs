@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
 using Bunit;
@@ -96,9 +97,9 @@ public sealed class TunnelConfigurationParityTests : IDisposable
     {
         var host = new TunnelOptions { Mode = TunnelMode.EndToEndTls, RelayUrl = RelayUrl, NodeId = Node, AgentSecret = AgentSecret };
         if (field == nameof(TunnelOptions.HeartbeatInterval))
-            host.HeartbeatInterval = TimeSpan.ParseExact(input, "c", System.Globalization.CultureInfo.InvariantCulture);
+            host.HeartbeatInterval = TimeSpan.ParseExact(input, "c", CultureInfo.InvariantCulture);
         else
-            host.MaxConcurrentStreams = int.Parse(input, System.Globalization.CultureInfo.InvariantCulture);
+            host.MaxConcurrentStreams = int.Parse(input, CultureInfo.InvariantCulture);
 
         var installer = Properties((TunnelSettings.Mode, TunnelSettings.EndToEnd), (TunnelSettings.RelayUrl, RelayUrl),
             (TunnelSettings.NodeId, Node), (TunnelSettings.Secret, AgentSecret),
@@ -365,6 +366,93 @@ public sealed class TunnelConfigurationParityTests : IDisposable
         VestigoOptions disabled = Bind(Write(properties, saved, upgrade: true));
         Assert.Equal(TunnelMode.Off, disabled.Tunnel.Mode);
         Assert.Empty(disabled.ApiTokens);
+    }
+
+    [Fact]
+    public void FreshManualWizardShowsHostDefaultsWithoutAddingOverrides()
+    {
+        var properties = Properties();
+        PrefillManual(properties, null, false, false);
+        var host = new TunnelOptions();
+        Assert.Equal(host.ReconnectMinDelay.ToString("c", CultureInfo.InvariantCulture), properties.Get(TunnelSettings.ReconnectMinDelay));
+        Assert.Equal(host.ReconnectMaxDelay.ToString("c", CultureInfo.InvariantCulture), properties.Get(TunnelSettings.ReconnectMaxDelay));
+        Assert.Equal(host.HeartbeatInterval.ToString("c", CultureInfo.InvariantCulture), properties.Get(TunnelSettings.HeartbeatInterval));
+        Assert.Equal(host.MaxConcurrentStreams.ToString(CultureInfo.InvariantCulture), properties.Get(TunnelSettings.MaxConcurrentStreams));
+        Assert.Equal(host.ConnectTimeout.ToString("c", CultureInfo.InvariantCulture), properties.Get(TunnelSettings.ConnectTimeout));
+        Assert.Empty(SettingsHandoff.Prepare(properties, false, false, null)[TunnelSettings.ConnectTimeout]);
+        Assert.Empty(properties.Get(TunnelSettings.Secret));
+    }
+
+    [Theory]
+    [InlineData(false, "12", "00:00:27")]
+    [InlineData(true, "32", "00:00:15")]
+    public void UntouchedManualPrefillPreservesSavedSettingsButEditsWin(bool protectedSettings,
+        string shownStreams, string shownTimeout)
+    {
+        const string saved = """
+            {"Vestigo":{"ListenAddress":"127.0.0.1","ApiTokens":["old_test_token_12345"],
+              "Tunnel":{"Mode":"EndToEndTls","RelayUrl":"https://relay.example.test","NodeId":"test-node",
+                "AgentSecret":"agent_TestSecret_0123456789abcdefghijk","MaxConcurrentStreams":12,"ConnectTimeout":"00:00:27"}}}
+            """;
+        var properties = Properties();
+        PrefillManual(properties, protectedSettings ? null : saved, protectedSettings, true);
+        Assert.Equal(shownStreams, properties.Get(TunnelSettings.MaxConcurrentStreams));
+        Assert.Equal(shownTimeout, properties.Get(TunnelSettings.ConnectTimeout));
+        Assert.Empty(properties.Get(TunnelSettings.Secret));
+        properties.Set(TunnelSettings.MaxConcurrentStreams, "64");
+        PrefillManual(properties, protectedSettings ? null : saved, protectedSettings, true);
+        var data = SettingsHandoff.Prepare(properties, true, false, null);
+        var listen = SettingsHandoff.ResolveWrite(data, ListenSettings.ReadExisting(saved));
+        var patch = SettingsHandoff.ResolveTunnelWrite(data, TunnelSettings.ReadExisting(saved), listen);
+        Assert.Equal(64, patch["MaxConcurrentStreams"]!.GetValue<int>());
+        Assert.False(patch.ContainsKey("ConnectTimeout"));
+        Assert.Equal("00:00:27", TunnelSettings.ReadExisting(ListenSettings.Merge(saved, listen, tunnel: patch))!
+            ["ConnectTimeout"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void WizardImportsOnlyExplicitRuntimeFileChanges()
+    {
+        var patch = new JsonObject
+        {
+            ["Mode"] = "EndToEndTls", ["AgentSecretFile"] = @"C:\Users\alice\agent.txt",
+            ["RelayCaCertPath"] = @"C:\Users\alice\ca.pem"
+        };
+        SettingsHandoff.ImportWizardTunnelFiles(patch, property => @"C:\ProgramData\tunnel\" + property);
+        Assert.Equal(@"C:\ProgramData\tunnel\" + TunnelSettings.SecretFile, patch["AgentSecretFile"]!.GetValue<string>());
+        Assert.Equal(@"C:\ProgramData\tunnel\" + TunnelSettings.RelayCaCertPath, patch["RelayCaCertPath"]!.GetValue<string>());
+        patch.Remove("RelayCaCertPath");
+        patch["AgentSecretFile"] = null;
+        SettingsHandoff.ImportWizardTunnelFiles(patch, _ => throw new InvalidOperationException("Unexpected file import"));
+    }
+
+    [Fact]
+    public void WizardSnapshotsDoNotFollowAnInactiveFileSource()
+    {
+        var properties = Properties((TunnelSettings.SecretFile, @"C:\Users\alice\agent.txt"));
+        string snapshot = SettingsHandoff.FileSnapshotProperty(TunnelSettings.SecretFile);
+        properties.Set(snapshot, Convert.ToBase64String(Encoding.UTF8.GetBytes(AgentSecret)));
+        var silent = SettingsHandoff.Prepare(properties, false, false, null);
+        Assert.Empty(silent[snapshot]);
+        Assert.NotEmpty(silent[TunnelSettings.SecretFile]);
+
+        PrefillManual(properties, null, false, false);
+        var manual = SettingsHandoff.Prepare(properties, false, false, null);
+        Assert.NotEmpty(manual[snapshot]);
+        properties.Set(SettingsHandoff.TunnelUiModeProperty, SettingsHandoff.TunnelUiPair);
+        var pairing = SettingsHandoff.Prepare(properties, false, false, null);
+        Assert.Empty(pairing[snapshot]);
+        Assert.Empty(pairing[TunnelSettings.SecretFile]);
+    }
+
+    private static void PrefillManual(DictionaryInstallerProperties properties, string? json, bool protectedSettings, bool upgrade)
+    {
+        SettingsHandoff.Load(properties, json, protectedSettings, upgrade, false, null);
+        properties.Set(SettingsHandoff.TunnelUiModeProperty, TunnelSettings.EndToEnd);
+        properties.Set(SettingsHandoff.TunnelUiAppliedProperty, "1");
+        properties.Set(SettingsHandoff.ValidateTunnelProperty, SettingsHandoff.PrefillTunnelDetails);
+        SettingsHandoff.Apply(properties, json, protectedSettings, upgrade, false);
+        Assert.Empty(properties.Get(SettingsHandoff.ErrorProperty));
     }
 
     [Fact]

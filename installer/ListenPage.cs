@@ -39,6 +39,8 @@ static class ListenPage
             new XElement(Wix + "Binary", new XAttribute("Id", BinaryId), new XAttribute("SourceFile", actionsPackagePath)),
             ImmediateAction("VestigoLoadSettings"),
             ImmediateAction("VestigoApplyUiChoice"),
+            ImmediateAction("VestigoBrowseFile"),
+            ImmediateAction("VestigoCaptureTunnelFiles"),
             ImmediateAction("VestigoPrepareWriteSettings"),
             new XElement(
                 Wix + "CustomAction",
@@ -100,9 +102,12 @@ static class ListenPage
         {
             package.Add(SecureProperty(name, null));
         }
+        foreach (var field in TunnelSettings.ManualPrefills)
+            package.Add(SecureProperty(TunnelSettings.PrefillProperty(field.Property), null));
 
         foreach (string name in new[] { "VESTIGO_API_TOKEN", "VESTIGO_TOKEN_SUGGESTED", "VESTIGO_TLS_CERT_PASSWORD",
-                     SettingsHandoff.TunnelTokenProperty }.Concat(hiddenTunnelProperties))
+                     SettingsHandoff.TunnelTokenProperty }.Concat(hiddenTunnelProperties)
+                     .Concat(SettingsHandoff.TunnelFileInputs.Select(SettingsHandoff.FileSnapshotProperty)))
         {
             package.Add(new XElement(
                 Wix + "Property",
@@ -508,14 +513,17 @@ static class ListenPage
             "HTTPS certificate",
             "Enter details for an existing certificate file or Windows store certificate.",
             Control("CertPathLabel", "Text", 20, 56, 70, 12, "Cert:", ("Transparent", "yes"), ("NoPrefix", "yes")),
-            Control("CertPathEdit", "Edit", 90, 54, 260, 15, null, ("Property", SettingsHandoff.TlsCertPathProperty), ("Text", "{260}")),
+            Control("CertPathEdit", "Edit", 90, 54, 204, 15, null, ("Property", SettingsHandoff.TlsCertPathProperty), ("Text", "{260}")),
+            Browse("CertPathBrowse", SettingsHandoff.TlsCertPathProperty, 298, 54),
             Control("KeyPathLabel", "Text", 20, 74, 70, 12, "Key:", ("Transparent", "yes"), ("NoPrefix", "yes")),
-            Control("KeyPathEdit", "Edit", 90, 72, 260, 15, null, ("Property", SettingsHandoff.TlsKeyPathProperty), ("Text", "{260}")),
+            Control("KeyPathEdit", "Edit", 90, 72, 204, 15, null, ("Property", SettingsHandoff.TlsKeyPathProperty), ("Text", "{260}")),
+            Browse("KeyPathBrowse", SettingsHandoff.TlsKeyPathProperty, 298, 72),
             Control("CertPasswordLabel", "Text", 20, 92, 70, 12, "Password:", ("Transparent", "yes"), ("NoPrefix", "yes")),
             Control("CertPasswordEdit", "Edit", 90, 90, 260, 15, null,
                 ("Property", SettingsHandoff.TlsCertPasswordProperty), ("Password", "yes"), ("Text", "{200}")),
             Control("PasswordFileLabel", "Text", 20, 110, 70, 12, "Pw file:", ("Transparent", "yes"), ("NoPrefix", "yes")),
-            Control("PasswordFileEdit", "Edit", 90, 108, 260, 15, null, ("Property", SettingsHandoff.TlsCertPasswordFileProperty), ("Text", "{260}")),
+            Control("PasswordFileEdit", "Edit", 90, 108, 204, 15, null, ("Property", SettingsHandoff.TlsCertPasswordFileProperty), ("Text", "{260}")),
+            Browse("PasswordFileBrowse", SettingsHandoff.TlsCertPasswordFileProperty, 298, 108),
             Control("StoreThumbLabel", "Text", 20, 128, 70, 12, "Store:", ("Transparent", "yes"), ("NoPrefix", "yes")),
             Control("StoreThumbEdit", "Edit", 90, 126, 260, 15, null, ("Property", SettingsHandoff.TlsStoreThumbprintProperty), ("Text", "{80}")),
             Control("StoreLocationLabel", "Text", 20, 146, 70, 12, "Location:", ("Transparent", "yes"), ("NoPrefix", "yes")),
@@ -779,20 +787,24 @@ static class ListenPage
         WireBackAndCancel(mode, "LicenseAgreementDlg");
         DialogControl(mode, "Next").Add(
             PublishProperty(SettingsHandoff.TunnelUiAppliedProperty, "1", 1),
-            Publish("NewDialog", TunnelPairDialogId, 2, pair),
-            Publish("NewDialog", TunnelManualDialogId, 3, manual),
-            Publish("NewDialog", AccessDialogId, 4, noDetails));
+            PublishProperty(SettingsHandoff.ValidateTunnelProperty, SettingsHandoff.PrefillTunnelDetails, 2, manual),
+            Publish("DoAction", "VestigoApplyUiChoice", 3, manual),
+            PublishProperty(SettingsHandoff.ValidateTunnelProperty, "0", 4, manual),
+            Publish("NewDialog", TunnelPairDialogId, 5, pair),
+            Publish("NewDialog", TunnelManualDialogId, 6, manual),
+            Publish("NewDialog", AccessDialogId, 7, noDetails));
 
         XElement pairing = WizardDialog(TunnelPairDialogId, "Pair with the relay",
-            "Use either the code from your relay or a protected UTF-8 code file.",
+            "Paste a code from your relay or select a local UTF-8 code file.",
             Control("PairingLabel", "Text", 20, 53, 330, 15, "Pairing code (contains the agent secret)"),
             Control("PairingEdit", "Edit", 20, 69, 330, 15, null,
                 ("Property", TunnelSettings.PairingCode), ("Password", "yes"), ("Text", "{8192}")),
             Control("PairingFileLabel", "Text", 20, 94, 330, 15, "Pairing-code file (absolute local path)"),
-            Control("PairingFileEdit", "Edit", 20, 110, 330, 15, null,
+            Control("PairingFileEdit", "Edit", 20, 110, 274, 15, null,
                 ("Property", TunnelSettings.PairingCodeFile), ("Text", "{260}")),
+            Browse("PairingFileBrowse", TunnelSettings.PairingCodeFile, 298, 110),
             Control("PairingHint", "Text", 20, 137, 330, 50,
-                "Only Administrators and SYSTEM may access the file. Use a protected local directory path and a pairing code from a relay you trust."));
+                "Choose a file on a fixed local drive, without links. Setup imports the code without changing your file. Use a code from a relay you trust."));
 
         (string Property, string Label, string Limit)[] inputs =
         [
@@ -815,15 +827,17 @@ static class ListenPage
             (string property, string label, string limit) = inputs[i];
             int y = 47 + i * 14;
             XElement caption = Control("Label" + i, "Text", 20, y, 108, 13, label);
-            XElement edit = Control("Edit" + i, "Edit", 130, y, 221, 14, null, ("Property", property),
+            bool browse = FileBrowseSpec.For(property) is not null;
+            XElement edit = Control("Edit" + i, "Edit", 130, y, browse ? 164 : 221, 14, null, ("Property", property),
                 ("Text", "{" + limit + "}"), ("Password", property == TunnelSettings.Secret ? "yes" : "no"));
             bool directOnly = property == TunnelSettings.PublicOrigin;
             string direct = TunnelModeIs(TunnelSettings.Direct);
             controls.Add(directOnly ? WithShow(caption, direct) : caption);
             controls.Add(directOnly ? WithShow(edit, direct) : edit);
+            if (browse) controls.Add(Browse("Browse" + i, property, 298, y));
         }
         controls.Add(Control("ManualHint", "Text", 20, 216, 332, 17,
-            "Blank keeps saved values. Use - to clear optional text. Delays use hh:mm:ss."));
+            "Fixed local drive, no links. Blank keeps; - clears optional text."));
         XElement details = WizardDialog(TunnelManualDialogId, "Remote tunnel settings",
             "Configure the relay, credentials, and optional transport settings.", controls.ToArray());
         foreach (XElement dialog in new[] { pairing, details })
@@ -832,10 +846,23 @@ static class ListenPage
             DialogControl(dialog, "Next").Add(
                 PublishProperty(SettingsHandoff.ValidateTunnelProperty, SettingsHandoff.ValidateTunnelDetails, 1),
                 Publish("DoAction", "VestigoApplyUiChoice", 2, null),
-                Publish("SpawnDialog", ErrorDialogId, 3, hasError),
-                Publish("NewDialog", AccessDialogId, 4, noError));
+                Publish("DoAction", "VestigoCaptureTunnelFiles", 3, noError),
+                Publish("SpawnDialog", ErrorDialogId, 4, hasError),
+                Publish("NewDialog", AccessDialogId, 5, noError));
         }
         return (mode, pairing, details);
+    }
+
+    static XElement Browse(string id, string property, int x, int y)
+    {
+        XElement button = Control(id, "PushButton", x, y, 52, 14, "Browse...");
+        button.Add(
+            PublishProperty(FileBrowseSpec.Target, property, 1),
+            Publish("DoAction", "VestigoBrowseFile", 2, null),
+            PublishProperty(property, "[" + FileBrowseSpec.Selection + "]", 3, FileBrowseSpec.Selection),
+            PublishProperty(FileBrowseSpec.Selection, "{}", 4),
+            PublishProperty(FileBrowseSpec.Target, "{}", 5));
+        return button;
     }
 
     static XElement ListenRadioGroup()

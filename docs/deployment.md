@@ -117,6 +117,8 @@ msiexec.exe /i ".\Vestigo.msi" /qn VESTIGO_LISTEN_MODE=localhost VESTIGO_AUTH_MO
 
 `VESTIGO_TUNNEL_PAIRING_CODE` and `VESTIGO_TUNNEL_SECRET` are also marked `Hidden` and have the same command-line exposure. Prefer their protected file-based alternatives for unattended enrollment. Store the pairing code in a protected UTF-8 file; it is setup input, while an agent-secret file configured as the runtime source must remain accessible to Vestigo.
 
+These are unattended properties. The full [setup wizard](windows-service.md#remote-tunnel) can import files readable by the installing user without changing the source ACL. Wizard imports require a fixed local drive, no links or other reparse points in the path, and the format and size limits listed in the wizard guide. Unlike the wizard, silent setup keeps the configured runtime file paths and requires a protected source for a pairing-code file.
+
 To avoid putting secrets on command lines across a fleet:
 
 1. **Let Vestigo generate per-host API tokens** by setting `VESTIGO_AUTH_MODE=token` and omitting `VESTIGO_API_TOKEN`. After installation, read the generated token from `%ProgramData%\Nefarius Software Solutions\Vestigo\appsettings.json` over an encrypted administrative channel (for example WinRM or your configuration manager) and store it directly in your secret vault or MCP inventory.

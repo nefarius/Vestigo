@@ -51,6 +51,27 @@ namespace Vestigo.Installer.Actions.Logic
         public static IEnumerable<string> Properties =>
             new[] { Mode, PairingCode, PairingCodeFile }.Concat(Fields.Select(entry => entry.Property));
 
+        internal static IEnumerable<(string Property, string Setting, string? Default)> ManualPrefills =>
+            Fields.Where(entry => entry.Property != Secret).Select(entry =>
+                (entry.Property, entry.Setting, entry.Property switch
+                {
+                    ReconnectMinDelay => "00:00:02",
+                    ReconnectMaxDelay => "00:01:00",
+                    HeartbeatInterval => "00:00:20",
+                    MaxConcurrentStreams => "32",
+                    ConnectTimeout => "00:00:15",
+                    _ => null
+                }));
+
+        internal static string PrefillProperty(string property) => property + "_PREFILL";
+
+        internal static string? ReadPrefill(JsonObject? saved, string setting)
+        {
+            if (saved == null || !saved.TryGetIgnoreCase(setting, out JsonNode? value)) return null;
+            return value.StringValue() ?? (setting == "MaxConcurrentStreams" && value is JsonValue count &&
+                count.TryGetValue(out int number) ? number.ToString(CultureInfo.InvariantCulture) : null);
+        }
+
         public static JsonObject? ReadExisting(string? json)
         {
             if (string.IsNullOrWhiteSpace(json)) return null;
@@ -232,6 +253,8 @@ namespace Vestigo.Installer.Actions.Logic
                 throw new ArgumentException("Tunnel MaxConcurrentStreams must be between 1 and 256.");
         }
 
+        internal static void ValidatePairingCode(string code) => ReadPairingCode(code, new JsonObject(), out _);
+
         // net48 cannot reference the host's .NET 10 pairing codec. Keep its v1 wire checks in sync;
         // parity tests feed this reader a code emitted by Vestigo.Tunnel.
         private static void ReadPairingCode(string code, JsonObject changes, out string mode)
@@ -289,7 +312,7 @@ namespace Vestigo.Installer.Actions.Logic
             !value.Substring("https://".Length).TrimEnd('/').Contains("/") && !value.EndsWith("//", StringComparison.Ordinal) &&
             new Uri(value).HostNameType is UriHostNameType.Dns or UriHostNameType.IPv4 or UriHostNameType.IPv6;
         private static bool ValidNodeId(string? value) => value != null && Regex.IsMatch(value, @"\A[a-z][a-z0-9-]{1,62}[a-z0-9]\z");
-        private static bool ValidSecret(string? value) => value != null && value.Length >= 32 && value.Length <= 256 && value.All(IsBase64Url);
+        internal static bool ValidSecret(string? value) => value != null && value.Length >= 32 && value.Length <= 256 && value.All(IsBase64Url);
         private static bool ValidPin(string value)
         {
             if (value.Length != 51 || !value.StartsWith("sha256:", StringComparison.Ordinal)) return false;

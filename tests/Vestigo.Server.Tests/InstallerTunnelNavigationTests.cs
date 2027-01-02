@@ -90,6 +90,42 @@ public sealed class InstallerTunnelNavigationTests
     }
 
     [Fact]
+    public void FilePickersPublishOnlySuccessfulSelections()
+    {
+        string[] fields =
+        [
+            TunnelSettings.PairingCodeFile, TunnelSettings.SecretFile, TunnelSettings.RelayCaCertPath,
+            SettingsHandoff.TlsCertPathProperty, SettingsHandoff.TlsKeyPathProperty,
+            SettingsHandoff.TlsCertPasswordFileProperty
+        ];
+        var pickerButtons = Ui.Descendants(Wix + "Control").Where(control =>
+            control.Elements(Wix + "Publish").Any(action => (string?)action.Attribute("Value") == "VestigoBrowseFile")).ToArray();
+        Assert.Equal(fields.Length, pickerButtons.Length);
+        foreach (string field in fields)
+        {
+            Assert.NotNull(FileBrowseSpec.For(field));
+            XElement button = Assert.Single(pickerButtons, control =>
+                control.Elements(Wix + "Publish").Any(action => (string?)action.Attribute("Value") == field));
+            XElement[] actions = button.Elements(Wix + "Publish").ToArray();
+            Assert.Equal(field, (string?)actions[2].Attribute("Property"));
+            Assert.Equal(FileBrowseSpec.Selection, (string?)actions[2].Attribute("Condition"));
+            Assert.Equal("{}", (string?)actions[3].Attribute("Value"));
+        }
+        Assert.Null(FileBrowseSpec.For(TunnelSettings.Secret));
+    }
+
+    [Fact]
+    public void ManualPrefillRunsBeforeNavigating()
+    {
+        var actions = Control("VestigoTunnelDlg", "Next").Elements(Wix + "Publish").ToArray();
+        Assert.Equal(SettingsHandoff.PrefillTunnelDetails, (string?)actions[1].Attribute("Value"));
+        Assert.Equal("VestigoApplyUiChoice", (string?)actions[2].Attribute("Value"));
+        Assert.Equal("0", (string?)actions[3].Attribute("Value"));
+        Assert.True(Order(actions[3]) < Order(actions.Single(a =>
+            (string?)a.Attribute("Value") == "VestigoTunnelManualDlg")));
+    }
+
+    [Fact]
     public void RootsNextPerformsFinalTunnelValidationBeforeNavigating()
     {
         XElement[] events = Control("VestigoRootsDlg", "Next").Elements(Wix + "Publish").ToArray();
