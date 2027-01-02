@@ -130,6 +130,14 @@
             tunnel[nameof(TunnelOptions.AgentSecretFile)] = null;
             tunnel[nameof(TunnelOptions.RelaySpkiPin)] = pairing.RelaySpkiPin;
             if (pairing.Mode == "e2ee") tunnel[nameof(TunnelOptions.PublicOrigin)] = null;
+            // A certificate staged by an unsaved profile belongs to that profile's relay.
+            if (_pendingRelayCa is not null)
+            {
+                if (tunnel[nameof(TunnelOptions.RelayCaCertPath)] is JsonValue ca &&
+                    ca.TryGetValue(out string? caPath) && caPath == _pendingRelayCa.Path)
+                    tunnel[nameof(TunnelOptions.RelayCaCertPath)] = null;
+                _pendingRelayCa = null;
+            }
             _tunnelFieldsRevision++;
             _invalidFields.RemoveWhere(path => path.StartsWith("Tunnel:", StringComparison.OrdinalIgnoreCase));
             _message = "Pairing applied to the pending Tunnel fields. Ensure ListenAddress is loopback and ApiTokens contains a bearer token before saving.";

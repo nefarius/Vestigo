@@ -475,6 +475,16 @@ public sealed class TunnelConfigurationParityTests : IDisposable
         Assert.False(Directory.Exists(TunnelProfileImport.Directory));
         Assert.Equal("old-node", Bind(File.ReadAllText(VestigoPaths.SettingsFilePath)).Tunnel.NodeId);
 
+        // A pairing code applied before saving discards the certificate staged by the profile.
+        Upload(cut, FullProfile().ToJson());
+        cut.WaitForAssertion(() => Assert.Contains($"Tunnel profile for {Node} imported", cut.Markup, StringComparison.Ordinal));
+        cut.FindComponent<ConfigTunnel>().Find("input[type=password]")
+            .Input(new TunnelPairingCode(RelayUrl, Node, AgentSecret, "e2ee", Pin).Encode());
+        Click(cut, "Use pairing code");
+        Click(cut, "Save settings");
+        Assert.Null(Bind(File.ReadAllText(VestigoPaths.SettingsFilePath)).Tunnel.RelayCaCertPath);
+        Assert.False(Directory.Exists(TunnelProfileImport.Directory));
+
         Upload(cut, FullProfile().ToJson());
         cut.WaitForAssertion(() => Assert.Contains($"Tunnel profile for {Node} imported", cut.Markup, StringComparison.Ordinal));
         Click(cut, "Save settings");

@@ -321,17 +321,14 @@ a {
 .tp-field > label, .tp-label, .tp-tool legend { display: block; font-weight: 600; margin-bottom: 0.25rem; padding: 0; }
 .tp-tool fieldset { border: 0; margin: 0 0 0.9rem; padding: 0; min-width: 0; }
 .tp-modes label { display: flex; gap: 0.6rem; align-items: baseline; margin: 0.3rem 0; cursor: pointer; }
-.tp-tool input[type="text"], .tp-tool input[type="password"], .tp-tool textarea {
+.tp-tool input[type="text"], .tp-tool input[type="password"] {
   width: 100%; min-width: 0; padding: 0.5rem 0.65rem; font: inherit; color: var(--ink);
   background: var(--control); border: 1px solid var(--control-line); border-radius: 6px;
 }
-.tp-tool textarea { font-family: "Cascadia Mono", "Consolas", monospace; font-size: 0.9rem; resize: vertical; }
 .tp-tool input[type="file"] { max-width: 100%; font: inherit; font-size: 0.92rem; }
 .tp-tool input[aria-invalid="true"] { border-color: var(--gated); box-shadow: 0 0 0 1px var(--gated); }
-.tp-tool :is(input, textarea, button, summary, pre):focus-visible,
+.tp-tool :is(input, button, summary, pre):focus-visible,
 .tp-tool div:has(.tp-file-input:focus-visible) .tp-file-button { outline: 2px solid var(--accent); outline-offset: 2px; }
-.tp-masked { -webkit-text-security: disc; }
-.tp-masked::placeholder { -webkit-text-security: none; }
 .tp-row, .tp-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; position: relative; }
 .tp-row input[type="password"], .tp-row input[type="text"] { flex: 1 1 16rem; }
 .tp-tool button, .tp-file-button {

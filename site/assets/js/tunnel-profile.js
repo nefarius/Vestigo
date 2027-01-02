@@ -323,6 +323,11 @@
   var caPem;
   var caError = "";
   var current = null;
+  var filled = false;
+  // Each new selection supersedes a file read that is still in progress.
+  var loadSequence = 0;
+  var caSequence = 0;
+  var caPending = false;
 
   function mode() { return tool.querySelector('input[name="tp-mode"]:checked').value; }
   function setMode(value) { tool.querySelector('input[name="tp-mode"][value="' + value + '"]').checked = true; }
@@ -367,11 +372,10 @@
     });
 
     var reveal = el("reveal").checked;
-    el("agentSecret").type = el("apiToken").type = reveal ? "text" : "password";
-    el("quick").classList.toggle("tp-masked", !reveal);
+    el("quick").type = el("agentSecret").type = el("apiToken").type = reveal ? "text" : "password";
 
     var count = Object.keys(errors).length;
-    current = count ? null : p;
+    current = count || caPending ? null : p;
     var preview = Object.assign({}, p);
     ["agentSecret", "apiToken"].forEach(function (key) { if (preview[key] && !reveal) preview[key] = "********"; });
     el("preview").textContent = serialize(preview);
@@ -387,6 +391,8 @@
   }
 
   function setCa(pem, label) {
+    caSequence += 1;
+    caPending = false;
     caPem = pem;
     caError = "";
     el("ca").value = "";
@@ -396,9 +402,12 @@
 
   function fill(source) {
     var p = source.profile;
+    // Values prepared before the first pairing code stay. Values that belonged to an earlier node do not carry over.
+    var replace = source.complete || filled || !!text("nodeId") || !!text("agentSecret");
+    filled = true;
     setMode(p.mode);
     ["relayUrl", "nodeId", "agentSecret", "relaySpkiPin"].forEach(function (key) { el(key).value = p[key] || ""; });
-    if (source.complete) {
+    if (replace) {
       ["apiToken", "listenPort", "publicOrigin"].forEach(function (key) { el(key).value = p[key] === undefined ? "" : String(p[key]); });
       var t = p.transport || {};
       TRANSPORT_KEYS.forEach(function (key) { el(key).value = t[key] === undefined ? TRANSPORT[key].initial : String(t[key]); });
@@ -441,26 +450,42 @@
   }
 
   el("quick-apply").addEventListener("click", function () {
+    loadSequence += 1;
     if (!text("quick")) status("quick-status", "Paste a pairing code or relay output first.", true);
     else load(el("quick").value);
   });
-  el("quick").addEventListener("paste", function () { setTimeout(function () { load(el("quick").value); }, 0); });
+  el("quick").addEventListener("paste", function (event) {
+    loadSequence += 1;
+    var pasted = event.clipboardData ? event.clipboardData.getData("text") : "";
+    if (!pasted) { setTimeout(function () { load(el("quick").value); }, 0); return; }
+    // Read the clipboard directly, because a single-line field drops line breaks.
+    event.preventDefault();
+    el("quick").value = pasted;
+    load(pasted);
+  });
   el("upload").addEventListener("change", function () {
     var file = this.files[0];
     this.value = "";
     if (!file) return;
+    var sequence = ++loadSequence;
     readFile(file, MAX_BYTES, "Invalid tunnel profile: the file is larger than 1.25 MiB.").then(function (bytes) {
+      if (sequence !== loadSequence) return;
       var content;
       try { content = decodeText(bytes); } catch (e) { invalid("the file must be UTF-8 text."); }
       load(content);
-    }).catch(function (e) { status("quick-status", e.message, true); });
+    }).catch(function (e) { if (sequence === loadSequence) status("quick-status", e.message, true); });
   });
   el("ca").addEventListener("change", function () {
     var file = this.files[0];
     if (!file) return;
+    setCa(undefined);
+    var sequence = caSequence;
+    caPending = true;
+    render();
     readFile(file, MAX_CA_CHARS, "The certificate file is larger than 1 MiB.").then(function (bytes) {
-      setCa(certificateToPem(bytes), file.name);
+      if (sequence === caSequence) setCa(certificateToPem(bytes), file.name);
     }).catch(function () {
+      if (sequence !== caSequence) return;
       setCa(undefined);
       caError = "Choose one public X.509 certificate in PEM or DER format, without a private key.";
       el("ca-clear").hidden = false;
