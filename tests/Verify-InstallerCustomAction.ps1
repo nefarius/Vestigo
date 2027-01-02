@@ -130,14 +130,15 @@ try {
     $ordinaryPairing = Join-Path $extracted 'pairing file.txt'
     [IO.File]::WriteAllText($ordinaryPairing, $pairingCode, (New-Object Text.UTF8Encoding($true)))
     $beforeAcl = (Get-Acl -LiteralPath $ordinaryPairing).Sddl
-    $snapshot = $capture.Invoke($null, @('VESTIGO_TUNNEL_PAIRING_CODE_FILE', $ordinaryPairing))
+    # Windows PowerShell wraps Join-Path output; CLR reflection needs the underlying string.
+    $snapshot = $capture.Invoke($null, @('VESTIGO_TUNNEL_PAIRING_CODE_FILE', $ordinaryPairing.PSObject.BaseObject))
     if ([Text.Encoding]::UTF8.GetString($snapshot).TrimStart([char]0xFEFF) -ne $pairingCode -or
         (Get-Acl -LiteralPath $ordinaryPairing).Sddl -ne $beforeAcl) {
         throw 'Wizard could not capture an ordinary pairing file without changing its ACL.'
     }
     $ordinarySecret = Join-Path $extracted 'agent file.txt'
     [IO.File]::WriteAllText($ordinarySecret, "$tunnelSecret`r`n", (New-Object Text.UTF8Encoding($false)))
-    $snapshot = $capture.Invoke($null, @('VESTIGO_TUNNEL_SECRET_FILE', $ordinarySecret))
+    $snapshot = $capture.Invoke($null, @('VESTIGO_TUNNEL_SECRET_FILE', $ordinarySecret.PSObject.BaseObject))
     if ([Text.Encoding]::ASCII.GetString($snapshot) -ne $tunnelSecret) {
         throw 'Wizard did not normalize the captured agent secret.'
     }
@@ -162,18 +163,19 @@ try {
     } finally { $key.Dispose() }
     $expectedCa = [Convert]::ToBase64String($der)
     [IO.File]::WriteAllBytes($caPath, $der)
-    if ([Convert]::ToBase64String($capture.Invoke($null, @('VESTIGO_TUNNEL_RELAY_CA_CERT_PATH', $caPath))) -ne $expectedCa) {
+    $caArguments = @('VESTIGO_TUNNEL_RELAY_CA_CERT_PATH', $caPath.PSObject.BaseObject)
+    if ([Convert]::ToBase64String($capture.Invoke($null, $caArguments)) -ne $expectedCa) {
         throw 'Wizard could not capture a DER relay certificate.'
     }
     $pem = "-----BEGIN CERTIFICATE-----`r`n" +
         [Convert]::ToBase64String($der, [Base64FormattingOptions]::InsertLineBreaks) + "`r`n-----END CERTIFICATE-----`r`n"
     [IO.File]::WriteAllText($caPath, $pem, [Text.Encoding]::ASCII)
-    if ([Convert]::ToBase64String($capture.Invoke($null, @('VESTIGO_TUNNEL_RELAY_CA_CERT_PATH', $caPath))) -ne $expectedCa) {
+    if ([Convert]::ToBase64String($capture.Invoke($null, $caArguments)) -ne $expectedCa) {
         throw 'Wizard could not capture a PEM relay certificate.'
     }
     [IO.File]::WriteAllText($caPath, 'Not a certificate')
     $invalidCaRefused = $false
-    try { [void]$capture.Invoke($null, @('VESTIGO_TUNNEL_RELAY_CA_CERT_PATH', $caPath)) }
+    try { [void]$capture.Invoke($null, $caArguments) }
     catch {
         $cause = $_.Exception
         while ($cause -and $cause -isnot [FormatException]) { $cause = $cause.InnerException }
