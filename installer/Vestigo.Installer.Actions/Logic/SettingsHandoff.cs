@@ -73,6 +73,7 @@ namespace Vestigo.Installer.Actions.Logic
         public const string TunnelAuthUiModeProperty = "VESTIGO_TUNNEL_AUTH_UI_MODE";
         public const string TunnelTokenProperty = "VESTIGO_TUNNEL_API_TOKEN";
         public const string ValidateTunnelDetails = "details";
+        public const string PrefillTunnelDetails = "prefill";
         public const string LoadInitializedProperty = "VESTIGO_LOAD_INITIALIZED";
         public const string TlsModeProperty = "VESTIGO_TLS_MODE";
         public const string TlsUiModeProperty = "VESTIGO_TLS_UI_MODE";
@@ -109,6 +110,10 @@ namespace Vestigo.Installer.Actions.Logic
         public const string DataTlsStoreThumbprint = "TlsStoreThumbprint";
         public const string DataTlsStoreLocation = "TlsStoreLocation";
         public const string DataTlsSans = "TlsSans";
+        internal const string DataTunnelWizardFiles = "TunnelWizardFiles";
+        internal static readonly string[] TunnelFileInputs =
+            { TunnelSettings.PairingCodeFile, TunnelSettings.SecretFile, TunnelSettings.RelayCaCertPath };
+        internal static string FileSnapshotProperty(string property) => property + "_SNAPSHOT";
 
         private static readonly string[] BaseWriteDataKeys =
         {
@@ -138,7 +143,10 @@ namespace Vestigo.Installer.Actions.Logic
         };
 
         public static readonly string[] WriteDataKeys = System.Linq.Enumerable.ToArray(
-            System.Linq.Enumerable.Concat(BaseWriteDataKeys, TunnelSettings.Properties));
+            System.Linq.Enumerable.Concat(
+                System.Linq.Enumerable.Concat(BaseWriteDataKeys, TunnelSettings.Properties),
+                System.Linq.Enumerable.Concat(new[] { DataTunnelWizardFiles },
+                    System.Linq.Enumerable.Select(TunnelFileInputs, FileSnapshotProperty))));
 
         public static void Load(
             IInstallerProperties session,
@@ -279,6 +287,23 @@ namespace Vestigo.Installer.Actions.Logic
                 bool protectedUi = session.Get(ProtectedProperty) == "1";
                 ExistingSettings? existing = protectedUi || settingsProtected ? null : ListenSettings.ReadExisting(settingsJson);
                 bool selectedTunnel = TunnelRequiresAccess(session);
+                if (session.Get(ValidateTunnelProperty) == PrefillTunnelDetails)
+                {
+                    if (selectedTunnel && session.Get(TunnelUiModeProperty) != TunnelUiPair)
+                    {
+                        var saved = protectedUi || settingsProtected ? null : TunnelSettings.ReadExisting(settingsJson);
+                        foreach (var field in TunnelSettings.ManualPrefills)
+                        {
+                            string marker = TunnelSettings.PrefillProperty(field.Property);
+                            if (!IsBlank(session.Get(field.Property)) || !IsBlank(session.Get(marker))) continue;
+                            string? value = TunnelSettings.ReadPrefill(saved, field.Setting) ?? field.Default;
+                            if (IsBlank(value)) continue;
+                            session.Set(field.Property, value!);
+                            session.Set(marker, value!);
+                        }
+                    }
+                    return;
+                }
                 if (session.Get(ValidateTunnelProperty) == ValidateTunnelDetails)
                 {
                     if (selectedTunnel)
@@ -482,6 +507,14 @@ namespace Vestigo.Installer.Actions.Logic
             data[DataTlsSans] = session.Get(TlsSansProperty);
             foreach (string property in TunnelSettings.Properties)
                 data[property] = TunnelInput(session, property);
+            bool wizardFiles = session.Get(TunnelUiAppliedProperty) == "1";
+            data[DataTunnelWizardFiles] = wizardFiles ? "1" : "0";
+            foreach (string property in TunnelFileInputs)
+            {
+                string snapshot = FileSnapshotProperty(property);
+                data[snapshot] = wizardFiles && !IsBlank(data[property]) && data[property].Trim() != "-"
+                    ? session.Get(snapshot) : string.Empty;
+            }
             return data;
         }
 
@@ -490,6 +523,18 @@ namespace Vestigo.Installer.Actions.Logic
             Func<string, string>? readPairingFile = null) =>
             TunnelSettings.Resolve(name => Value(data, name), existing,
                 Value(data, DataIsUpgrade) == "1" || Value(data, DataIsInstalled) == "1", listen, readPairingFile);
+
+        internal static void ImportWizardTunnelFiles(System.Text.Json.Nodes.JsonObject patch,
+            Func<string, string> import)
+        {
+            if (patch["Mode"].StringValue() == "Off") return;
+            foreach (var field in TunnelSettings.ManualPrefills)
+            {
+                if ((field.Property == TunnelSettings.SecretFile || field.Property == TunnelSettings.RelayCaCertPath) &&
+                    !IsBlank(patch[field.Setting].StringValue()))
+                    patch[field.Setting] = import(field.Property);
+            }
+        }
 
         private static bool TunnelRequiresAccess(IInstallerProperties session)
         {
@@ -507,7 +552,7 @@ namespace Vestigo.Installer.Actions.Logic
         {
             if (session.Get(TunnelUiAppliedProperty) == "1" &&
                 session.Get(TunnelUiModeProperty) == TunnelUiPair && !TunnelSettings.HasPairing(session.Get))
-                throw new ArgumentException("Enter a tunnel pairing code or the path to a protected pairing-code file.");
+                throw new ArgumentException("Enter a tunnel pairing code or choose a saved pairing-code file.");
 
             TunnelSettings.Resolve(name => TunnelInput(session, name),
                 savedSettingsUnavailable ? null : TunnelSettings.ReadExisting(json),
@@ -515,7 +560,7 @@ namespace Vestigo.Installer.Actions.Logic
                 preview: true, deferSavedListen: deferSavedListen, deferSavedAuth: deferSavedAuth);
         }
 
-        private static string TunnelInput(IInstallerProperties session, string property)
+        internal static string TunnelInput(IInstallerProperties session, string property)
         {
             if (session.Get(TunnelUiAppliedProperty) != "1") return session.Get(property);
             string mode = session.Get(TunnelUiModeProperty);
@@ -523,7 +568,10 @@ namespace Vestigo.Installer.Actions.Logic
             if (mode == TunnelSettings.Keep || mode == TunnelSettings.Off) return string.Empty;
             if (property == TunnelSettings.PublicOrigin && mode != TunnelSettings.Direct) return string.Empty;
             bool pairing = property == TunnelSettings.PairingCode || property == TunnelSettings.PairingCodeFile;
-            return (mode == TunnelUiPair) == pairing ? session.Get(property) : string.Empty;
+            string value = session.Get(property);
+            return (mode == TunnelUiPair) == pairing &&
+                !string.Equals(value, session.Get(TunnelSettings.PrefillProperty(property)), StringComparison.Ordinal)
+                ? value : string.Empty;
         }
 
         public static ResolvedSettings ResolveWrite(IDictionary<string, string> data, ExistingSettings? existing)

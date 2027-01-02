@@ -123,6 +123,32 @@ try {
     # Evaluate real Windows ACL descriptors through the packaged policy without requiring elevation
     # or changing ACLs on the CI runner. 0x2 is CreateFiles and 0x40 is DeleteSubdirectoriesAndFiles.
     $actions = $assembly.GetType('Vestigo.Installer.Actions.CustomActions', $true)
+    if ($null -eq $actions.GetMethod('VestigoBrowseFile') -or $null -eq $actions.GetMethod('VestigoCaptureTunnelFiles')) {
+        throw 'Missing packaged tunnel picker or capture action.'
+    }
+    $capture = $actions.GetMethod('CaptureTunnelFile', [Reflection.BindingFlags]'Static, NonPublic')
+    $ordinaryPairing = Join-Path $extracted 'pairing file.txt'
+    [IO.File]::WriteAllText($ordinaryPairing, $pairingCode, (New-Object Text.UTF8Encoding($true)))
+    $beforeAcl = (Get-Acl -LiteralPath $ordinaryPairing).Sddl
+    $snapshot = $capture.Invoke($null, @('VESTIGO_TUNNEL_PAIRING_CODE_FILE', $ordinaryPairing))
+    if ([Text.Encoding]::UTF8.GetString($snapshot).TrimStart([char]0xFEFF) -ne $pairingCode -or
+        (Get-Acl -LiteralPath $ordinaryPairing).Sddl -ne $beforeAcl) {
+        throw 'Wizard could not capture an ordinary pairing file without changing its ACL.'
+    }
+    $ordinarySecret = Join-Path $extracted 'agent file.txt'
+    [IO.File]::WriteAllText($ordinarySecret, "$tunnelSecret`r`n", (New-Object Text.UTF8Encoding($false)))
+    $snapshot = $capture.Invoke($null, @('VESTIGO_TUNNEL_SECRET_FILE', $ordinarySecret))
+    if ([Text.Encoding]::ASCII.GetString($snapshot) -ne $tunnelSecret) {
+        throw 'Wizard did not normalize the captured agent secret.'
+    }
+    $relativeRefused = $false
+    try { [void]$capture.Invoke($null, @('VESTIGO_TUNNEL_PAIRING_CODE_FILE', 'pairing file.txt')) }
+    catch {
+        if ($_.Exception.InnerException -isnot [IO.IOException]) { throw }
+        $relativeRefused = $true
+    }
+    if (-not $relativeRefused) { throw 'Wizard capture accepted a relative path.' }
+
     $trustDirectory = $actions.GetMethod('IsTrustedPairingDirectory', [Reflection.BindingFlags]'Static, NonPublic')
     $directoryAclCases = @(
         @{ Label = 'trusted owner, untrusted readers'; Sddl = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)'; Parent = $true; Trusted = $true }

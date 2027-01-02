@@ -18,6 +18,8 @@ Property defaults are generated in [generated/configuration.md](generated/config
 | `PublicOrigin` | Optional HTTPS origin override for links in `DirectHttps`; no path, query, credentials or fragment. It does not expose `/config`. |
 | `ReconnectMinDelay`, `ReconnectMaxDelay`, `HeartbeatInterval`, `MaxConcurrentStreams`, `ConnectTimeout` | Defaults: 2 seconds, 60 seconds, 20 seconds, 32 streams (allowed range: 1–256) and 15 seconds, respectively. Leave the defaults unless the deployment needs tuning. |
 
+When the full MSI wizard imports a new agent secret or relay CA file, the saved path points to the protected ProgramData copy. `/config`, host JSON, and silent MSI properties still accept explicitly managed paths; the service account must be able to read those files.
+
 ## Local configuration page
 
 Open `http://localhost:5098/config` (or `https://localhost:5098/config` when `Tls:Mode` is not `Off`) on the machine running Vestigo, using its configured port. When HTTPS is on, the page shows the active SPKI SHA-256 pin and a `vestigo-connect` snippet that inherits `VESTIGO_TOKEN` from the environment. A loopback IP such as `127.0.0.1` or `[::1]` also works when that address is bound. A listener bound only to a non-loopback IP must be changed to loopback or a wildcard in the JSON file before the page is reachable.
