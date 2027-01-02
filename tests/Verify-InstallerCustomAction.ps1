@@ -132,6 +132,7 @@ try {
     if ($null -eq $capture -or $null -eq $readProtected -or $null -eq $trustFile) {
         throw 'Missing packaged tunnel profile readers.'
     }
+    $profileToken = 'net48-fixture-api-token'
     function Assert-Refused([Reflection.MethodInfo]$Method, [string]$Path, [type]$Expected, [string]$Label) {
         $refused = $false
         try { [void]$Method.Invoke($null, [object[]]@($Path)) }
@@ -139,7 +140,9 @@ try {
             $cause = $_.Exception
             while ($cause -and -not $Expected.IsInstanceOfType($cause)) { $cause = $cause.InnerException }
             if (-not $cause) { throw }
-            if ($cause.Message.Contains($tunnelSecret)) { throw "Refusal for $Label exposed the agent secret." }
+            if ($cause.Message.Contains($tunnelSecret) -or $cause.Message.Contains($profileToken)) {
+                throw "Refusal for $Label exposed credential material."
+            }
             $refused = $true
         }
         if (-not $refused) { throw "Tunnel profile check accepted $Label." }
@@ -157,7 +160,6 @@ try {
     $expectedCa = [Convert]::ToBase64String($der)
     $pem = "-----BEGIN CERTIFICATE-----`r`n" +
         [Convert]::ToBase64String($der, [Base64FormattingOptions]::InsertLineBreaks) + "`r`n-----END CERTIFICATE-----`r`n"
-    $profileToken = 'net48-fixture-api-token'
     $profileCore = '{"schema":"vestigo-tunnel-profile","version":1,"mode":"EndToEndTls",' +
         '"relayUrl":"https://relay.example.test","nodeId":"offsite-pc","agentSecret":"' + $tunnelSecret + '"'
     $profileJson = $profileCore + ',"relayCaCertPem":"' + $pem.Replace("`r`n", '\r\n') + '","apiToken":"' + $profileToken +
@@ -206,7 +208,8 @@ try {
     $invalidProfiles = @(
         @{ Label = 'malformed JSON'; Text = '{"schema":' }
         @{ Label = 'an unknown field'; Text = $profileCore + ',"listenAddress":"0.0.0.0"}' }
-        @{ Label = 'a plain HTTP relay'; Text = $profileCore.Replace('https://', 'http://') + '}' }
+        @{ Label = 'a plain HTTP relay'; Text = $profileCore.Replace('https://', 'http://') + ',"apiToken":"' + $profileToken + '"}' }
+        @{ Label = 'an API token with a space'; Text = $profileCore + ',"apiToken":"' + $profileToken + ' x"}' }
         @{ Label = 'a short API token'; Text = $profileCore + ',"apiToken":"short"}' }
         @{ Label = 'text in place of a certificate'; Text = $profileCore + ',"relayCaCertPem":"Not a certificate"}' }
         @{ Label = 'a malformed certificate'; Text = $profileCore + ',"relayCaCertPem":"-----BEGIN CERTIFICATE-----\nMAQwAgAA\n-----END CERTIFICATE-----"}' }

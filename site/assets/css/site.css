@@ -9,6 +9,10 @@
   --on: #245c3d;
   --optin: #5b3d86;
   --gated: #8a2f2f;
+  --on-tint: #d7eee0;
+  --gated-tint: #f6dede;
+  --control: #fff;
+  --control-line: #878274;
 }
 
 * { box-sizing: border-box; }
@@ -266,9 +270,9 @@ body {
 }
 
 .pill { background: #e6e2d4; color: var(--muted); }
-.pill.on { background: #d7eee0; color: var(--on); }
+.pill.on { background: var(--on-tint); color: var(--on); }
 .pill.optin { background: #ece3f7; color: var(--optin); }
-.pill.gated { background: #f6dede; color: var(--gated); }
+.pill.gated { background: var(--gated-tint); color: var(--gated); }
 
 code {
   font-family: "Cascadia Mono", "Consolas", "SFMono-Regular", monospace;
@@ -311,15 +315,15 @@ a {
 .tp-tool [hidden] { display: none !important; }
 .tp-section { margin: 0 0 1.2rem; padding: 1.2rem 1.3rem; }
 .tp-tool .tp-privacy,
-.tp-tool .tp-warning { padding: 0.7rem 1rem; border-radius: 8px; border-left: 4px solid var(--on); background: #d7eee0; }
-.tp-tool .tp-warning { border-left-color: var(--gated); background: #f6dede; }
+.tp-tool .tp-warning { padding: 0.7rem 1rem; border-radius: 8px; border-left: 4px solid var(--on); background: var(--on-tint); }
+.tp-tool .tp-warning { border-left-color: var(--gated); background: var(--gated-tint); }
 .tp-field { margin: 0 0 0.9rem; min-width: 0; }
 .tp-field > label, .tp-label, .tp-tool legend { display: block; font-weight: 600; margin-bottom: 0.25rem; padding: 0; }
 .tp-tool fieldset { border: 0; margin: 0 0 0.9rem; padding: 0; min-width: 0; }
 .tp-modes label { display: flex; gap: 0.6rem; align-items: baseline; margin: 0.3rem 0; cursor: pointer; }
 .tp-tool input[type="text"], .tp-tool input[type="password"], .tp-tool textarea {
   width: 100%; min-width: 0; padding: 0.5rem 0.65rem; font: inherit; color: var(--ink);
-  background: #fff; border: 1px solid #a9a290; border-radius: 6px;
+  background: var(--control); border: 1px solid var(--control-line); border-radius: 6px;
 }
 .tp-tool textarea { font-family: "Cascadia Mono", "Consolas", monospace; font-size: 0.9rem; resize: vertical; }
 .tp-tool input[type="file"] { max-width: 100%; font: inherit; font-size: 0.92rem; }
@@ -332,11 +336,11 @@ a {
 .tp-row input[type="password"], .tp-row input[type="text"] { flex: 1 1 16rem; }
 .tp-tool button, .tp-file-button {
   padding: 0.45rem 0.9rem; font: inherit; font-weight: 600; color: var(--ink); background: var(--paper);
-  border: 1px solid #a9a290; border-radius: 6px; cursor: pointer; overflow-wrap: anywhere; max-width: 100%;
+  border: 1px solid var(--control-line); border-radius: 6px; cursor: pointer; overflow-wrap: anywhere; max-width: 100%;
 }
 .tp-tool button:hover:not(:disabled), .tp-file-button:hover { border-color: var(--accent); color: var(--accent); }
-.tp-tool button.tp-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-.tp-tool button.tp-primary:hover:not(:disabled) { background: #963a16; }
+.tp-tool button.tp-primary { background: var(--accent); border-color: var(--accent); color: var(--control); }
+.tp-tool button.tp-primary:hover:not(:disabled) { background: #963a16; color: var(--control); }
 .tp-tool button:disabled { opacity: 0.5; cursor: not-allowed; }
 .tp-file-input { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
 .tp-tool .tp-hint { color: var(--muted); font-size: 0.88rem; margin: 0.3rem 0 0; }

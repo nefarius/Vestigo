@@ -29,6 +29,8 @@ vestigo-relay profile from-pairing pairing.txt --generate-api-token --out lab-pc
 vestigo-relay profile create --relay-url https://relay.example.com --node lab-pc --secret <agent-secret> --out lab-pc.vestigo-tunnel.json
 ```
 
+A secret passed with `--secret` is visible in the process list and can end up in your shell history. Prefer `--profile-out`, `profile from-pairing` with a file, or the generator above.
+
 ## Profile format
 
 ```json
