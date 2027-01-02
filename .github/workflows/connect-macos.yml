@@ -1,0 +1,69 @@
+name: vestigo-connect macOS
+run-name: vestigo-connect macOS ${{ inputs.request_id || github.ref_name }}
+
+# Started by publish-connect-macos in build.yml, which stops waiting when no macOS runner is free.
+# Run it manually on a tag with attach_to_release to add the archive to an existing release.
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Identifier set by build.yml. Leave empty for a manual run.
+        required: false
+        default: ''
+      attach_to_release:
+        description: Attach the archive to the existing GitHub release for this tag.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    # Longer than the 12-minute limit in optional-macos-connect.sh, so that script gives up first.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish vestigo-connect
+        run: dotnet publish client/Vestigo.Connect/Vestigo.Connect.csproj -c Release -r osx-arm64 --self-contained -p:PublishAot=true -p:StripSymbols=true -p:DebugType=none -o publish-connect/osx-arm64
+
+      - name: Archive
+        run: |
+          mkdir -p dist
+          tar -C publish-connect/osx-arm64 -czf dist/vestigo-connect-osx-arm64.tar.gz vestigo-connect
+
+      - name: Upload vestigo-connect
+        uses: actions/upload-artifact@v7
+        with:
+          name: vestigo-connect-osx-arm64
+          path: dist/vestigo-connect-osx-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  attach:
+    needs: build
+    if: inputs.attach_to_release && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: vestigo-connect-osx-arm64
+          path: dist
+
+      - name: Attach to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/vestigo-connect-osx-arm64.tar.gz --clobber
