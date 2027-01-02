@@ -66,7 +66,10 @@ public sealed class HostCapabilitiesService(
                 CurrentSessionId(),
                 options.AuthenticationEnabled,
                 options.Tls.Mode.ToString(),
-                started),
+                started)
+            {
+                TunnelMode = options.Tunnel.Mode
+            },
             new ExecutionIdentitySummary(
                 identity.UserName,
                 identity.UserSid,

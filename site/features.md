@@ -5,6 +5,10 @@ description: Vestigo feature booklet for developers and QA personnel.
 
 # Feature booklet
 
+## Off-site access
+
+The opt-in outbound tunnel reaches a relay over secure WebSockets without opening an inbound Vestigo port. With `vestigo-connect` and an independently trusted Vestigo endpoint pin or CA, the relay cannot read the application payload. For a trusted self-hosted relay, opt into Direct HTTPS to use a standard HTTP MCP client with path or wildcard DNS routing. Only selected Vestigo routes are tunneled. [Set up a remote tunnel](https://github.com/nefarius/Vestigo/blob/master/docs/remote-tunnel.md).
+
 ## Local settings
 
 Open `/config` directly through localhost on the service machine to edit all `Vestigo` settings with switches, selectors, lists and structured fields, with a search box, byte and duration editors, and root and package-hash row editors. When HTTPS is on, that page also shows the SPKI pin and a `vestigo-connect` snippet. Reload saved settings discards edits, and a changed settings file is detected before saving. A dark mode switch on that page is remembered in the browser. Save after validation, then confirm a service restart to apply changes. Console hosts require a manual restart. This page grants local users access to credentials and privileged configuration without an API token; never proxy it or its Blazor transport. See [Security](security.md).

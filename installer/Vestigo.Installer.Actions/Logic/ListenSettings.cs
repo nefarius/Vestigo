@@ -141,7 +141,8 @@ namespace Vestigo.Installer.Actions.Logic
 
         public static bool IsLoopbackAddress(string? address)
         {
-            return address != null && IPAddress.TryParse(address, out IPAddress? ip) && IPAddress.IsLoopback(ip);
+            return address != null && IPAddress.TryParse(address, out IPAddress? ip) &&
+                IPAddress.IsLoopback(ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip);
         }
 
         /// <summary>Maps an existing address and token presence onto listen and auth modes.</summary>
@@ -404,7 +405,8 @@ namespace Vestigo.Installer.Actions.Logic
             ResolvedSettings settings,
             IDictionary<string, bool>? modules = null,
             ResolvedRootSettings? roots = null,
-            ResolvedTlsSettings? tls = null)
+            ResolvedTlsSettings? tls = null,
+            JsonObject? tunnel = null)
         {
             JsonObject root;
             if (string.IsNullOrWhiteSpace(existingJson))
@@ -460,6 +462,11 @@ namespace Vestigo.Installer.Actions.Logic
             if (tls != null)
             {
                 TlsSettings.Apply(vestigo, tls);
+            }
+
+            if (tunnel != null)
+            {
+                TunnelSettings.Apply(vestigo, tunnel);
             }
 
             return SettingsJson.Write(root);

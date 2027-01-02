@@ -29,6 +29,8 @@ An installed MSI, as opposed to `dotnet run`, needs the x64 .NET Runtime 10.0 an
 
 `PublishConnect` writes Native AOT `vestigo-connect` under `publish-connect/<rid>` (`win-x64` on Windows). It is not staged into the MSI payload.
 
+`PublishRelay` writes the standalone Native AOT `vestigo-relay` under `publish-relay/<rid>`. Relay CI publishes `linux-x64`, `linux-arm64` and `win-x64` separately from the MSI. The [remote tunnel guide](remote-tunnel.md#self-host-a-relay) covers binary and container setup.
+
 ## Installer
 
 Install WiX, then build the MSI:

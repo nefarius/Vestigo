@@ -9,6 +9,10 @@ Use the local `/config` page on the service machine to edit modules, roots and g
 
 Point an MCP client at a lab PC and let the agent do the install, capture, and attach loop. Enable [Devices](features.md#devices-and-drivers), [Diagnostics](features.md#diagnostics), [Performance](features.md#performance), [Debug output](features.md#debug-output), [Processes](features.md#processes-and-services), and [Remote debugger](features.md#remote-debugger) on that machine, and keep a token on `/mcp`. When `Vestigo:Tls` is on, run `vestigo-connect` with the SPKI pin from `/config` instead of talking HTTP to `/mcp` directly. The [security model](security.md) is the other half of this page.
 
+## Work on an off-site lab PC
+
+Use the [outbound tunnel](https://github.com/nefarius/Vestigo/blob/master/docs/remote-tunnel.md) for Vestigo MCP calls and supported file, screenshot and consent links. With end-to-end TLS, use `vestigo-connect` as a stdio subprocess or run its authenticated loopback HTTP listener for a Streamable HTTP client. A separate debugger or application port still requires its own network path; the Vestigo tunnel does not forward arbitrary TCP.
+
 ## Install a driver
 
 1. Put the driver package (INF plus the files beside it) in a named root that has `Read` access.

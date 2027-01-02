@@ -1,7 +1,7 @@
 <MudGrid Spacing="2" Class="my-1">
     <MudItem xs="12" sm="8">
         <ConfigQuantityInput Immediate="true" Label="@Label" Value="_amount" ValueChanged="AmountChanged" ConversionFailed="ConversionFailed"
-                             Format="0.############################" Variant="Variant.Outlined" HelperText="@_helper" Error="@(_error is not null)" ErrorText="@_error" />
+                             Format="0.############################" Variant="Variant.Outlined" HelperText="@($"{Hint} {_helper}".Trim())" Error="@(_error is not null)" ErrorText="@_error" />
     </MudItem>
     <MudItem xs="12" sm="4">
         <MudSelect T="string" Label="Duration unit" Value="_unit" ValueChanged="UnitChanged" ToStringFunc="@ConfigurationQuantity.DurationUnitLabel"
@@ -17,6 +17,7 @@
 @code {
     [Parameter, EditorRequired] public string Label { get; set; } = "";
     [Parameter] public string? Value { get; set; }
+    [Parameter] public string? Hint { get; set; }
     [Parameter] public EventCallback<string> ValueChanged { get; set; }
     [Parameter] public EventCallback<bool> ValidChanged { get; set; }
     private decimal _amount;

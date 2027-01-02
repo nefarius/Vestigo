@@ -66,6 +66,13 @@ namespace Vestigo.Installer.Actions.Logic
         public const string AuthUiModeProperty = "VESTIGO_AUTH_UI_MODE";
         public const string ValidateTokenProperty = "VESTIGO_VALIDATE_TOKEN";
         public const string ValidateTlsProperty = "VESTIGO_VALIDATE_TLS";
+        public const string ValidateTunnelProperty = "VESTIGO_VALIDATE_TUNNEL";
+        public const string TunnelUiModeProperty = "VESTIGO_TUNNEL_UI_MODE";
+        public const string TunnelUiAppliedProperty = "VESTIGO_TUNNEL_UI_APPLIED";
+        public const string TunnelUiPair = "pair";
+        public const string TunnelAuthUiModeProperty = "VESTIGO_TUNNEL_AUTH_UI_MODE";
+        public const string TunnelTokenProperty = "VESTIGO_TUNNEL_API_TOKEN";
+        public const string ValidateTunnelDetails = "details";
         public const string LoadInitializedProperty = "VESTIGO_LOAD_INITIALIZED";
         public const string TlsModeProperty = "VESTIGO_TLS_MODE";
         public const string TlsUiModeProperty = "VESTIGO_TLS_UI_MODE";
@@ -103,7 +110,7 @@ namespace Vestigo.Installer.Actions.Logic
         public const string DataTlsStoreLocation = "TlsStoreLocation";
         public const string DataTlsSans = "TlsSans";
 
-        public static readonly string[] WriteDataKeys =
+        private static readonly string[] BaseWriteDataKeys =
         {
             DataListenMode,
             DataListenModeExplicit,
@@ -129,6 +136,9 @@ namespace Vestigo.Installer.Actions.Logic
             DataTlsStoreLocation,
             DataTlsSans
         };
+
+        public static readonly string[] WriteDataKeys = System.Linq.Enumerable.ToArray(
+            System.Linq.Enumerable.Concat(BaseWriteDataKeys, TunnelSettings.Properties));
 
         public static void Load(
             IInstallerProperties session,
@@ -241,6 +251,13 @@ namespace Vestigo.Installer.Actions.Logic
             }
 
             LoadTls(session, settingsJson, settingsProtected, preserveMissing);
+            if (IsBlank(session.Get(TunnelUiModeProperty)))
+            {
+                string mode = session.Get(TunnelSettings.Mode).Trim().ToLowerInvariant();
+                session.Set(TunnelUiModeProperty, !IsBlank(mode) ? mode :
+                    TunnelSettings.HasPairing(session.Get) ? TunnelUiPair :
+                    preserveMissing ? TunnelSettings.Keep : TunnelSettings.Off);
+            }
 
             if (log != null)
             {
@@ -261,11 +278,46 @@ namespace Vestigo.Installer.Actions.Logic
                 // Load chooses the access page. A later unreadable file must not switch that page's controls.
                 bool protectedUi = session.Get(ProtectedProperty) == "1";
                 ExistingSettings? existing = protectedUi || settingsProtected ? null : ListenSettings.ReadExisting(settingsJson);
+                bool selectedTunnel = TunnelRequiresAccess(session);
+                if (session.Get(ValidateTunnelProperty) == ValidateTunnelDetails)
+                {
+                    if (selectedTunnel)
+                    {
+                        // The tunnel page comes first; validate it independently of later pages.
+                        ResolvedSettings requiredAccess = ListenSettings.Resolve(
+                            ListenSettings.ListenLocalhost, ListenSettings.AuthToken, null, null, null);
+                        ValidateTunnel(session, settingsJson, protectedUi || settingsProtected,
+                            isUpgrade || isInstalled, requiredAccess);
+                        if (IsBlank(session.Get(TunnelAuthUiModeProperty)))
+                        {
+                            bool replace = protectedUi && session.Get(AuthUiModeProperty) == ListenSettings.UiAuthReplace;
+                            session.Set(TunnelAuthUiModeProperty, replace ? ListenSettings.UiAuthReplace : ListenSettings.UiAuthKeep);
+                            string normalToken = session.Get(TokenProperty);
+                            session.Set(TunnelTokenProperty, protectedUi && !replace ? string.Empty :
+                                IsBlank(normalToken) ? ListenSettings.GenerateToken() : normalToken);
+                        }
+                    }
+
+                    return;
+                }
+
                 string token = session.Get(TokenProperty);
                 bool suggestion = !IsBlank(token) &&
                                   string.Equals(token, session.Get(SuggestedProperty), StringComparison.Ordinal);
                 string authMode = session.Get(AuthModeProperty);
-                if (protectedUi)
+                bool validateToken = session.Get(ValidateTokenProperty) == "1";
+                if (selectedTunnel)
+                {
+                    // Keep the normal radio choices and token draft untouched if the operator backs out.
+                    NotePort(session, protectedUi);
+                    authMode = ListenSettings.AuthToken;
+                    suggestion = TunnelTokenIsSuggestion(session, protectedUi);
+                    token = !validateToken || (protectedUi && suggestion)
+                        ? string.Empty : session.Get(TunnelTokenProperty);
+                    if (protectedUi && !suggestion && validateToken && IsBlank(token))
+                        throw new ArgumentException("Enter an API token or choose to keep the existing one.");
+                }
+                else if (protectedUi)
                 {
                     ApplyProtectedListen(session);
                     ApplyProtectedAuthChoice(session, ref token, ref authMode, ref suggestion);
@@ -308,16 +360,34 @@ namespace Vestigo.Installer.Actions.Logic
                         isUpgrade || isInstalled);
                 }
 
-                bool listenExplicit = session.Get(ListenModeExplicitProperty) == "1";
+                bool listenExplicit = selectedTunnel || session.Get(ListenModeExplicitProperty) == "1";
                 bool portExplicit = session.Get(PortExplicitProperty) == "1";
                 ResolvedSettings resolved = ListenSettings.Resolve(
-                    listenExplicit ? BlankToNull(session.Get(ListenModeProperty)) : null,
+                    selectedTunnel ? ListenSettings.ListenLocalhost :
+                        listenExplicit ? BlankToNull(session.Get(ListenModeProperty)) : null,
                     authMode,
                     portExplicit ? BlankToNull(session.Get(PortProperty)) : null,
                     token,
-                    existing,
+                    selectedTunnel && !validateToken ? null : existing,
                     suggestion,
                     isUpgrade || isInstalled);
+                if (session.Get(ValidateTunnelProperty) == "1")
+                {
+                    bool savedSettingsUnavailable = protectedUi || settingsProtected;
+                    ValidateTunnel(session, settingsJson, savedSettingsUnavailable, isUpgrade || isInstalled, resolved,
+                        deferSavedListen: savedSettingsUnavailable && !listenExplicit,
+                        deferSavedAuth: savedSettingsUnavailable && IsBlank(authMode));
+                }
+                if (selectedTunnel)
+                {
+                    if (validateToken && !protectedUi && IsBlank(token))
+                    {
+                        session.Set(TunnelTokenProperty, resolved.Token);
+                    }
+
+                    return;
+                }
+
                 session.Set(AuthModeProperty, resolved.AuthMode);
                 session.Set(TokenProperty, resolved.Token);
                 if (protectedUi)
@@ -355,14 +425,23 @@ namespace Vestigo.Installer.Actions.Logic
             string? modulesSerialized)
         {
             Dictionary<string, string> data = new Dictionary<string, string>(StringComparer.Ordinal);
-            bool listenExplicit = session.Get(ListenModeExplicitProperty) == "1";
+            bool selectedTunnel = TunnelRequiresAccess(session);
+            bool protectedUi = session.Get(ProtectedProperty) == "1";
+            bool listenExplicit = selectedTunnel || session.Get(ListenModeExplicitProperty) == "1";
             bool portExplicit = session.Get(PortExplicitProperty) == "1";
-            data[DataListenMode] = listenExplicit ? session.Get(ListenModeProperty) : string.Empty;
+            data[DataListenMode] = selectedTunnel ? ListenSettings.ListenLocalhost :
+                listenExplicit ? session.Get(ListenModeProperty) : string.Empty;
             data[DataListenModeExplicit] = listenExplicit ? "1" : "0";
-            data[DataAuthMode] = session.Get(AuthModeProperty);
+            data[DataAuthMode] = selectedTunnel ? ListenSettings.AuthToken : session.Get(AuthModeProperty);
             data[DataPort] = portExplicit ? session.Get(PortProperty) : string.Empty;
             data[DataPortExplicit] = portExplicit ? "1" : "0";
-            if (string.Equals(session.Get(AuthModeProperty), ListenSettings.AuthNone, StringComparison.OrdinalIgnoreCase))
+            if (selectedTunnel)
+            {
+                bool suggestion = TunnelTokenIsSuggestion(session, protectedUi);
+                data[DataToken] = protectedUi && suggestion ? string.Empty : session.Get(TunnelTokenProperty);
+                data[DataTokenIsSuggestion] = suggestion ? "1" : "0";
+            }
+            else if (string.Equals(data[DataAuthMode], ListenSettings.AuthNone, StringComparison.OrdinalIgnoreCase))
             {
                 data[DataToken] = string.Empty;
                 data[DataTokenIsSuggestion] = "0";
@@ -375,8 +454,9 @@ namespace Vestigo.Installer.Actions.Logic
                 data[DataTokenIsSuggestion] = suggestion ? "1" : "0";
             }
 
-            data[DataReplaceApiTokens] = session.Get(ProtectedProperty) == "1" &&
-                                          string.Equals(session.Get(AuthUiModeProperty), ListenSettings.UiAuthReplace, StringComparison.OrdinalIgnoreCase)
+            data[DataReplaceApiTokens] = protectedUi &&
+                string.Equals(session.Get(selectedTunnel ? TunnelAuthUiModeProperty : AuthUiModeProperty),
+                    ListenSettings.UiAuthReplace, StringComparison.OrdinalIgnoreCase)
                 ? "1"
                 : "0";
             data[DataRootsMode] = session.Get(RootsModeProperty);
@@ -400,7 +480,50 @@ namespace Vestigo.Installer.Actions.Logic
             data[DataTlsStoreThumbprint] = session.Get(TlsStoreThumbprintProperty);
             data[DataTlsStoreLocation] = session.Get(TlsStoreLocationProperty);
             data[DataTlsSans] = session.Get(TlsSansProperty);
+            foreach (string property in TunnelSettings.Properties)
+                data[property] = TunnelInput(session, property);
             return data;
+        }
+
+        public static System.Text.Json.Nodes.JsonObject ResolveTunnelWrite(
+            IDictionary<string, string> data, System.Text.Json.Nodes.JsonObject? existing, ResolvedSettings listen,
+            Func<string, string>? readPairingFile = null) =>
+            TunnelSettings.Resolve(name => Value(data, name), existing,
+                Value(data, DataIsUpgrade) == "1" || Value(data, DataIsInstalled) == "1", listen, readPairingFile);
+
+        private static bool TunnelRequiresAccess(IInstallerProperties session)
+        {
+            if (session.Get(TunnelUiAppliedProperty) != "1") return false;
+            string mode = session.Get(TunnelUiModeProperty);
+            return mode == TunnelUiPair || mode == TunnelSettings.EndToEnd || mode == TunnelSettings.Direct;
+        }
+
+        private static bool TunnelTokenIsSuggestion(IInstallerProperties session, bool protectedUi) =>
+            protectedUi ? session.Get(TunnelAuthUiModeProperty) != ListenSettings.UiAuthReplace :
+                string.Equals(session.Get(TunnelTokenProperty), session.Get(SuggestedProperty), StringComparison.Ordinal);
+
+        private static void ValidateTunnel(IInstallerProperties session, string? json, bool savedSettingsUnavailable,
+            bool preserveMissing, ResolvedSettings access, bool deferSavedListen = false, bool deferSavedAuth = false)
+        {
+            if (session.Get(TunnelUiAppliedProperty) == "1" &&
+                session.Get(TunnelUiModeProperty) == TunnelUiPair && !TunnelSettings.HasPairing(session.Get))
+                throw new ArgumentException("Enter a tunnel pairing code or the path to a protected pairing-code file.");
+
+            TunnelSettings.Resolve(name => TunnelInput(session, name),
+                savedSettingsUnavailable ? null : TunnelSettings.ReadExisting(json),
+                preserveMissing, access, deferSavedValidation: savedSettingsUnavailable,
+                preview: true, deferSavedListen: deferSavedListen, deferSavedAuth: deferSavedAuth);
+        }
+
+        private static string TunnelInput(IInstallerProperties session, string property)
+        {
+            if (session.Get(TunnelUiAppliedProperty) != "1") return session.Get(property);
+            string mode = session.Get(TunnelUiModeProperty);
+            if (property == TunnelSettings.Mode) return mode == TunnelUiPair ? string.Empty : mode;
+            if (mode == TunnelSettings.Keep || mode == TunnelSettings.Off) return string.Empty;
+            if (property == TunnelSettings.PublicOrigin && mode != TunnelSettings.Direct) return string.Empty;
+            bool pairing = property == TunnelSettings.PairingCode || property == TunnelSettings.PairingCodeFile;
+            return (mode == TunnelUiPair) == pairing ? session.Get(property) : string.Empty;
         }
 
         public static ResolvedSettings ResolveWrite(IDictionary<string, string> data, ExistingSettings? existing)
@@ -455,9 +578,9 @@ namespace Vestigo.Installer.Actions.Logic
         /// <summary>Installer log line. It names modes and ports and never includes the API token.</summary>
         public static string Describe(IInstallerProperties session)
         {
-            string listen = session.Get(ListenModeExplicitProperty) == "1"
-                ? Display(session.Get(ListenModeProperty))
-                : "(keep)";
+            bool selectedTunnel = TunnelRequiresAccess(session);
+            string listen = selectedTunnel ? ListenSettings.ListenLocalhost :
+                session.Get(ListenModeExplicitProperty) == "1" ? Display(session.Get(ListenModeProperty)) : "(keep)";
             string port = session.Get(PortExplicitProperty) == "1"
                 ? Display(session.Get(PortProperty))
                 : "(keep)";
@@ -466,7 +589,7 @@ namespace Vestigo.Installer.Actions.Logic
                 ? "(keep)"
                 : Display(session.Get(TlsModeProperty));
             return "Vestigo settings: listen=" + listen +
-                   ", auth=" + session.Get(AuthModeProperty) +
+                   ", auth=" + (selectedTunnel ? ListenSettings.AuthToken : session.Get(AuthModeProperty)) +
                    ", port=" + port +
                    ", tls=" + tls +
                    ", roots=" + session.Get(RootsModeProperty) +
@@ -589,17 +712,7 @@ namespace Vestigo.Installer.Actions.Logic
                 session.Set(ListenModeExplicitProperty, "0");
             }
 
-            string port = session.Get(PortProperty);
-            if (IsBlank(port))
-            {
-                session.Set(PortProperty, string.Empty);
-                session.Set(PortExplicitProperty, "0");
-            }
-            else
-            {
-                session.Set(PortProperty, ListenSettings.ParsePort(port).ToString(CultureInfo.InvariantCulture));
-                session.Set(PortExplicitProperty, "1");
-            }
+            NotePort(session, protectedUi: true);
         }
 
         private static void NoteEditableListen(IInstallerProperties session)
@@ -613,6 +726,20 @@ namespace Vestigo.Installer.Actions.Logic
                 {
                     session.Set(ListenModeExplicitProperty, "1");
                 }
+            }
+
+            NotePort(session, protectedUi: false);
+        }
+
+        private static void NotePort(IInstallerProperties session, bool protectedUi)
+        {
+            string port = session.Get(PortProperty);
+            if (protectedUi)
+            {
+                session.Set(PortProperty, IsBlank(port) ? string.Empty :
+                    ListenSettings.ParsePort(port).ToString(CultureInfo.InvariantCulture));
+                session.Set(PortExplicitProperty, IsBlank(port) ? "0" : "1");
+                return;
             }
 
             if (session.Get(PortExplicitProperty) == "1")

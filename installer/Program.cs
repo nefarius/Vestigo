@@ -290,7 +290,7 @@ static class Program
                 throw new FileNotFoundException($"Custom action package not found: {actionsPackagePath}");
             }
 
-            ListenPage.Apply(project, actionsPackagePath);
+            project.WixSourceGenerated += document => ListenPage.Generate(document, actionsPackagePath, UpdaterFeature);
 
             string msi = project.BuildMsi();
             if (!System.IO.File.Exists(msi))

@@ -8,6 +8,8 @@ The MSI custom actions target .NET Framework 4.8 and use the released `System.Te
 
 Optional Kestrel HTTPS (`Vestigo:Tls`) is off by default. `AutoSelfSigned` persists an ECDSA P-256 certificate under `<settings>\tls` and reuses the private key so the SPKI SHA-256 pin stays stable across renewal. `vestigo-connect` is a cross-platform Native AOT stdio bridge that pins that digest and can optionally bind `127.0.0.1` to rewrite `/files`, `/desktop/shares`, and `/system/logon/consent` links for a local browser. It never forwards `/config` or injects the API token into proxied browser requests.
 
+The optional [outbound reverse tunnel](remote-tunnel.md) adds a separate Kestrel transport fed by multiplexed streams over a single outbound WSS connection per Windows host. It does not forward to the local TCP listener. In `EndToEndTls`, Kestrel terminates an inner TLS connection from `vestigo-connect` using the Vestigo certificate; the local TCP listener can still use plain HTTP. In `DirectHttps`, the relay terminates client HTTPS and Vestigo accepts HTTP on the tunnel transport inside WSS. Connection feature metadata marks this traffic as tunneled independently of HTTP headers, so it cannot reach localhost administration. Vestigo uses trusted tunnel routing metadata for public links in Direct HTTPS; the blind-mode client can rewrite application links to its loopback listener.
+
 ```mermaid
 flowchart LR
     client[MCP client] --> mcp["/mcp"]

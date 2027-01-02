@@ -8,6 +8,7 @@ using Vestigo.Configuration;
 using Vestigo.Files;
 using Vestigo.Processes;
 using Vestigo.Security;
+using Vestigo.Tunnel;
 
 namespace Vestigo.Desktop;
 
@@ -336,16 +337,7 @@ public sealed class DesktopTools(
             : targeted.FailAs<DisplayListResult>();
     }
 
-    private string BaseUrl()
-    {
-        HttpRequest? request = httpContext?.HttpContext?.Request;
-        if (request is not null && request.Host.HasValue)
-        {
-            return $"{request.Scheme}://{request.Host.Value}";
-        }
-
-        return options.PublicOrigin;
-    }
+    private string BaseUrl() => RequestOriginResolver.Resolve(httpContext?.HttpContext?.Request, options);
 
     internal static CallToolResult ErrorResult<T>(OperationResult<T> result) =>
         ErrorResult(result.ErrorCode!, result.Error!, result.Reason);

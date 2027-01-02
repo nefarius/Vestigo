@@ -401,6 +401,7 @@ FodyWeavers.xsd
 
 # Local release output.
 publish-x64/
+publish-relay/
 
 # Fallout build temp
 .fallout/temp/

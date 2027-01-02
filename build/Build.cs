@@ -41,6 +41,7 @@ class Build : FalloutBuild
     static AbsolutePath PublishInputHelperDir => PublishRoot / "input-helper";
     static AbsolutePath StagedInputHelperExe => PublishInputHelperDir / "Vestigo.InputHelper.exe";
     static AbsolutePath PublishConnectDir => RootDirectory / "publish-connect";
+    static AbsolutePath PublishRelayDir => RootDirectory / "publish-relay";
     static AbsolutePath InstallerProjectFile => RootDirectory / "installer" / "Vestigo.Installer.csproj";
     static AbsolutePath StagedUpdaterExe => UpdaterStageDir / UpdateFeed.UpdaterExecutable;
 
@@ -55,6 +56,9 @@ class Build : FalloutBuild
 
     [Parameter("Runtime identifier for PublishConnect (win-x64, linux-x64, osx-arm64). Defaults to the current OS.")]
     readonly string ConnectRuntime;
+
+    [Parameter("Runtime identifier for PublishRelay (win-x64, linux-x64, linux-arm64). Defaults to the current architecture.")]
+    readonly string RelayRuntime;
 
     [Solution] readonly Solution Solution;
 
@@ -138,6 +142,11 @@ class Build : FalloutBuild
     public Target PublishConnect => _ => _
         .Description("Publish Native AOT vestigo-connect. Not part of the server or MSI payload.")
         .Executes(PublishConnectExecutable);
+
+    [UsedImplicitly]
+    public Target PublishRelay => _ => _
+        .Description("Publish the standalone Native AOT vestigo-relay. Not part of the MSI payload.")
+        .Executes(PublishRelayExecutable);
 
     [UsedImplicitly]
     public Target BuildCredentialProvider => _ => _
@@ -528,8 +537,24 @@ class Build : FalloutBuild
     void PublishConnectExecutable()
     {
         string rid = string.IsNullOrWhiteSpace(ConnectRuntime) ? DefaultConnectRuntime() : ConnectRuntime;
-        AbsolutePath output = PublishConnectDir / rid;
-        Project project = Solution.GetAllProjects("Vestigo.Connect").Single();
+        PublishNativeExecutable("Vestigo.Connect", "vestigo-connect", rid, PublishConnectDir / rid);
+    }
+
+    void PublishRelayExecutable()
+    {
+        string rid = string.IsNullOrWhiteSpace(RelayRuntime)
+            ? OperatingSystem.IsWindows() ? "win-x64" :
+                System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture ==
+                    System.Runtime.InteropServices.Architecture.Arm64 ? "linux-arm64" : "linux-x64"
+            : RelayRuntime;
+        if (rid is not ("win-x64" or "linux-x64" or "linux-arm64"))
+            throw new InvalidOperationException("RelayRuntime must be win-x64, linux-x64, or linux-arm64.");
+        PublishNativeExecutable("Vestigo.Relay", "vestigo-relay", rid, PublishRelayDir / rid);
+    }
+
+    void PublishNativeExecutable(string projectName, string executable, string rid, AbsolutePath output)
+    {
+        Project project = Solution.GetAllProjects(projectName).Single();
         DotNetTasks.DotNetPublish(settings => settings
             .SetProject(project)
             .SetConfiguration(Configuration.Release)
@@ -539,7 +564,7 @@ class Build : FalloutBuild
             .AddProperty("StripSymbols", "true")
             .AddProperty("DebugType", "none")
             .AddProperty("SelfContained", "true"));
-        string fileName = rid.StartsWith("win", StringComparison.OrdinalIgnoreCase) ? "vestigo-connect.exe" : "vestigo-connect";
+        string fileName = rid.StartsWith("win", StringComparison.OrdinalIgnoreCase) ? executable + ".exe" : executable;
         if (!File.Exists(output / fileName))
         {
             throw new InvalidOperationException($"Native AOT publish did not produce {output / fileName}.");

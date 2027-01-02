@@ -10,7 +10,6 @@ internal sealed class McpStdioBridge(
     HttpClient client,
     Uri mcpUrl,
     ConnectOptions options,
-    PinProbe probe,
     Uri? rewriteOrigin)
 {
     internal const int MaxSseLineChars = 1_048_576;
@@ -77,14 +76,10 @@ internal sealed class McpStdioBridge(
 
                 await ForwardResponse(response, output, id, cancellation).ConfigureAwait(false);
             }
-            catch (HttpRequestException ex)
+            catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException)
             {
-                string message = probe.Error ?? ex.Message;
+                string message = CertificateValidationException.Find(ex)?.Message ?? ex.Message;
                 await WriteError(output, id, message, -32000).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is IOException or JsonException)
-            {
-                await WriteError(output, id, ex.Message, -32000).ConfigureAwait(false);
             }
         }
     }
@@ -290,7 +285,7 @@ internal sealed class McpStdioBridge(
     {
         if (rewriteOrigin is not null)
         {
-            payload = UrlRewriter.RewriteJson(payload, options.Url, rewriteOrigin);
+            payload = UrlRewriter.RewriteJson(payload, options.Url, rewriteOrigin, strict: options.Relay is not null);
         }
 
         await output.WriteLineAsync(payload).ConfigureAwait(false);

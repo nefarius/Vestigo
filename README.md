@@ -27,6 +27,8 @@ A remote agent uses Vestigo to convert WPP traces, capture ETW, move files, and 
 
 By default, the MSI listens on `[::]:5098` (dual-stack IPv4 and IPv6) over plain HTTP with a generated token — suitable for trusted internal networks or VPNs, with HTTPS (`Vestigo:Tls`) available when transport encryption is needed. Loopback still works on the same machine. `/health` is always anonymous. Binding beyond loopback without tokens logs a startup warning. File-transfer tools return short-lived `/files` URLs, and `take_screenshot` with `share: true` returns its own preview URL. Endpoint and ticket details are in [server/README.md](server/README.md). Listen modes, the firewall rule, and silent install are in [Windows service](docs/windows-service.md), and fleet rollout guides (WinRM, Intune, SCCM, Ansible, GPO, and golden images) are in [Automated and multi-machine deployment](docs/deployment.md).
 
+For an off-site PC that cannot accept inbound connections, see the [outbound tunnel guide](docs/remote-tunnel.md). Use a self-hosted relay or an invitation from a relay operator.
+
 ## Features
 
 - **Tracing.** Offline WPP conversion and realtime ETW capture, including attaching to an allow-listed external session.
@@ -37,6 +39,7 @@ By default, the MSI listens on `[::]:5098` (dual-stack IPv4 and IPv6) over plain
 - **Desktop, perception, input, and audio.** Windows, displays, and gated screenshots; screen description with UI Automation, Windows OCR, and [OpenCV](https://opencv.org/); gated mouse and keyboard input; default audio switching.
 - **System, diagnostics, performance, and servicing.** Boot security, UAC, reboot, AutoLogon, interactive logon, power, allow-listed registry reads, PE and signature inspection, probes and dumps, machine-wide sockets and TCP EStats, opt-in machine and VM performance analysis (PDH counters, storage topology, minifilters, network adapters and NDIS/WFP filters, kernel ETW summaries including a network group, WPR `.etl`, storage probes, and drop-only pktmon), and read-only Windows Update diagnostics.
 - **Configuration and updates.** The localhost settings page, optional Kestrel HTTPS with a stable SPKI pin, the `vestigo-connect` stdio bridge, and a signed self-update through the packaged updater.
+- **Off-site access.** An opt-in [outbound tunnel](docs/remote-tunnel.md) with end-to-end TLS through a standalone relay, or Direct HTTPS through a trusted self-hosted relay.
 - **External plugins.** Opt-in .NET modules, MCP tools, and authenticated HTTP routes. See [plugins](docs/plugins.md).
 
 Tool contracts are in [MCP tools](docs/tools.md). The generated parameter catalog is [docs/generated/mcp-tools.md](docs/generated/mcp-tools.md).
@@ -68,7 +71,8 @@ Gates, root flags, and plugin trust are in [security](docs/security.md) and [con
 | [server/](server) | ASP.NET Core host, MCP tools, capture manager, and feature modules |
 | [server/Vestigo.Abstractions/](server/Vestigo.Abstractions) | Public plugin contracts (`Vestigo.Extensibility`) |
 | [input-helper/](input-helper) | Native AOT `send_input` helper |
-| [client/Vestigo.Connect/](client/Vestigo.Connect) | Cross-platform Native AOT `vestigo-connect` stdio-to-HTTPS MCP bridge |
+| [client/Vestigo.Connect/](client/Vestigo.Connect) | Cross-platform Native AOT `vestigo-connect` MCP bridge for stdio or loopback HTTP |
+| [relay/Vestigo.Relay/](relay/Vestigo.Relay) | Standalone server for outbound Vestigo tunnels |
 | [credential-provider/](credential-provider) | Native x64 Credential Provider used by interactive logon and unlock |
 | [installer/](installer) | WixSharp project for the per-machine x64 MSI and Windows service |
 | [installer/Vestigo.Installer.Actions/](installer/Vestigo.Installer.Actions) | net48 MSI custom actions and settings-merge logic shared with the tests |

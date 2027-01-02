@@ -19,6 +19,10 @@ Vestigo is meant to give an agent administrator-equivalent reach on a lab PC. Th
 - Full HTTPS (`Vestigo:Tls`, off by default) is optional and reserved for power users or untrusted networks; Vestigo assumes most users operate on their own internal (V)LANs and know when they need a VPN or similar. When enabled, `AutoSelfSigned` plus `vestigo-connect --pin` encrypts LAN MCP traffic without a public CA. An unreadable persisted PFX fails startup instead of rotating the pin. `/config` still must not be proxied; `vestigo-connect --local-proxy` refuses that route.
 - An MSI upgrade or repair keeps the saved tokens, listen address and port, even from an unelevated wizard that cannot read the protected settings file, and reconciles the inbound firewall rule `Vestigo MCP Server` (removed for loopback and on uninstall). It also provisions the protected ProgramData tree, including `spool\helper`, and refuses to proceed over a link, plain file, or a directory holding anything but Vestigo scratch files.
 
+## Remote tunnel
+
+The tunnel is off by default. Both modes require a loopback Windows listener and a Vestigo API token. Blind mode keeps application payloads encrypted between `vestigo-connect` and Vestigo when the endpoint pin or CA is verified independently of the relay. The relay still sees metadata such as node identity, connection timing and traffic sizes. With Direct HTTPS the self-hosted relay terminates TLS and can read or alter requests, tokens and replies. The relay does not make arbitrary routes reachable: `/config` and the configuration UI transport stay local, and MCP clients using the local `vestigo-connect --listen` endpoint must send the Vestigo bearer. See the [full tunnel threat model](https://github.com/nefarius/Vestigo/blob/master/docs/security.md#remote-tunnel).
+
 ## Roots
 
 - Trace ETL, PDB, TMF, and conversion-output paths stay inside `AllowedInputRoots` or `AllowedOutputRoots` (default: the protected `traces` folder).

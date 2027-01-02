@@ -1,0 +1,49 @@
+services:
+  relay:
+    build:
+      context: ../..
+      dockerfile: relay/Vestigo.Relay/Dockerfile
+    environment:
+      Relay__PublicOrigin: https://${RELAY_DOMAIN:-relay.example.com}
+      Relay__AllowEnrollment: ${RELAY_ALLOW_ENROLLMENT:-false}
+      Relay__AllowDirectHttp: ${RELAY_ALLOW_DIRECT_HTTP:-false}
+      Relay__DirectMaxRequestBodyBytes: ${RELAY_DIRECT_MAX_REQUEST_BODY_BYTES:-4294967296}
+      Relay__DirectResponseHeadersTimeoutSeconds: ${RELAY_DIRECT_RESPONSE_HEADERS_TIMEOUT_SECONDS:-600}
+      Relay__DirectBodyIdleTimeoutSeconds: ${RELAY_DIRECT_BODY_IDLE_TIMEOUT_SECONDS:-120}
+      Relay__TrustedProxyAddress: 172.30.58.2
+    volumes:
+      - relay-data:/data
+    networks:
+      relay-ingress:
+        ipv4_address: 172.30.58.3
+    restart: unless-stopped
+
+  caddy:
+    profiles: [https]
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:-relay.example.com}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      relay-ingress:
+        ipv4_address: 172.30.58.2
+    restart: unless-stopped
+
+networks:
+  relay-ingress:
+    ipam:
+      config:
+        - subnet: 172.30.58.0/28
+          # Keep the fixed infrastructure addresses out of the dynamic pool.
+          ip_range: 172.30.58.8/29
+
+volumes:
+  relay-data:
+  caddy-data:
+  caddy-config:

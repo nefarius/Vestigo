@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsTestProject>true</IsTestProject>
+    <UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
+    <TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" />
+    <PackageReference Include="xunit.runner.visualstudio" PrivateAssets="all" />
+    <ProjectReference Include="../../tunnel/Vestigo.Tunnel/Vestigo.Tunnel.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Compile the transport against Kestrel on all platforms without loading the Windows host. -->
+    <Compile Include="../../server/Tunnel/TunnelConnectionListener.cs" Link="Host/TunnelConnectionListener.cs" />
+    <Compile Include="../../server/Tunnel/TunnelRuntimeStatus.cs" Link="Host/TunnelRuntimeStatus.cs" />
+    <Compile Include="../../server/Tunnel/RequestOriginResolver.cs" Link="Host/RequestOriginResolver.cs" />
+    <Compile Include="../../server/Configuration/TunnelOptions.cs" Link="Host/TunnelOptions.cs" />
+    <Using Include="Microsoft.AspNetCore.Http" />
+  </ItemGroup>
+</Project>

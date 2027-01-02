@@ -9,6 +9,10 @@ Before a run, open `http://localhost:5098/config` directly on the lab PC (adjust
 
 Treat the lab PC as a remote pair of hands. The agent installs the build, puts the machine in the state the case needs, captures evidence, and pulls the files back. [Features](features.md) lists every area. [Security](security.md) says which of these stay off until you opt in.
 
+## Reach an off-site test rig
+
+For a machine that cannot accept an inbound connection, use the [outbound tunnel](https://github.com/nefarius/Vestigo/blob/master/docs/remote-tunnel.md) with a loopback Windows listener and a Vestigo API token. Check tool discovery and run a representative screenshot or file transfer before scheduling a long test. Verify on the network the rig actually uses: a proxy that allows ordinary HTTPS may still block WebSocket upgrades or terminate an idle stream. Open `/config` on the rig itself if you need to change settings.
+
 ## Install and uninstall a build
 
 1. `list_installed_software` / `get_installed_software` to see what is already there and whether a silent uninstall exists.

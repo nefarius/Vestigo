@@ -6,6 +6,18 @@ The installed binaries stay in Program Files. The installer does not ship `appse
 
 Property defaults are generated in [generated/configuration.md](generated/configuration.md).
 
+## Remote tunnel
+
+`Vestigo:Tunnel:Mode` defaults to `Off`. Both `EndToEndTls` and `DirectHttps` require a loopback `ListenAddress` and non-empty `ApiTokens`. Tunnel settings apply on restart. The localhost `/config` editor separates pending changes from the running connection status, masks `AgentSecret`, and treats `AgentSecretFile` as a path. See the [remote tunnel guide](remote-tunnel.md) for pairing and endpoint trust and [silent MSI properties](deployment.md#remote-tunnel-properties) for installer equivalents.
+
+| `Vestigo:Tunnel` setting | Purpose |
+| --- | --- |
+| `Mode`, `RelayUrl`, `NodeId` | Choose `Off`, `EndToEndTls` or `DirectHttps`. Enabled modes need an HTTPS relay URL and a lowercase node ID. |
+| `AgentSecret`, `AgentSecretFile` | Supply exactly one secret source for an enabled tunnel. The file path must be absolute and accessible to the service account. These are relay agent credentials, not client or Vestigo API tokens. |
+| `RelaySpkiPin`, `RelayCaCertPath` | Optional SPKI pin or absolute custom CA path for the outer relay TLS connection. The inner Vestigo endpoint has separate trust settings on `vestigo-connect`. |
+| `PublicOrigin` | Optional HTTPS origin override for links in `DirectHttps`; no path, query, credentials or fragment. It does not expose `/config`. |
+| `ReconnectMinDelay`, `ReconnectMaxDelay`, `HeartbeatInterval`, `MaxConcurrentStreams`, `ConnectTimeout` | Defaults: 2 seconds, 60 seconds, 20 seconds, 32 streams (allowed range: 1–256) and 15 seconds, respectively. Leave the defaults unless the deployment needs tuning. |
+
 ## Local configuration page
 
 Open `http://localhost:5098/config` (or `https://localhost:5098/config` when `Tls:Mode` is not `Off`) on the machine running Vestigo, using its configured port. When HTTPS is on, the page shows the active SPKI SHA-256 pin and a `vestigo-connect` snippet that inherits `VESTIGO_TOKEN` from the environment. A loopback IP such as `127.0.0.1` or `[::1]` also works when that address is bound. A listener bound only to a non-loopback IP must be changed to loopback or a wildcard in the JSON file before the page is reachable.
@@ -281,6 +293,8 @@ GitHub Releases attach `win-x64`, `linux-x64`, and `osx-arm64` archives; the MSI
 ```
 
 `--url` / `VESTIGO_URL`, `--pin` / `VESTIGO_TLS_PIN` (repeatable, or comma-separated in the environment), `--ca-cert` / `VESTIGO_CA_CERT`, `--token` / `VESTIGO_TOKEN` or `--token-file` / `VESTIGO_TOKEN_FILE`, and `--session-id` / `VESTIGO_SESSION_ID` (`X-Vestigo-Session-Id`) are the connection flags. `--local-proxy` binds `127.0.0.1` (port from `--local-proxy-port`, default ephemeral) and rewrites exact-origin `/files`, `/desktop/shares`, and `/system/logon/consent` URLs in MCP results. `/config` is refused.
+
+In blind relay mode, add `--relay` / `VESTIGO_RELAY_URL`, `--node` / `VESTIGO_RELAY_NODE` and either `--relay-token` / `VESTIGO_RELAY_TOKEN` or `--relay-token-file` / `VESTIGO_RELAY_TOKEN_FILE`. For private relay TLS, use `--relay-pin` / `VESTIGO_RELAY_TLS_PIN` or `--relay-ca-cert` / `VESTIGO_RELAY_CA_CERT`. The Vestigo HTTPS endpoint still requires its own `--pin` or `--ca-cert` and a separate Vestigo token. `--listen` serves HTTP MCP on `127.0.0.1` or `::1` in place of stdio, with a bearer required on `/mcp`; see [client setup](remote-tunnel.md#connect-with-stdio-or-local-http).
 
 ## Configuration snapshots
 

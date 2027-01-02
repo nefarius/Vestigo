@@ -226,7 +226,8 @@ public class UpdateFeedTests
         Assert.Contains("Step.RemoveExistingProducts", installer, StringComparison.Ordinal);
 
         string listenPage = File.ReadAllText(Path.Combine(root, "installer", "ListenPage.cs"));
-        Assert.Contains("Program.UpdaterFeature", listenPage, StringComparison.Ordinal);
+        Assert.Contains("ListenPage.Generate(document, actionsPackagePath, UpdaterFeature)", installer, StringComparison.Ordinal);
+        Assert.Contains("ConfigureFeatures(package, updaterFeature)", listenPage, StringComparison.Ordinal);
         Assert.Contains("\"Automatic updates\"", listenPage, StringComparison.Ordinal);
         Assert.Contains("updater.SetAttributeValue(\"Level\", \"1\")", listenPage, StringComparison.Ordinal);
         Assert.Contains("updater.SetAttributeValue(\"Display\", \"collapse\")", listenPage, StringComparison.Ordinal);
@@ -289,7 +290,10 @@ public class UpdateFeedTests
         Assert.Contains("client/Vestigo.Connect/packages.lock.json", workflow, StringComparison.Ordinal);
         Assert.Contains("tests/Vestigo.Connect.Tests/packages.lock.json", workflow, StringComparison.Ordinal);
         Assert.Contains("publish-connect:", workflow, StringComparison.Ordinal);
-        Assert.Contains("needs: [build-installer, publish-connect]", workflow, StringComparison.Ordinal);
+        Assert.Contains("relay/Vestigo.Relay/packages.lock.json", workflow, StringComparison.Ordinal);
+        Assert.Contains("publish-relay:", workflow, StringComparison.Ordinal);
+        Assert.Contains("needs: [build-installer, publish-connect, publish-relay, tunnel-integration]", workflow,
+            StringComparison.Ordinal);
         Assert.Contains("vestigo-connect-win-x64.zip", workflow, StringComparison.Ordinal);
         Assert.Contains("publish-x64/input-helper/Vestigo.InputHelper.exe", workflow, StringComparison.Ordinal);
         Assert.Contains("PublishInputHelper", workflow, StringComparison.Ordinal);
@@ -336,14 +340,29 @@ public class UpdateFeedTests
         string prereleaseUploadBlock = workflow[prereleaseUpload..notify];
         Assert.Contains("publish-x64/installer/Vestigo-v*.msi", prereleaseUploadBlock, StringComparison.Ordinal);
         Assert.DoesNotContain("updates.json", prereleaseUploadBlock, StringComparison.Ordinal);
-        Assert.Contains("Publish GitHub Release", workflow, StringComparison.Ordinal);
         Assert.Contains("prerelease: false", workflow, StringComparison.Ordinal);
-        Assert.Contains("Publish GitHub Pre-release", workflow, StringComparison.Ordinal);
         Assert.Contains("prerelease: true", workflow, StringComparison.Ordinal);
         Assert.Contains("make_latest: false", workflow, StringComparison.Ordinal);
+        int relayDownload = workflow.IndexOf("Download vestigo-relay", StringComparison.Ordinal);
+        int classification = workflow.IndexOf("Assert release classification", StringComparison.Ordinal);
+        int stablePublish = workflow.IndexOf("Publish GitHub Release", StringComparison.Ordinal);
         int preReleasePublish = workflow.IndexOf("Publish GitHub Pre-release", StringComparison.Ordinal);
-        Assert.True(preReleasePublish >= 0);
+        Assert.True(relayDownload >= 0 && classification > relayDownload
+            && stablePublish > classification && preReleasePublish > stablePublish);
+        Assert.Contains("pattern: vestigo-relay-*", workflow[relayDownload..classification], StringComparison.Ordinal);
+        string stablePublishBlock = workflow[stablePublish..preReleasePublish];
         string preReleasePublishBlock = workflow[preReleasePublish..];
+        foreach (string archive in new[]
+        {
+            "dist/vestigo-relay-win-x64.zip",
+            "dist/vestigo-relay-linux-x64.tar.gz",
+            "dist/vestigo-relay-linux-arm64.tar.gz"
+        })
+        {
+            Assert.Contains(archive, stablePublishBlock, StringComparison.Ordinal);
+            Assert.Contains(archive, preReleasePublishBlock, StringComparison.Ordinal);
+        }
+
         Assert.DoesNotContain("dist/updates.json", preReleasePublishBlock, StringComparison.Ordinal);
         Assert.DoesNotContain("dist/updates.json.minisig", preReleasePublishBlock, StringComparison.Ordinal);
     }

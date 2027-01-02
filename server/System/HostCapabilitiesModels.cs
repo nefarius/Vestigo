@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 using Vestigo.Modules;
 
 namespace Vestigo.SystemInfo;
@@ -37,7 +39,12 @@ public sealed record VestigoHostSummary(
     int SessionId,
     bool AuthenticationEnabled,
     string TlsMode,
-    DateTimeOffset StartedAtUtc);
+    DateTimeOffset StartedAtUtc)
+{
+    /// <summary>Configured outbound tunnel mode: Off, EndToEndTls, or DirectHttps.</summary>
+    [JsonConverter(typeof(JsonStringEnumConverter<Configuration.TunnelMode>))]
+    public Configuration.TunnelMode TunnelMode { get; init; }
+}
 
 /// <summary>Account and runtime of the Vestigo process itself.</summary>
 public sealed record ExecutionIdentitySummary(

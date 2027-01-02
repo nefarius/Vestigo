@@ -1,0 +1,14 @@
+{
+	# Request URLs can contain one-time tickets. Exclude both access logs and
+	# request-scoped proxy errors; retain other Caddy operational logs.
+	log {
+		exclude http.log.access http.log.error
+	}
+}
+
+{$RELAY_DOMAIN} {
+	reverse_proxy relay:8080 {
+		header_up X-Forwarded-Proto https
+		flush_interval -1
+	}
+}

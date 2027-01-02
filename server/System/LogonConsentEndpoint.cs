@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Http.HttpResults;
 
 using Vestigo.Configuration;
 using Vestigo.Hosting.Components;
+using Vestigo.Tunnel;
 
 namespace Vestigo.SystemInfo;
 
@@ -46,7 +47,7 @@ public static class LogonConsentEndpoint
         ApplyHeaders(context);
         if (!store.TryOpen(id, ticket, out LogonConsentStore.PendingConsent? pending, out string? errorCode, out string? error))
         {
-            return Task.FromResult<IResult>(Page(new LogonConsentPageModel
+            return Task.FromResult<IResult>(Page(context, new LogonConsentPageModel
             {
                 Title = "Consent unavailable",
                 Error = error ?? "The consent request is unknown or has expired.",
@@ -55,7 +56,7 @@ public static class LogonConsentEndpoint
         }
 
         AntiforgeryTokenSet tokens = antiforgery.GetAndStoreTokens(context);
-        return Task.FromResult<IResult>(Page(FormModel(pending!, ticket!, tokens, context, remaining: pending!.RemainingAttempts)));
+        return Task.FromResult<IResult>(Page(context, FormModel(pending!, ticket!, tokens, context, remaining: pending!.RemainingAttempts)));
     }
 
     private static async Task<IResult> PostAsync(
@@ -78,7 +79,7 @@ public static class LogonConsentEndpoint
         }
         catch (AntiforgeryValidationException)
         {
-            return Page(new LogonConsentPageModel
+            return Page(context, new LogonConsentPageModel
             {
                 Title = "Consent unavailable",
                 Error = "The form could not be validated. Reload the consent link and try again.",
@@ -94,7 +95,7 @@ public static class LogonConsentEndpoint
         {
             if (!store.TryBeginDecision(id, ticket, out LogonConsentStore.PendingConsent? pending, out _, out string? error))
             {
-                return Page(new LogonConsentPageModel
+                return Page(context, new LogonConsentPageModel
                 {
                     Title = "Consent unavailable",
                     Error = error ?? "The consent request is unknown or has expired.",
@@ -105,7 +106,7 @@ public static class LogonConsentEndpoint
             if (string.Equals(decision, "reject", StringComparison.OrdinalIgnoreCase))
             {
                 store.Complete(pending!.RequestId, LogonRequestStatus.Rejected, "rejected", "The user rejected the request.");
-                return Page(new LogonConsentPageModel
+                return Page(context, new LogonConsentPageModel
                 {
                     Title = "Request rejected",
                     Operation = OperationName(pending.Kind),
@@ -119,14 +120,14 @@ public static class LogonConsentEndpoint
             {
                 store.ReleaseDecision(pending!.RequestId);
                 AntiforgeryTokenSet tokens = antiforgery.GetAndStoreTokens(context);
-                return Page(FormModel(pending, ticket, tokens, context, remaining: pending.RemainingAttempts, error: "Choose Approve or Reject."));
+                return Page(context, FormModel(pending, ticket, tokens, context, remaining: pending.RemainingAttempts, error: "Choose Approve or Reject."));
             }
 
             if (password.Length == 0)
             {
                 store.ReleaseDecision(pending!.RequestId);
                 AntiforgeryTokenSet tokens = antiforgery.GetAndStoreTokens(context);
-                return Page(FormModel(pending, ticket, tokens, context, remaining: pending.RemainingAttempts, error: "Enter the Windows password."));
+                return Page(context, FormModel(pending, ticket, tokens, context, remaining: pending.RemainingAttempts, error: "Enter the Windows password."));
             }
 
             OperationResult<LogonRequestView> result;
@@ -148,7 +149,7 @@ public static class LogonConsentEndpoint
                         "The consent request failed before it completed.");
                 }
 
-                return Page(new LogonConsentPageModel
+                return Page(context, new LogonConsentPageModel
                 {
                     Title = "Consent failed",
                     Operation = OperationName(pending.Kind),
@@ -167,7 +168,7 @@ public static class LogonConsentEndpoint
                 {
                     store.ReleaseDecision(pending.RequestId);
                     AntiforgeryTokenSet tokens = antiforgery.GetAndStoreTokens(context);
-                    return Page(FormModel(
+                    return Page(context, FormModel(
                         pending,
                         ticket,
                         tokens,
@@ -176,7 +177,7 @@ public static class LogonConsentEndpoint
                         error: result.Error));
                 }
 
-                return Page(new LogonConsentPageModel
+                return Page(context, new LogonConsentPageModel
                 {
                     Title = "Consent failed",
                     Operation = OperationName(pending.Kind),
@@ -186,7 +187,7 @@ public static class LogonConsentEndpoint
                 });
             }
 
-            return Page(new LogonConsentPageModel
+            return Page(context, new LogonConsentPageModel
             {
                 Title = "Request completed",
                 Operation = OperationName(pending.Kind),
@@ -201,8 +202,18 @@ public static class LogonConsentEndpoint
         }
     }
 
-    private static RazorComponentResult<LogonConsentPage> Page(LogonConsentPageModel model) =>
-        new(new Dictionary<string, object?> { ["Model"] = model });
+    private static RazorComponentResult<LogonConsentPage> Page(HttpContext context, LogonConsentPageModel model)
+    {
+        TunnelPublicOrigin? tunnel = context.Features.Get<TunnelPublicOrigin>();
+        return new RazorComponentResult<LogonConsentPage>(new Dictionary<string, object?>
+        {
+            [nameof(LogonConsentPage.Model)] = model,
+            [nameof(LogonConsentPage.Tunneled)] = context.Features.Get<ITunnelConnectionFeature>() is not null,
+            [nameof(LogonConsentPage.AssetBase)] = tunnel?.PathBase.ToUriComponent() ?? "",
+            [nameof(LogonConsentPage.FormAction)] = tunnel is null ? null :
+                (tunnel.PathBase + context.Request.Path).ToUriComponent()
+        });
+    }
 
     private static LogonConsentPageModel FormModel(
         LogonConsentStore.PendingConsent pending,

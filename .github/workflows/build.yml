@@ -57,6 +57,9 @@ jobs:
             'input-helper/Vestigo.InputHelper.csproj'
             'client/Vestigo.Connect/Vestigo.Connect.csproj'
             'tests/Vestigo.Connect.Tests/Vestigo.Connect.Tests.csproj'
+            'tunnel/Vestigo.Tunnel/Vestigo.Tunnel.csproj'
+            'relay/Vestigo.Relay/Vestigo.Relay.csproj'
+            'tests/Vestigo.Tunnel.Tests/Vestigo.Tunnel.Tests.csproj'
             'build/_build.csproj'
           )
           foreach ($project in $projects) {
@@ -77,6 +80,9 @@ jobs:
             server/packages.lock.json
             tests/Vestigo.Server.Tests/packages.lock.json
             tests/Vestigo.Connect.Tests/packages.lock.json
+            tunnel/Vestigo.Tunnel/packages.lock.json
+            relay/Vestigo.Relay/packages.lock.json
+            tests/Vestigo.Tunnel.Tests/packages.lock.json
           if-no-files-found: error
           retention-days: 1
 
@@ -104,7 +110,10 @@ jobs:
             --lockfile=client/Vestigo.Connect/packages.lock.json \
             --lockfile=server/packages.lock.json \
             --lockfile=tests/Vestigo.Server.Tests/packages.lock.json \
-            --lockfile=tests/Vestigo.Connect.Tests/packages.lock.json
+            --lockfile=tests/Vestigo.Connect.Tests/packages.lock.json \
+            --lockfile=tunnel/Vestigo.Tunnel/packages.lock.json \
+            --lockfile=relay/Vestigo.Relay/packages.lock.json \
+            --lockfile=tests/Vestigo.Tunnel.Tests/packages.lock.json
 
   build:
     # Vestigo is Windows-only (SCM, registry, Win32 path rules), so tests must run on Windows.
@@ -203,6 +212,118 @@ jobs:
           path: dist/vestigo-connect-${{ matrix.rid }}.*
           if-no-files-found: error
           retention-days: 3
+
+  publish-relay:
+    needs: [build, security, osv]
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+            binary: vestigo-relay.exe
+          - os: ubuntu-latest
+            rid: linux-x64
+            binary: vestigo-relay
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+            binary: vestigo-relay
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install Linux AOT prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+
+      - name: Publish vestigo-relay
+        run: dotnet publish relay/Vestigo.Relay/Vestigo.Relay.csproj -c Release -r ${{ matrix.rid }} --self-contained -p:PublishAot=true -p:StripSymbols=true -p:DebugType=none -o publish-relay/${{ matrix.rid }}
+
+      - name: Verify the published relay
+        run: dotnet run --project relay/tests/RelaySmoke.csproj -c Release -- publish-relay/${{ matrix.rid }}/${{ matrix.binary }}
+
+      - name: Verify the relay container
+        if: matrix.rid == 'linux-x64'
+        run: |
+          docker compose -f relay/Vestigo.Relay/docker-compose.yml --profile https config --quiet
+          docker build -f relay/Vestigo.Relay/Dockerfile -t vestigo-relay:ci .
+          docker run --rm vestigo-relay:ci --help
+
+      - name: Sign win-x64
+        if: matrix.rid == 'win-x64' && startsWith(github.ref, 'refs/tags/v')
+        uses: nefarius/SignRelay@31a8d34f0d7da6e44e9c4a794b0f51e0f5f2e8fd
+        with:
+          server: ${{ vars.SIGN_RELAY_SERVER }}
+          token: ${{ secrets.SIGN_RELAY_CI_TOKEN }}
+          in-place: true
+          files: publish-relay/${{ matrix.rid }}/${{ matrix.binary }}
+
+      - name: Archive Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -LiteralPath "publish-relay/${{ matrix.rid }}/${{ matrix.binary }}" -DestinationPath "dist/vestigo-relay-${{ matrix.rid }}.zip"
+
+      - name: Archive Linux
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          tar -C publish-relay/${{ matrix.rid }} -czf dist/vestigo-relay-${{ matrix.rid }}.tar.gz ${{ matrix.binary }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vestigo-relay-${{ matrix.rid }}
+          path: dist/vestigo-relay-${{ matrix.rid }}.*
+          if-no-files-found: error
+          retention-days: 3
+
+  tunnel-integration:
+    needs: [build, publish-connect, publish-relay]
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: vestigo-publish-x64
+          path: tunnel-test/server
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: vestigo-connect-win-x64
+          path: tunnel-test/client
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: vestigo-relay-win-x64
+          path: tunnel-test/relay
+
+      - name: Exercise the published tunnel and private links
+        shell: pwsh
+        run: |
+          Expand-Archive tunnel-test/client/vestigo-connect-win-x64.zip tunnel-test/client
+          Expand-Archive tunnel-test/relay/vestigo-relay-win-x64.zip tunnel-test/relay
+          $env:PATH += ";$env:ProgramFiles\Git\usr\bin"
+          python -m pip install --require-hashes --only-binary=:all: -r tests/reverse-tunnel-requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/test_reverse_tunnel.py --relay tunnel-test/relay/vestigo-relay.exe --host tunnel-test/server/server/Vestigo.exe --connect tunnel-test/client/vestigo-connect.exe --long-poll
 
   build-installer:
     needs: [build, security, osv]
@@ -503,7 +624,7 @@ jobs:
           artifact-name: ${{ github.event.repository.name }}-msi
 
   release:
-    needs: [build-installer, publish-connect]
+    needs: [build-installer, publish-connect, publish-relay, tunnel-integration]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -520,6 +641,13 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           pattern: vestigo-connect-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download vestigo-relay
+        uses: actions/download-artifact@v8
+        with:
+          pattern: vestigo-relay-*
           path: dist
           merge-multiple: true
 
@@ -552,6 +680,9 @@ jobs:
             dist/vestigo-connect-win-x64.zip
             dist/vestigo-connect-linux-x64.tar.gz
             dist/vestigo-connect-osx-arm64.tar.gz
+            dist/vestigo-relay-win-x64.zip
+            dist/vestigo-relay-linux-x64.tar.gz
+            dist/vestigo-relay-linux-arm64.tar.gz
           fail_on_unmatched_files: true
           generate_release_notes: true
           prerelease: false
@@ -565,6 +696,9 @@ jobs:
             dist/vestigo-connect-win-x64.zip
             dist/vestigo-connect-linux-x64.tar.gz
             dist/vestigo-connect-osx-arm64.tar.gz
+            dist/vestigo-relay-win-x64.zip
+            dist/vestigo-relay-linux-x64.tar.gz
+            dist/vestigo-relay-linux-arm64.tar.gz
           fail_on_unmatched_files: true
           generate_release_notes: true
           prerelease: true

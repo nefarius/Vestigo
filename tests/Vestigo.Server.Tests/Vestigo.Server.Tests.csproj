@@ -29,6 +29,7 @@
   <ItemGroup>
     <!-- Pure installer logic, shared with the net48 custom action assembly. -->
     <Compile Include="..\..\installer\Vestigo.Installer.Actions\Logic\*.cs" LinkBase="InstallerLogic" />
+    <Compile Include="..\..\installer\ListenPage.cs" LinkBase="InstallerLogic" />
   </ItemGroup>
 
   <ItemGroup>

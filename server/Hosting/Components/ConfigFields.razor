@@ -58,7 +58,8 @@
         }
         else if (ConfigurationFieldMetadata.IsDuration(path) && field.Value is JsonValue duration && duration.TryGetValue<string>(out string? durationText))
         {
-            <ConfigDurationField Label="@path" Value="@durationText" ValueChanged="@(value => Set(key, JsonValue.Create(value)))" ValidChanged="@(valid => Report(key, valid))" />
+            <ConfigDurationField Label="@path" Value="@durationText" Hint="@ConfigurationFieldMetadata.BundledExecutableHint(path)"
+                                 ValueChanged="@(value => Set(key, JsonValue.Create(value)))" ValidChanged="@(valid => Report(key, valid))" />
         }
         else
         {
@@ -84,7 +85,8 @@
     private readonly Dictionary<string, string> _drafts = [];
     private readonly Dictionary<string, string> _errors = [];
     private static bool IsSecretField(string path) =>
-        path.Contains("Secret", StringComparison.OrdinalIgnoreCase) ||
+        (path.Contains("Secret", StringComparison.OrdinalIgnoreCase) &&
+         !path.Equals("Tunnel:AgentSecretFile", StringComparison.OrdinalIgnoreCase)) ||
         (path.Contains("Password", StringComparison.OrdinalIgnoreCase) &&
          !path.EndsWith("PasswordFile", StringComparison.OrdinalIgnoreCase));
     private void Set(string key, JsonNode? value) => Values[key] = value;
