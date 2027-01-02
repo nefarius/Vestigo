@@ -135,7 +135,7 @@ The Performance module is opt-in, requires Jobs, and is Windows-only. PDH paths 
 ## Software, scheduled tasks, and audio
 
 - Silent uninstall covers MSI, Burn, Inno Setup, NSIS, and entries that publish a `QuietUninstallString`. Other installers are refused, per-user entries cannot be uninstalled, and AppX/MSIX packages are not listed.
-- Scheduled task tools work on the local machine only. They cannot create or edit tasks, and task history needs the `Microsoft-Windows-TaskScheduler/Operational` channel to be enabled.
+- Scheduled task tools work on the local machine only. They cannot create or edit tasks, and task history needs the `Microsoft-Windows-TaskScheduler/Operational` channel to be enabled. Recursive listings can omit folders the TaskScheduler wrapper cannot enumerate; a successful list does not prove that no other tasks exist. Hidden tasks are excluded unless `includeHidden` is true. Direct task operations report native access failures as `access_denied`.
 - Audio default-device switching uses the undocumented `IPolicyConfig` interface and may fail on a future Windows release. Per-app device overrides are not shown or changed. The peak meter is a short sample, not a continuous monitor. The service context does not see user audio sessions.
 
 ## Windows servicing and self-update

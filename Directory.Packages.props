@@ -25,6 +25,7 @@
     <PackageVersion Include="Nefarius.Utilities.ETW" Version="3.1.0" />
     <PackageVersion Include="Nefarius.Utilities.WindowsVersion" Version="2.5.0" />
     <PackageVersion Include="Serilog.AspNetCore" Version="11.0.1" />
+    <PackageVersion Include="TaskScheduler" Version="2.12.2" />
     <PackageVersion Include="System.IO.Hashing" Version="11.0.0" />
     <!-- Installer -->
     <PackageVersion Include="System.Text.Json" Version="11.0.1" />
